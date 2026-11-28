@@ -404,10 +404,10 @@ void TestValidation(const std::filesystem::path& root) {
   invalid.seconds = "10";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,
         "job admission rejects seconds/frame mismatch independently of HTTP");
-  invalid.parameters.frames = 362;
-  invalid.seconds = "15";
+  invalid.parameters.frames = 1467;
+  invalid.seconds = "61";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,
-        "job admission rejects alignment beyond the released limit");
+        "job admission rejects alignment beyond the 60-second limit");
   invalid = Mp4Request();
   invalid.model = "../escape";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,

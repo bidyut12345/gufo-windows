@@ -58,9 +58,12 @@ Terms Select(const LoraAdapter* adapter, float strength) {
 std::pair<double, std::size_t> Switch(hip::Runtime& rt, Terms terms) {
   const auto start = std::chrono::steady_clock::now();
   const auto names = rt.SetLoras(std::move(terms));
+  if (!names.empty())
+    rt.UploadMissing("transformer.");
   for (const auto& name : names)
     rt.Weight(name);
   rt.Synchronize();
+  rt.ReleaseLoraScratch();
   return {std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - start)
               .count(),
@@ -179,6 +182,7 @@ int SwitchCheck(const Weights& weights, std::string_view first,
 int Dump(const std::filesystem::path& model, const Weights& weights,
          const std::filesystem::path& output, std::string_view spec,
          float strength, const std::vector<std::string>& filters) {
+  (void)model;
   const auto [name, path] = Spec(spec);
   const auto adapter = Load(weights, name, path);
   const auto wanted = [&](std::string_view target) {

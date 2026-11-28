@@ -388,16 +388,37 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
           <label for="sizePreset">Size</label>
           <select id="sizePreset">
             <option value="auto">auto (1024x1024 or ref ratio)</option>
-            <option value="1024x1024" selected>1024x1024 (1:1)</option>
-            <option value="1344x768">1344x768 (16:9)</option>
-            <option value="768x1344">768x1344 (9:16)</option>
-            <option value="1280x720">1280x720 (HD)</option>
-            <option value="720x1280">720x1280 (Portrait)</option>
-            <option value="1536x1024">1536x1024 (3:2)</option>
-            <option value="1024x1536">1024x1536 (2:3)</option>
-            <option value="2048x2048">2048x2048 (2K 1:1)</option>
-            <option value="2560x1440">2560x1440 (16:9 QHD)</option>
-            <option value="2720x1536">2720x1536 (16:9 Max 4MP)</option>
+            <optgroup label="Square (1:1)">
+              <option value="512x512">512x512 (1:1 Fast)</option>
+              <option value="768x768">768x768 (1:1)</option>
+              <option value="1024x1024" selected>1024x1024 (1:1 Default)</option>
+              <option value="1536x1536">1536x1536 (1:1 2.4MP)</option>
+              <option value="2048x2048">2048x2048 (1:1 2K Max 4MP)</option>
+            </optgroup>
+            <optgroup label="Landscape">
+              <option value="1152x896">1152x896 (4:3)</option>
+              <option value="1216x832">1216x832 (3:2)</option>
+              <option value="1344x768">1344x768 (16:9)</option>
+              <option value="1536x1024">1536x1024 (3:2)</option>
+              <option value="1920x1088">1920x1088 (16:9 FHD)</option>
+              <option value="2048x1536">2048x1536 (4:3 3.1MP)</option>
+              <option value="2304x1536">2304x1536 (3:2 3.5MP)</option>
+              <option value="2560x1440">2560x1440 (16:9 QHD)</option>
+              <option value="2720x1536">2720x1536 (16:9 Max 4MP)</option>
+              <option value="2560x1088">2560x1088 (21:9 Ultrawide)</option>
+              <option value="3072x1280">3072x1280 (21:9 Max 4MP)</option>
+            </optgroup>
+            <optgroup label="Portrait">
+              <option value="896x1152">896x1152 (3:4)</option>
+              <option value="832x1216">832x1216 (2:3)</option>
+              <option value="768x1344">768x1344 (9:16)</option>
+              <option value="1024x1536">1024x1536 (2:3)</option>
+              <option value="1088x1920">1088x1920 (9:16 FHD)</option>
+              <option value="1536x2048">1536x2048 (3:4 3.1MP)</option>
+              <option value="1536x2304">1536x2304 (2:3 3.5MP)</option>
+              <option value="1440x2560">1440x2560 (9:16 QHD)</option>
+              <option value="1536x2720">1536x2720 (9:16 Max 4MP)</option>
+            </optgroup>
             <option value="custom">Custom...</option>
           </select>
         </div>
@@ -723,6 +744,50 @@ $("clearBtn").onclick = () => {
   $("emptyState").style.display = "block";
 };
 
+function formatDuration(sec) {
+  const s = Math.max(0, sec);
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.floor(s % 60);
+  return `${m}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function parseDims(sizeStr) {
+  const m = /^(\d+)x(\d+)$/i.exec(sizeStr || "");
+  if (!m) return { w: 1024, h: 1024 };
+  return { w: parseInt(m[1], 10), h: parseInt(m[2], 10) };
+}
+
+function requestWorkUnits(sizeStr, steps, guidance, count) {
+  const { w, h } = parseDims(sizeStr);
+  const mp = Math.max(0.25, (w * h) / (1024 * 1024));
+  const cfgFactor = guidance > 1 ? 2.0 : 1.0;
+  return Math.max(1, steps * cfgFactor * mp * Math.max(1, count));
+}
+
+function estimateTotalSec(isEdit, sizeStr, steps, guidance, count) {
+  const units = requestWorkUnits(sizeStr, steps, guidance, count);
+  let rate = 1.6;
+  try {
+    const saved = parseFloat(localStorage.getItem("gufo_img_sec_per_unit") || "");
+    if (Number.isFinite(saved) && saved > 0.1 && saved < 30) rate = saved;
+  } catch {}
+  const overhead = isEdit ? 5.5 : 4.5;
+  return overhead + units * rate;
+}
+
+function recordTiming(isEdit, sizeStr, steps, guidance, count, totalSec) {
+  const overhead = isEdit ? 5.5 : 4.5;
+  const units = requestWorkUnits(sizeStr, steps, guidance, count);
+  const rate = (totalSec - overhead) / units;
+  if (!Number.isFinite(rate) || rate <= 0.1 || rate >= 30) return;
+  try {
+    const prev = parseFloat(localStorage.getItem("gufo_img_sec_per_unit") || "");
+    const next = Number.isFinite(prev) && prev > 0.1 ? (prev * 0.6 + rate * 0.4) : rate;
+    localStorage.setItem("gufo_img_sec_per_unit", next.toFixed(4));
+  } catch {}
+}
+
 $("studioForm").onsubmit = async (e) => {
   e.preventDefault();
   if (busy) return;
@@ -732,6 +797,7 @@ $("studioForm").onsubmit = async (e) => {
   const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
   const size = getSizeValue();
   const stepsStr = $("steps").value.trim();
+  const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 40);
   const guidance = parseFloat($("guidance").value || "1");
   const strength = parseFloat($("strength").value || "1");
   const count = parseInt($("count").value || "1", 10);
@@ -749,8 +815,17 @@ $("studioForm").onsubmit = async (e) => {
   $("runBtn").disabled = true;
   setMode(mode);
   $("statusBar").className = "status-bar";
-  $("statusBar").textContent = mode === "edit" ? "Running image edit..." : "Generating image...";
+  const label = mode === "edit" ? "Running image edit" : "Generating image";
+  const estTotal = estimateTotalSec(mode === "edit", size, stepsNum, guidance, count);
   const t0 = performance.now();
+  const updateTimer = () => {
+    const elapsed = (performance.now() - t0) / 1000;
+    const rem = estTotal - elapsed;
+    const etaText = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
+    $("statusBar").textContent = `${label}... Elapsed ${formatDuration(elapsed)} | ${etaText}`;
+  };
+  updateTimer();
+  const timerId = setInterval(updateTimer, 200);
 
   try {
     let resp;
@@ -802,17 +877,20 @@ $("studioForm").onsubmit = async (e) => {
       throw new Error(msg);
     }
 
-    const dt = ((performance.now() - t0) / 1000).toFixed(1);
+    const totalSec = (performance.now() - t0) / 1000;
+    recordTiming(mode === "edit", size, stepsNum, guidance, count, totalSec);
+    const dt = formatDuration(totalSec);
     const items = data.data || [];
-    const meta = `${mode} | ${size} | ${dt}s` + (seedStr ? ` | seed ${seedStr}` : "");
+    const meta = `${mode} | ${size} | ${dt}` + (seedStr ? ` | seed ${seedStr}` : "");
     for (const item of items) {
       if (item.b64_json) addResult(item.b64_json, prompt, meta);
     }
-    $("statusBar").textContent = `Done in ${dt}s (${items.length} image${items.length === 1 ? "" : "s"}).`;
+    $("statusBar").textContent = `Done in ${dt} (${items.length} image${items.length === 1 ? "" : "s"}).`;
   } catch (err) {
     $("statusBar").className = "status-bar error";
     $("statusBar").textContent = `Error: ${err.message}`;
   } finally {
+    clearInterval(timerId);
     busy = false;
     $("runBtn").disabled = false;
     setMode(mode);

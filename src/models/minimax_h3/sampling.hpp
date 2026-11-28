@@ -27,6 +27,7 @@ inline constexpr int kH3FramesPerSecond = 24;
 inline constexpr int kH3AudioLatentFramesPerSecond = 40;
 inline constexpr int kH3VaeSpatialRatio = 16;
 inline constexpr int kH3MaximumFrames = 345;
+inline constexpr int kH3MaximumTotalFrames = 1450;
 inline constexpr int kH3MaximumEvaluations = 1000;
 
 struct TemporalShape {
@@ -46,6 +47,13 @@ struct GenerationGeometry {
 [[nodiscard]] int AlignFrameCount(int requested_frames) noexcept;
 [[nodiscard]] int VideoLatentFrameCount(int frame_count) noexcept;
 [[nodiscard]] int VideoEncoderLatentFrameCount(int frame_count) noexcept;
+/// Splits an aligned total frame count (<= kH3MaximumTotalFrames) into
+/// sequential FL2VA segments of <= kH3MaximumFrames (each 17n + 5). Adjacent
+/// segments share 1 boundary frame (last frame of segment k becomes first_frame
+/// of segment k+1), so the combined frame count minus (segments.size() - 1)
+/// is >= total_frames; any small tail excess is trimmed from the last segment.
+[[nodiscard]] std::optional<std::vector<int>> PlanGenerationSegments(
+    int total_frames, std::string* error = nullptr);
 [[nodiscard]] std::optional<GenerationGeometry> ResolveGenerationGeometry(
     int width, int height, int requested_frames, std::string* error = nullptr);
 

@@ -94,8 +94,9 @@ closely than `exact`.
 ## Limits
 
 - `size` is `512x512` or `1344x768`, at 24 frames per second. `seconds` is 1,
-  or 5 to 14.375; Gufo rounds up to the frame counts the model supports (5
-  seconds gives 124 frames).
+  or 5 to 60.417; Gufo rounds up to the frame counts the model supports (5
+  seconds gives 124 frames). Durations above 14.375 seconds (345 frames) are
+  generated as chained FL2VA segments of up to 345 frames each.
 - Finished videos are deleted after `--ttl` seconds, 3600 by default.
 - The prompt can be up to 4,096 tokens.
 - Over HTTP, `dev` needs `size: "256x256"` and `gufo.output_format: "ppm"`,

@@ -70,6 +70,9 @@ DType ParseDType(std::string_view value) {
   if (value == "BF16") {
     return DType::kBFloat16;
   }
+  if (value == "F16") {
+    return DType::kFloat16;
+  }
   if (value == "F32") {
     return DType::kFloat32;
   }
@@ -101,7 +104,8 @@ Phase TensorPhase(std::string_view component, std::string_view name) {
   if (component != "transformer") {
     throw json::Error("unsupported H3 component " + std::string(component));
   }
-  if (name.find("adaln_proj") != std::string_view::npos ||
+  if (name == "adaln_t_table" ||
+      name.find("adaln_proj") != std::string_view::npos ||
       name.starts_with("time_embedder.")) {
     return Phase::kAdaLnPrecompute;
   }
@@ -329,6 +333,8 @@ std::string_view ToString(DType dtype) noexcept {
   switch (dtype) {
     case DType::kBFloat16:
       return "BF16";
+    case DType::kFloat16:
+      return "F16";
     case DType::kFloat32:
       return "F32";
     case DType::kInt32:
@@ -346,6 +352,7 @@ std::string_view ToString(DType dtype) noexcept {
 std::size_t DTypeSize(DType dtype) noexcept {
   switch (dtype) {
     case DType::kBFloat16:
+    case DType::kFloat16:
       return 2;
     case DType::kFloat32:
     case DType::kInt32:
@@ -489,10 +496,36 @@ std::optional<ModelInventory> ModelInventory::Inspect(
 
     std::map<std::string, std::string, std::less<>> indexed;
     const std::string variant_prefix(inventory.variant_dir());
-    const std::string text_index =
+    std::string text_index =
         variant_prefix + "/text_encoder/model.safetensors.index.json";
-    const std::string dit_index =
+    std::string dit_index =
         variant_prefix + "/transformer/model.safetensors.index.json";
+    if (const json::Value* components = manifest.Find("components");
+        components != nullptr && components->IsArray()) {
+      for (const auto& entry : components->AsArray()) {
+        if (!entry.IsObject()) {
+          continue;
+        }
+        const json::Value* name_val = entry.Find("name");
+        const json::Value* dir_val = entry.Find("directory");
+        const json::Value* idx_val = entry.Find("index");
+        if (name_val == nullptr || !name_val->IsString() ||
+            dir_val == nullptr || !dir_val->IsString() ||
+            idx_val == nullptr || !idx_val->IsString() ||
+            idx_val->AsString().empty()) {
+          continue;
+        }
+        const std::string resolved =
+            (SafeRelativePath(dir_val->AsString()) /
+             SafeRelativePath(idx_val->AsString()))
+                .generic_string();
+        if (name_val->AsString() == "text_encoder") {
+          text_index = resolved;
+        } else if (name_val->AsString() == "transformer") {
+          dit_index = resolved;
+        }
+      }
+    }
     for (const auto& [component, relative_index] :
          std::array<std::pair<std::string_view, std::string_view>, 2>{
              std::pair{"text_encoder", std::string_view{text_index}},
@@ -571,14 +604,24 @@ std::optional<ModelInventory> ModelInventory::Inspect(
           return std::tie(left.descriptor.component, left.descriptor.name) <
                  std::tie(right.descriptor.component, right.descriptor.name);
         });
+    bool has_quant_transformer = false;
     for (auto& expected : expected_tensors) {
       const std::size_t index = inventory.tensors_.size();
       if (!inventory.tensor_index_.emplace(expected.descriptor.name, index)
                .second) {
         throw json::Error("duplicate tensor name across H3 components");
       }
+      if (expected.descriptor.component == "transformer" &&
+          (expected.descriptor.dtype == DType::kInt8 ||
+           expected.descriptor.dtype == DType::kFloat8E4M3)) {
+        has_quant_transformer = true;
+      }
       inventory.tensors_.push_back(std::move(expected.descriptor));
     }
+    inventory.has_adaln_curves_ =
+        inventory.FindTensor("adaln_t_table") != nullptr;
+    inventory.has_planar_qkv_ =
+        inventory.has_adaln_curves_ || has_quant_transformer;
     return inventory;
   } catch (const std::exception& exception) {
     SetError(error,

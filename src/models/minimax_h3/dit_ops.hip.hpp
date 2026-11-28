@@ -58,6 +58,157 @@ inline void LaunchBf16ToF32(const std::uint16_t* input, float* output,
                      dim3(kThreads), 0, stream, input, output, elements);
 }
 
+__device__ __forceinline__ float F16ToFloat(std::uint16_t h) {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000U) << 16U;
+  const std::uint32_t exp = (static_cast<std::uint32_t>(h) >> 10U) & 0x1FU;
+  const std::uint32_t mant = static_cast<std::uint32_t>(h) & 0x3FFU;
+  if (exp == 0U) {
+    if (mant == 0U) {
+      return __uint_as_float(sign);
+    }
+    const float mag = ldexpf(static_cast<float>(mant), -24);
+    return sign != 0U ? -mag : mag;
+  }
+  if (exp == 31U) {
+    return __uint_as_float(sign | 0x7F800000U | (mant << 13U));
+  }
+  return __uint_as_float(sign | ((exp + 112U) << 23U) | (mant << 13U));
+}
+
+__device__ __forceinline__ float DecodeFp8E4M3(std::uint8_t bits) {
+  const std::uint32_t sign = (bits >> 7U) & 1U;
+  const std::uint32_t exp = (bits >> 3U) & 0xFU;
+  const std::uint32_t mant = bits & 0x7U;
+  if (exp == 15U && mant == 7U) {
+    return 0.0F;
+  }
+  const float mag =
+      exp == 0U ? ldexpf(static_cast<float>(mant), -9)
+                : ldexpf(static_cast<float>(8U + mant),
+                         static_cast<int>(exp) - 10);
+  return sign != 0U ? -mag : mag;
+}
+
+static __global__ void F16ToF32Kernel(const std::uint16_t* input, float* output,
+                                      std::size_t elements) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < elements) {
+    output[index] = F16ToFloat(input[index]);
+  }
+}
+
+static __global__ void F16ToBf16Kernel(const std::uint16_t* input,
+                                       std::uint16_t* output,
+                                       std::size_t elements) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < elements) {
+    output[index] = FloatToBf16(F16ToFloat(input[index]));
+  }
+}
+
+static __global__ void RepackPlanarQkvBf16Kernel(const std::uint16_t* src,
+                                                 std::uint16_t* dst,
+                                                 std::size_t rows,
+                                                 std::size_t cols) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t n = rows * cols;
+  if (i >= n) {
+    return;
+  }
+  const std::size_t row = i / cols;
+  const std::size_t col = i % cols;
+  std::size_t dst_row = row;
+  if (rows == 21504U) {
+    const std::size_t qkv = row / 7168U;
+    const std::size_t rem = row % 7168U;
+    const std::size_t head = rem / 128U;
+    const std::size_t d = rem % 128U;
+    dst_row = (head * 3U + qkv) * 128U + d;
+  }
+  dst[dst_row * cols + col] = src[i];
+}
+
+static __global__ void DequantInt8ToF32Kernel(const std::int8_t* src,
+                                              const float* scale, float* dst,
+                                              std::size_t n, std::size_t cols,
+                                              std::size_t scale_count) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float s = 1.0F;
+    if (scale != nullptr && scale_count != 0U) {
+      s = scale_count == 1U ? scale[0] : scale[i / cols];
+    }
+    dst[i] = static_cast<float>(src[i]) * s;
+  }
+}
+
+static __global__ void DequantFp8ToF32Kernel(const std::uint8_t* src,
+                                             const float* scale, float* dst,
+                                             std::size_t n, std::size_t cols,
+                                             std::size_t scale_count) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    float s = 1.0F;
+    if (scale != nullptr && scale_count != 0U) {
+      s = scale_count == 1U ? scale[0] : scale[i / cols];
+    }
+    dst[i] = DecodeFp8E4M3(src[i]) * s;
+  }
+}
+
+inline void LaunchF16ToF32(const std::uint16_t* input, float* output,
+                           std::size_t elements, hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(F16ToF32Kernel,
+                     dim3((elements + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, input, output, elements);
+}
+
+inline void LaunchF16ToBf16(const std::uint16_t* input, std::uint16_t* output,
+                            std::size_t elements, hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(F16ToBf16Kernel,
+                     dim3((elements + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, input, output, elements);
+}
+
+inline void LaunchRepackPlanarQkvBf16(const std::uint16_t* src,
+                                      std::uint16_t* dst, std::size_t rows,
+                                      std::size_t cols, hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  const std::size_t n = rows * cols;
+  hipLaunchKernelGGL(RepackPlanarQkvBf16Kernel,
+                     dim3((n + kThreads - 1U) / kThreads), dim3(kThreads), 0,
+                     stream, src, dst, rows, cols);
+}
+
+inline void LaunchDequantInt8ToF32(const std::int8_t* src, const float* scale,
+                                   float* dst, std::size_t elements,
+                                   std::size_t cols, std::size_t scale_count,
+                                   hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(DequantInt8ToF32Kernel,
+                     dim3((elements + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, src, scale, dst, elements,
+                     cols, scale_count);
+}
+
+inline void LaunchDequantFp8ToF32(const std::uint8_t* src, const float* scale,
+                                  float* dst, std::size_t elements,
+                                  std::size_t cols, std::size_t scale_count,
+                                  hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(DequantFp8ToF32Kernel,
+                     dim3((elements + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, src, scale, dst, elements,
+                     cols, scale_count);
+}
+
 static __global__ void AddBiasF32Kernel(float* values, const float* bias,
                                         std::uint32_t rows,
                                         std::uint32_t width) {

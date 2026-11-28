@@ -488,31 +488,59 @@ textarea { min-height: 104px; resize: vertical; }
         <div>
           <label for="resolution">Resolution</label>
           <select id="resolution">
-            <option value="512x512" selected>512x512 (1:1 Square)</option>
-            <option value="768x768">768x768 (1:1 High)</option>
-            <option value="1024x1024">1024x1024 (1:1 Native Max)</option>
-            <option value="1536x1536">1536x1536 (1:1 1.5K)</option>
-            <option value="2048x2048">2048x2048 (1:1 2K)</option>
-            <option value="1024x576">1024x576 (16:9 Widescreen)</option>
-            <option value="1344x768">1344x768 (16:9 Native Max)</option>
-            <option value="1920x1088">1920x1088 (16:9 1080p)</option>
-            <option value="2560x1440">2560x1440 (16:9 1440p QHD)</option>
-            <option value="3840x2144">3840x2144 (16:9 4K UHD)</option>
-            <option value="480x832">480x832 (9:16 480p Portrait)</option>
-            <option value="576x1024">576x1024 (9:16 Portrait)</option>
-            <option value="768x1344">768x1344 (9:16 Native Max Portrait)</option>
-            <option value="1088x1920">1088x1920 (9:16 1080p Portrait)</option>
-            <option value="1440x2560">1440x2560 (9:16 1440p Portrait)</option>
-            <option value="2144x3840">2144x3840 (9:16 4K Portrait)</option>
-            <option value="896x672">896x672 (4:3 Landscape)</option>
-            <option value="672x896">672x896 (3:4 Portrait)</option>
-            <option value="1024x768">1024x768 (4:3 High)</option>
-            <option value="768x1024">768x1024 (3:4 High)</option>
-            <option value="1536x1152">1536x1152 (4:3 1.5K)</option>
-            <option value="1152x1536">1152x1536 (3:4 1.5K)</option>
-            <option value="2048x1536">2048x1536 (4:3 2K)</option>
-            <option value="1536x2048">1536x2048 (3:4 2K)</option>
-            <option value="256x256">256x256 (Dev PPM check)</option>
+            <optgroup label="1:1 Square">
+              <option value="512x512" selected>512x512 (1:1 Standard)</option>
+              <option value="768x768">768x768 (1:1 High)</option>
+              <option value="1024x1024">1024x1024 (1:1 Native Max)</option>
+              <option value="1536x1536">1536x1536 (1:1 1.5K)</option>
+              <option value="2048x2048">2048x2048 (1:1 2K)</option>
+            </optgroup>
+            <optgroup label="16:9 Widescreen (Landscape)">
+              <option value="640x352">640x352 (16:9 360p Fast)</option>
+              <option value="896x512">896x512 (16:9 512p)</option>
+              <option value="1024x576">1024x576 (16:9 576p)</option>
+              <option value="1280x704">1280x704 (16:9 720p HD)</option>
+              <option value="1344x768">1344x768 (16:9 Native Max)</option>
+              <option value="1920x1088">1920x1088 (16:9 1080p Full HD)</option>
+              <option value="2560x1440">2560x1440 (16:9 1440p QHD)</option>
+              <option value="3840x2144">3840x2144 (16:9 4K UHD)</option>
+            </optgroup>
+            <optgroup label="9:16 Vertical (Portrait)">
+              <option value="352x640">352x640 (9:16 360p Fast)</option>
+              <option value="480x832">480x832 (9:16 480p)</option>
+              <option value="576x1024">576x1024 (9:16 576p)</option>
+              <option value="704x1280">704x1280 (9:16 720p HD)</option>
+              <option value="768x1344">768x1344 (9:16 Native Max)</option>
+              <option value="1088x1920">1088x1920 (9:16 1080p Full HD)</option>
+              <option value="1440x2560">1440x2560 (9:16 1440p QHD)</option>
+              <option value="2144x3840">2144x3840 (9:16 4K UHD)</option>
+            </optgroup>
+            <optgroup label="4:3 &amp; 3:4 Classic">
+              <option value="640x480">640x480 (4:3 VGA)</option>
+              <option value="896x672">896x672 (4:3 Landscape)</option>
+              <option value="1024x768">1024x768 (4:3 High)</option>
+              <option value="1536x1152">1536x1152 (4:3 1.5K)</option>
+              <option value="2048x1536">2048x1536 (4:3 2K)</option>
+              <option value="480x640">480x640 (3:4 Portrait)</option>
+              <option value="672x896">672x896 (3:4 Portrait)</option>
+              <option value="768x1024">768x1024 (3:4 High)</option>
+              <option value="1152x1536">1152x1536 (3:4 1.5K)</option>
+              <option value="1536x2048">1536x2048 (3:4 2K)</option>
+            </optgroup>
+            <optgroup label="3:2, 2:3 &amp; 21:9 Cinema">
+              <option value="768x512">768x512 (3:2 Landscape)</option>
+              <option value="1152x768">1152x768 (3:2 High)</option>
+              <option value="1536x1024">1536x1024 (3:2 1.5K)</option>
+              <option value="512x768">512x768 (2:3 Portrait)</option>
+              <option value="768x1152">768x1152 (2:3 High)</option>
+              <option value="1024x1536">1024x1536 (2:3 1.5K)</option>
+              <option value="1344x576">1344x576 (21:9 Ultrawide)</option>
+              <option value="1664x704">1664x704 (21:9 Native Max)</option>
+              <option value="2560x1088">2560x1088 (21:9 UW-FHD)</option>
+            </optgroup>
+            <optgroup label="Diagnostics">
+              <option value="256x256">256x256 (Dev PPM check)</option>
+            </optgroup>
           </select>
         </div>
         <div>
@@ -529,8 +557,8 @@ textarea { min-height: 104px; resize: vertical; }
 
       <div class="row">
         <div>
-          <label for="seconds">Duration (seconds: 1, or 5–14.375)</label>
-          <input id="seconds" type="number" min="1" max="14.375" step="0.125" value="5">
+          <label for="seconds">Duration (seconds: 1, or 5–60)</label>
+          <input id="seconds" type="number" min="1" max="60.417" step="0.125" value="5">
         </div>
         <div>
           <label for="seed">Seed (empty = 42)</label>
@@ -727,7 +755,7 @@ function applyMatchedVideoSettings() {
     if (dur < 3) {
       snapped = 1;
     } else {
-      snapped = Math.min(14.375, Math.max(5, Math.round(dur * 8) / 8));
+      snapped = Math.min(60, Math.max(5, Math.round(dur * 8) / 8));
     }
     $("seconds").value = String(snapped);
   }

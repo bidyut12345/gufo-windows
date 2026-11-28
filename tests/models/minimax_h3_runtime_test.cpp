@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -58,7 +59,8 @@ std::uint64_t WriteSafetensors(const std::filesystem::path& path,
     for (std::uint64_t dimension : tensor.shape) {
       elements *= dimension;
     }
-    const std::uint64_t element_bytes = tensor.dtype == "BF16" ? 2 : 4;
+    const std::uint64_t element_bytes =
+        (tensor.dtype == "BF16" || tensor.dtype == "F16") ? 2 : 4;
     tensor.begin = offset;
     tensor.end = offset + elements * element_bytes;
     offset = tensor.end;
@@ -472,6 +474,104 @@ void TestCancellationAndPhasePeaks() {
          "phase residency reports independent peaks");
 }
 
+void TestCurveAdalnF16AndCustomIndex() {
+  TemporaryDirectory temporary("gufo-h3-comfy-runtime");
+  const std::filesystem::path root = temporary.path();
+  std::vector<TensorSpec> text = {
+      {"model.language_model.embed_tokens.weight", "BF16", {4}}};
+  std::vector<TensorSpec> transformer = {
+      {"adaln_t_table", "F32", {4, 2}},
+      {"blocks.0.adaln_proj.linear.bias", "F16", {4}},
+      {"blocks.0.attn.qkv_proj.weight", "BF16", {8}},
+  };
+  std::vector<TensorSpec> video = {{"decoder.proj_out.weight", "F32", {4}}};
+  std::vector<TensorSpec> audio = {{"decoder.weight", "F32", {4}}};
+
+  const auto write_shard = [&](const std::string& rel,
+                               std::vector<TensorSpec>* specs) {
+    return std::make_pair(rel, WriteSafetensors(root / rel, specs));
+  };
+  const auto s_text =
+      write_shard("Ref2VA/text_encoder/model-00001-of-00001.safetensors", &text);
+  const auto s_dit =
+      write_shard("Ref2VA/transformer/custom_s3.safetensors", &transformer);
+  const auto s_vid =
+      write_shard("Ref2VA/video_vae/source/model.safetensors", &video);
+  const auto s_aud =
+      write_shard("Ref2VA/audio_vae/model.safetensors", &audio);
+
+  WriteText(root / "Ref2VA/text_encoder/model.safetensors.index.json",
+            "{\"weight_map\":{\"model.language_model.embed_tokens.weight\":"
+            "\"model-00001-of-00001.safetensors\"}}");
+  WriteText(root / "Ref2VA/transformer/custom_s3.safetensors.index.json",
+            "{\"weight_map\":{"
+            "\"adaln_t_table\":\"custom_s3.safetensors\","
+            "\"blocks.0.adaln_proj.linear.bias\":\"custom_s3.safetensors\","
+            "\"blocks.0.attn.qkv_proj.weight\":\"custom_s3.safetensors\"}}");
+
+  std::ostringstream manifest;
+  manifest << "{\"schema\":\"gufo.minimax-h3-source.v1\","
+           << "\"model_kind\":\"minimax-h3-ref2va-int8\","
+           << "\"revision\":\"42ed227ee7df40d41602854ae760620d6eb651fe\","
+           << "\"components\":["
+           << "{\"name\":\"text_encoder\",\"directory\":\"Ref2VA/"
+              "text_encoder\",\"index\":\"model.safetensors.index.json\"},"
+           << "{\"name\":\"transformer\",\"directory\":\"Ref2VA/"
+              "transformer\",\"index\":\"custom_s3.safetensors.index.json\"}"
+           << "],\"files\":[";
+  const std::array<std::pair<std::string, std::uint64_t>, 4> shards = {
+      s_text, s_dit, s_vid, s_aud};
+  for (std::size_t i = 0; i < shards.size(); ++i) {
+    if (i != 0) manifest << ',';
+    manifest << "{\"path\":\"" << shards[i].first
+             << "\",\"size\":" << shards[i].second << '}';
+  }
+  manifest << "],\"tensors\":[";
+  struct Entry {
+    std::string component;
+    std::string shard;
+    TensorSpec spec;
+  };
+  std::vector<Entry> entries;
+  for (const auto& t : text) entries.push_back({"text_encoder", s_text.first, t});
+  for (const auto& t : transformer)
+    entries.push_back({"transformer", s_dit.first, t});
+  for (const auto& t : video) entries.push_back({"video_vae", s_vid.first, t});
+  for (const auto& t : audio) entries.push_back({"audio_vae", s_aud.first, t});
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (i != 0) manifest << ',';
+    const auto& e = entries[i];
+    manifest << "{\"component\":\"" << e.component << "\",\"name\":\""
+             << e.spec.name << "\",\"dtype\":\"" << e.spec.dtype
+             << "\",\"shape\":[";
+    for (std::size_t d = 0; d < e.spec.shape.size(); ++d) {
+      if (d != 0) manifest << ',';
+      manifest << e.spec.shape[d];
+    }
+    manifest << "],\"shard\":\"" << e.shard << "\",\"data_offsets\":["
+             << e.spec.begin << ',' << e.spec.end << "],\"byte_count\":"
+             << (e.spec.end - e.spec.begin) << '}';
+  }
+  manifest << "]}";
+  WriteText(root / "source-manifest.json", manifest.str());
+
+  std::string error;
+  const auto inventory = ModelInventory::Inspect(
+      root, root / "source-manifest.json", InspectionOptions{false}, &error);
+  Expect(inventory.has_value(), error);
+  Expect(inventory->is_ref2va(), "Ref2VA variant parsed");
+  Expect(inventory->has_adaln_curves(), "adaln_t_table sets curve mode");
+  Expect(inventory->has_planar_qkv(), "curve checkpoint enables planar QKV");
+  const auto* table = inventory->FindTensor("adaln_t_table");
+  Expect(table != nullptr && table->phase == Phase::kAdaLnPrecompute,
+         "adaln_t_table assigned to AdaLnPrecompute phase");
+  const auto* bias = inventory->FindTensor("blocks.0.adaln_proj.linear.bias");
+  Expect(bias != nullptr &&
+             bias->dtype == gufo::minimax_h3::DType::kFloat16 &&
+             bias->payload_bytes == 8U,
+         "F16 tensor parsed with 2-byte elements");
+}
+
 }  // namespace
 
 int main() {
@@ -482,6 +582,7 @@ int main() {
   TestDeviceCopyAndMappedResidency();
   TestFailureInjectionIsTransactional();
   TestCancellationAndPhasePeaks();
+  TestCurveAdalnF16AndCustomIndex();
   std::cout << "MiniMax H3 runtime foundation tests passed.\n";
   return 0;
 }

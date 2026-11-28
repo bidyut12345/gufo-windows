@@ -193,7 +193,8 @@ private:
 
 [[nodiscard]] bool ApplyBf16WeightLoras(
     const TensorDescriptor& descriptor, std::uint16_t* device_weight,
-    const DitLoras* loras, void* hip_stream, std::string* error = nullptr);
+    const DitLoras* loras, void* hip_stream, std::string* error = nullptr,
+    bool planar_qkv = false);
 
 }  // namespace gufo::minimax_h3
 

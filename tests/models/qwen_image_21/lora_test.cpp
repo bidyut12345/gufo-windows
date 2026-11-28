@@ -46,6 +46,8 @@ float FromHalf(std::uint16_t bits) {
 // Exact for the fixture values (normal halves), infinity on overflow.
 std::uint16_t ToHalf(float value) {
   const std::uint16_t sign = std::signbit(value) ? 0x8000 : 0;
+  if (std::isnan(value))
+    return sign | 0x7e00;
   if (value == 0)
     return sign;
   if (std::fabs(value) >= 65520)

@@ -94,6 +94,56 @@ __global__ void Int8ToBf16(const std::int8_t* x, const float* scale, B* y,
   }
 }
 
+// Fused INT8 dequantize and inverse Regular Hadamard Transform for
+// ComfyUI `.comfy_quant` (`convrot`) weights; `row` uses blockIdx.x so
+// large embedding tables (>65535 rows) remain within grid.y limits.
+__global__ void Int8ConvrotToBf16(const std::int8_t* x, const float* scale,
+                                  B* y, int rows, int cols,
+                                  std::size_t scale_count,
+                                  std::uint32_t groupsize) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int group = static_cast<int>(blockIdx.y);
+  const std::uint32_t tid = threadIdx.x;
+  if (row >= rows ||
+      static_cast<std::size_t>(group + 1) * groupsize >
+          static_cast<std::size_t>(cols)) {
+    return;
+  }
+  const std::size_t offset =
+      static_cast<std::size_t>(row) * cols +
+      static_cast<std::size_t>(group) * groupsize;
+  extern __shared__ float buf[];
+  float s = 1.0F;
+  if (scale != nullptr && scale_count != 0U) {
+    s = scale_count == 1U ? scale[0] : scale[row];
+  }
+  for (std::uint32_t i = tid; i < groupsize; i += blockDim.x) {
+    buf[i] = static_cast<float>(x[offset + i]) * s;
+  }
+  __syncthreads();
+  for (std::uint32_t stride = 1U; stride < groupsize; stride *= 4U) {
+    const std::uint32_t block_idx = tid / stride;
+    const std::uint32_t lane_off = tid % stride;
+    const std::uint32_t i0 = block_idx * (4U * stride) + lane_off;
+    const std::uint32_t i1 = i0 + stride;
+    const std::uint32_t i2 = i0 + 2U * stride;
+    const std::uint32_t i3 = i0 + 3U * stride;
+    const float a = buf[i0];
+    const float b = buf[i1];
+    const float c = buf[i2];
+    const float d = buf[i3];
+    const float half_sum = 0.5F * (a + b + c + d);
+    buf[i0] = half_sum - d;
+    buf[i1] = half_sum - c;
+    buf[i2] = half_sum - b;
+    buf[i3] = half_sum - a;
+    __syncthreads();
+  }
+  for (std::uint32_t i = tid; i < groupsize; i += blockDim.x) {
+    y[offset + i] = Bf16(buf[i]);
+  }
+}
+
 __global__ void Fp8E4M3ToBf16(const std::uint8_t* x, const float* scale, B* y,
                               std::size_t n, int cols,
                               std::size_t scale_count) {
@@ -1051,10 +1101,19 @@ Matrix Runtime::Raw(std::size_t bytes, bool exact) {
   return {owner, static_cast<std::uint16_t*>(owner.get()), 1, 1};
 }
 
-Matrix Runtime::New(int rows, int cols, bool exact) {
+Matrix Runtime::New(int rows, int cols) {
   if (rows <= 0 || cols <= 0)
     throw std::logic_error("empty Qwen-Image tensor");
-  auto m = Raw(static_cast<std::size_t>(rows) * cols * 2, exact);
+  auto m = Raw(static_cast<std::size_t>(rows) * cols * 2);
+  m.rows = rows;
+  m.cols = cols;
+  return m;
+}
+
+Matrix Runtime::NewExact(int rows, int cols) {
+  if (rows <= 0 || cols <= 0)
+    throw std::logic_error("empty Qwen-Image tensor");
+  auto m = Raw(static_cast<std::size_t>(rows) * cols * 2, /*exact=*/true);
   m.rows = rows;
   m.cols = cols;
   return m;
@@ -1128,7 +1187,7 @@ Runtime::StagedWeight Runtime::Stage(const qwen_image_21::Weight& w) {
   if (count / rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     throw std::runtime_error("Qwen-Image weight exceeds matrix dimensions");
   StagedWeight target{
-      .m = New(rows, static_cast<int>(count / rows), /*exact=*/true)};
+      .m = NewExact(rows, static_cast<int>(count / rows)), .raw = {}};
   if (w.dtype != WeightDType::kBf16)
     target.raw = Raw(w.bytes);
   return target;
@@ -1141,6 +1200,41 @@ bool IsAuxiliaryWeight(std::string_view name, const qwen_image_21::Weight& w) {
          name.ends_with("._weight_zero_point") ||
          name.ends_with(".weight_scale") || name.ends_with(".input_scale") ||
          name.ends_with(".comfy_quant");
+}
+
+std::uint32_t ConvrotGroupSize(const Weights& weights, std::string_view name,
+                               int cols) {
+  if (!name.ends_with(".weight"))
+    return 0U;
+  const std::string key =
+      std::string(name.substr(0, name.size() - 7U)) + ".comfy_quant";
+  if (!weights.Contains(key))
+    return 0U;
+  const auto& cq = weights.Get(key);
+  if (cq.dtype != WeightDType::kU8 || cq.bytes == 0U || cq.bytes > 4096U)
+    throw std::runtime_error("invalid Qwen-Image comfy_quant metadata: " + key);
+  const auto meta = json::parse(
+      std::string_view(static_cast<const char*>(cq.data), cq.bytes));
+  const auto* convrot = meta.find("convrot");
+  if (!convrot || !convrot->is_bool() || !convrot->as_bool())
+    return 0U;
+  std::uint32_t gs = 256U;
+  if (const auto* gs_val = meta.find("convrot_groupsize")) {
+    const double number = gs_val->as_double(-1);
+    if (!gs_val->is_number() || !std::isfinite(number) || number <= 0 ||
+        number > 4096 ||
+        number != static_cast<double>(static_cast<std::uint32_t>(number)))
+      throw std::runtime_error("unsupported Qwen-Image convrot_groupsize for " +
+                               std::string(name));
+    gs = static_cast<std::uint32_t>(number);
+  }
+  const bool valid_power_of_4 =
+      gs == 4U || gs == 16U || gs == 64U || gs == 256U || gs == 1024U;
+  if (!valid_power_of_4 || cols <= 0 ||
+      (static_cast<std::uint32_t>(cols) % gs) != 0U)
+    throw std::runtime_error("unsupported Qwen-Image convrot_groupsize for " +
+                             std::string(name));
+  return gs;
 }
 
 }  // namespace
@@ -1319,13 +1413,27 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
           scale_dev.data ? reinterpret_cast<const float*>(scale_dev.data)
                          : nullptr;
       if (w.dtype == WeightDType::kI8) {
-        Int8ToBf16<<<Blocks(count), 256, 0, stream_>>>(
-            reinterpret_cast<const std::int8_t*>(target.raw.data), scale_ptr,
-            Ptr(m), count, cols, scale_count);
+        const std::uint32_t convrot_gs = ConvrotGroupSize(weights_, name, cols);
+        if (convrot_gs != 0U) {
+          const dim3 grid(
+              static_cast<unsigned>(rows),
+              static_cast<unsigned>(cols / static_cast<int>(convrot_gs)));
+          Int8ConvrotToBf16<<<
+              grid, convrot_gs / 4U,
+              static_cast<std::size_t>(convrot_gs) * sizeof(float), stream_>>>(
+              reinterpret_cast<const std::int8_t*>(target.raw.data), scale_ptr,
+              Ptr(m), rows, cols, scale_count, convrot_gs);
+        } else {
+          Int8ToBf16<<<Blocks(count), 256, 0, stream_>>>(
+              reinterpret_cast<const std::int8_t*>(target.raw.data), scale_ptr,
+              Ptr(m), count, cols, scale_count);
+        }
+        Check(hipGetLastError());
       } else {
         Fp8E4M3ToBf16<<<Blocks(count), 256, 0, stream_>>>(
             reinterpret_cast<const std::uint8_t*>(target.raw.data), scale_ptr,
             Ptr(m), count, cols, scale_count);
+        Check(hipGetLastError());
       }
       recycle(std::move(scale_dev));
       recycle(std::move(target.raw));
@@ -1341,7 +1449,7 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
   }
 
   if (!m.packed && (packed_convolution || dense_pack)) {
-    auto packed = New(rows, cols, /*exact=*/true);
+    auto packed = NewExact(rows, cols);
     PackDense16(m.data, packed.data, rows, cols, stream_);
     packed.packed = true;
     recycle(std::move(m));
@@ -1463,7 +1571,7 @@ void Runtime::MergeLoras(Matrix& weight, const Matrix* fp32_base,
       factor_buffers.push_back(std::move(up));
       factor_buffers.push_back(std::move(down));
     }
-    auto packed = New(weight.rows, weight.cols, /*exact=*/true);
+    auto packed = NewExact(weight.rows, weight.cols);
     if (!MergeLoraPackDense16(weight.data, packed.data, weight.rows,
                               weight.cols, factors.data(),
                               static_cast<int>(terms.size()), stream_))

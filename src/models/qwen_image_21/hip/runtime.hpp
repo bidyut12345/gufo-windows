@@ -238,7 +238,7 @@ private:
     Matrix m, raw;
   };
   Matrix Raw(std::size_t bytes, bool exact = false);
-  Matrix New(int rows, int cols, bool exact = false);
+  Matrix NewExact(int rows, int cols);
   Matrix PackedInput(const Matrix& x);
   void UploadMapped(void* device, const void* host, std::size_t bytes);
   StagedWeight Stage(const qwen_image_21::Weight& w);

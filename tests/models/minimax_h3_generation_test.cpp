@@ -107,7 +107,10 @@ void TestDurations() {
                                                      {"12", 294},
                                                      {"13", 328},
                                                      {"14", 345},
-                                                     {"14.375", 345}}) {
+                                                     {"14.375", 345},
+                                                     {"15", 362},
+                                                     {"30", 736},
+                                                     {"60", 1450}}) {
     Check(h3::ResolveDurationFrames(seconds) == frames,
           "duration uses the official 24-fps VAE grid");
     auto parameters = h3::ResolveGenerationPreset("exact-1344x768");
@@ -116,9 +119,25 @@ void TestDurations() {
     Check(h3::ValidateGenerationParameters(*parameters, &error), error);
   }
   for (const auto seconds :
-       {"", "0", "2", "4.99", "14.376", "15", "16", "nan", "inf", "5x"}) {
+       {"", "0", "2", "4.99", "60.418", "61", "120", "nan", "inf", "5x"}) {
     Check(!h3::ResolveDurationFrames(seconds),
           "invalid or over-limit aligned duration is rejected");
+  }
+  {
+    std::string error;
+    const auto single = h3::PlanGenerationSegments(345, &error);
+    Check(single.has_value() && single->size() == 1U && (*single)[0] == 345,
+          "single-segment plan keeps <= 345 frames in one pass");
+    const auto seg30 = h3::PlanGenerationSegments(736, &error);
+    Check(seg30.has_value() && seg30->size() == 3U,
+          "30-second plan splits into 3 chained segments");
+    const auto seg60 = h3::PlanGenerationSegments(1450, &error);
+    Check(seg60.has_value() && seg60->size() == 5U,
+          "60-second plan splits into 5 chained segments");
+    for (const int f : *seg60) {
+      Check(f >= 5 && f <= h3::kH3MaximumFrames && (f - 5) % 17 == 0,
+            "every chained segment stays within 345 aligned frames");
+    }
   }
 }
 

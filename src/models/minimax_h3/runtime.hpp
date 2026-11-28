@@ -18,6 +18,7 @@ namespace gufo::minimax_h3 {
 
 enum class DType : std::uint8_t {
   kBFloat16,
+  kFloat16,
   kFloat32,
   kInt32,
   kInt8,
@@ -104,6 +105,12 @@ public:
   [[nodiscard]] bool is_ref2va() const noexcept {
     return variant_ == ModelVariant::kRef2va;
   }
+  [[nodiscard]] bool has_adaln_curves() const noexcept {
+    return has_adaln_curves_;
+  }
+  [[nodiscard]] bool has_planar_qkv() const noexcept {
+    return has_planar_qkv_;
+  }
   [[nodiscard]] std::span<const TensorDescriptor> tensors() const noexcept {
     return tensors_;
   }
@@ -122,6 +129,8 @@ public:
 private:
   std::filesystem::path model_root_;
   ModelVariant variant_{ModelVariant::kFl2va};
+  bool has_adaln_curves_{false};
+  bool has_planar_qkv_{false};
   std::vector<TensorDescriptor> tensors_;
   std::vector<ShardDescriptor> shards_;
   std::unordered_map<std::string, std::size_t> tensor_index_;

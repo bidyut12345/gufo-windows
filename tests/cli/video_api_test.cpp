@@ -634,7 +634,8 @@ void TestDurations(const std::filesystem::path& root) {
   for (const auto size : {"512x512", "1344x768"}) {
     for (const auto& [seconds, frames] :
          std::vector<std::pair<std::string, int>>{
-             {"5", 124}, {"8", 192}, {"10", 243}, {"14.375", 345}}) {
+             {"5", 124}, {"8", 192}, {"10", 243}, {"14.375", 345},
+             {"30", 736}, {"60", 1450}}) {
       const auto response =
           Send(service, "POST", "/v1/videos",
                "{\"model\":\"minimax-h3\",\"prompt\":\"x\",\"size\":\"" +
@@ -660,7 +661,7 @@ void TestDurations(const std::filesystem::path& root) {
   Check(runner.latest().parameters.frames == 345,
         "multipart resolves the maximum aligned duration");
 
-  for (const auto seconds : {"0", "4", "14.376", "15", "16"}) {
+  for (const auto seconds : {"0", "4", "60.418", "61", "120"}) {
     const auto response =
         Send(service, "POST", "/v1/videos",
              "{\"model\":\"minimax-h3\",\"prompt\":\"x\",\"seconds\":\"" +

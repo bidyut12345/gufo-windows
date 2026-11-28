@@ -20,6 +20,7 @@
 
 #include <gufo/ext/platform/mapped_file.hpp>
 #include "src/models/minimax_h3/attention.hip.hpp"
+#include "src/models/minimax_h3/comfy_quant.hip.hpp"
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
@@ -469,13 +470,27 @@ bool LoadWeight(const ModelInventory& inventory,
     const float* scale_ptr =
         scale_count != 0U ? scale_dev.As<float>() : nullptr;
     const bool repack_qkv =
+        inventory.has_planar_qkv() &&
         descriptor.name.ends_with("attn.qkv_proj.weight") && rows == 21504U &&
         cols != 0U;
     if (descriptor.dtype == DType::kInt8) {
-      DitDequantInt8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
-          raw_buffer.As<std::int8_t>(), scale_ptr,
-          output->storage.As<std::uint16_t>(), bytes, cols, scale_count,
-          repack_qkv);
+      const auto convrot_gs =
+          ReadComfyConvrotGroupSize(inventory, descriptor, error);
+      if (!convrot_gs.has_value()) {
+        output->storage.Reset();
+        return false;
+      }
+      if (*convrot_gs > 0U) {
+        LaunchDequantInt8ConvrotToBf16(
+            raw_buffer.As<std::int8_t>(), scale_ptr,
+            output->storage.As<std::uint16_t>(), rows, cols, scale_count,
+            *convrot_gs, repack_qkv, stream);
+      } else {
+        DitDequantInt8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
+            raw_buffer.As<std::int8_t>(), scale_ptr,
+            output->storage.As<std::uint16_t>(), bytes, cols, scale_count,
+            repack_qkv);
+      }
     } else {
       DitDequantFp8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
           raw_buffer.As<std::uint8_t>(), scale_ptr,
@@ -495,6 +510,34 @@ bool LoadWeight(const ModelInventory& inventory,
       output->storage.Reset();
       return false;
     }
+  } else if (descriptor.dtype == DType::kBFloat16 &&
+             inventory.has_planar_qkv() &&
+             descriptor.name.ends_with("attn.qkv_proj.weight") &&
+             descriptor.shape.size() == 2U && descriptor.shape[0] == 21504U &&
+             descriptor.shape[1] != 0U) {
+    DeviceBuffer repacked;
+    if (!repacked.Allocate(bytes, error)) {
+      output->storage.Reset();
+      return false;
+    }
+    dit_ops::LaunchRepackPlanarQkvBf16(
+        output->storage.As<std::uint16_t>(), repacked.As<std::uint16_t>(),
+        static_cast<std::size_t>(descriptor.shape[0]),
+        static_cast<std::size_t>(descriptor.shape[1]), stream);
+    const hipError_t launch_status = hipGetLastError();
+    if (launch_status != hipSuccess) {
+      SetError(error, HipError("launch repack MiniMax H3 DiT QKV weight",
+                               launch_status));
+      output->storage.Reset();
+      return false;
+    }
+    const hipError_t sync_status = hipStreamSynchronize(stream);
+    if (sync_status != hipSuccess) {
+      SetError(error, HipError("repack MiniMax H3 DiT QKV weight", sync_status));
+      output->storage.Reset();
+      return false;
+    }
+    output->storage = std::move(repacked);
   }
   output->descriptor = &descriptor;
   return true;
@@ -558,7 +601,7 @@ __global__ void DitAddLokrDeltaBf16Kernel(std::uint16_t* weight,
 
 bool ApplyLokrTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
                     std::span<const LokrTerm> terms, hipStream_t stream,
-                    std::string* error) {
+                    std::string* error, bool planar_qkv) {
   if (terms.empty() || weight_storage == nullptr || desc.shape.size() != 2U) {
     return true;
   }
@@ -570,7 +613,7 @@ bool ApplyLokrTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
   }
   const bool quantized =
       desc.dtype == DType::kInt8 || desc.dtype == DType::kFloat8E4M3;
-  const bool repack_qkv = quantized &&
+  const bool repack_qkv = (quantized || planar_qkv) &&
                           desc.name.ends_with("attn.qkv_proj.weight") &&
                           rows == 21504U && cols != 0U;
   const unsigned threads = 256U;
@@ -608,7 +651,7 @@ bool ApplyLokrTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
 
 bool ApplyLoraTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
                     std::span<const LoraTerm> terms, hipStream_t stream,
-                    rocblas_handle blas, std::string* error) {
+                    rocblas_handle blas, std::string* error, bool planar_qkv) {
   if (terms.empty() || weight_storage == nullptr || desc.shape.size() != 2U) {
     return true;
   }
@@ -706,7 +749,7 @@ bool ApplyLoraTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
   }
   const bool quantized = desc.dtype == DType::kInt8 ||
                          desc.dtype == DType::kFloat8E4M3;
-  const bool repack_qkv = quantized &&
+  const bool repack_qkv = (quantized || planar_qkv) &&
                           desc.name.ends_with("attn.qkv_proj.weight") &&
                           rows == 21504U && cols != 0U;
   const unsigned threads = 256U;
@@ -729,7 +772,8 @@ bool ApplyBf16WeightLorasWithHandle(const TensorDescriptor& desc,
                                     std::uint16_t* weight_storage,
                                     const DitLoras* loras, hipStream_t stream,
                                     rocblas_handle* shared_blas,
-                                    std::string* error) {
+                                    std::string* error,
+                                    bool planar_qkv = false) {
   if (loras == nullptr || weight_storage == nullptr || desc.shape.size() != 2U ||
       (loras->terms.empty() && loras->lokr_terms.empty())) {
     return true;
@@ -750,13 +794,14 @@ bool ApplyBf16WeightLorasWithHandle(const TensorDescriptor& desc,
       }
     }
     if (!ApplyLoraTerms(desc, weight_storage, it->second, stream, *shared_blas,
-                        error)) {
+                        error, planar_qkv)) {
       return false;
     }
   }
   const auto lit = loras->lokr_terms.find(desc.name);
   if (lit != loras->lokr_terms.end() && !lit->second.empty()) {
-    if (!ApplyLokrTerms(desc, weight_storage, lit->second, stream, error)) {
+    if (!ApplyLokrTerms(desc, weight_storage, lit->second, stream, error,
+                        planar_qkv)) {
       return false;
     }
   }
@@ -1289,7 +1334,8 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
                                  &impl->fc1_weight, &impl->fc2_weight}) {
       if (!ApplyBf16WeightLorasWithHandle(
               *weight->descriptor, weight->storage.As<std::uint16_t>(),
-              options.loras.get(), impl->stream, &lora_blas, error)) {
+              options.loras.get(), impl->stream, &lora_blas, error,
+              inventory.has_planar_qkv())) {
         lora_ok = false;
         break;
       }
@@ -2079,14 +2125,15 @@ double DitBlockSession::load_ms() const noexcept {
 
 bool ApplyBf16WeightLoras(const TensorDescriptor& descriptor,
                           std::uint16_t* device_weight, const DitLoras* loras,
-                          void* hip_stream, std::string* error) {
+                          void* hip_stream, std::string* error,
+                          bool planar_qkv) {
   if (loras == nullptr || device_weight == nullptr || hip_stream == nullptr) {
     return true;
   }
   rocblas_handle lora_blas = nullptr;
   const bool ok = ApplyBf16WeightLorasWithHandle(
       descriptor, device_weight, loras, static_cast<hipStream_t>(hip_stream),
-      &lora_blas, error);
+      &lora_blas, error, planar_qkv);
   if (lora_blas != nullptr) {
     (void)rocblas_destroy_handle(lora_blas);
   }

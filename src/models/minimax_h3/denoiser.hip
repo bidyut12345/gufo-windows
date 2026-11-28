@@ -21,6 +21,7 @@
 
 #include <gufo/ext/platform/mapped_file.hpp>
 #include <gufo/ext/platform/os_info.hpp>
+#include "src/models/minimax_h3/comfy_quant.hip.hpp"
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
@@ -174,8 +175,12 @@ bool HasShape(const TensorDescriptor& descriptor, DType dtype,
   const bool dtype_ok =
       descriptor.dtype == dtype ||
       (dtype == DType::kBFloat16 &&
-       (descriptor.dtype == DType::kInt8 ||
-        descriptor.dtype == DType::kFloat8E4M3));
+       (descriptor.dtype == DType::kFloat16 ||
+        descriptor.dtype == DType::kInt8 ||
+        descriptor.dtype == DType::kFloat8E4M3)) ||
+      (dtype == DType::kFloat32 &&
+       (descriptor.dtype == DType::kBFloat16 ||
+        descriptor.dtype == DType::kFloat16));
   return dtype_ok &&
          descriptor.shape ==
              std::vector<std::uint64_t>(shape.begin(), shape.end());
@@ -350,35 +355,18 @@ __global__ void DenDequantFp8ToBf16Kernel(const std::uint8_t* src,
   }
 }
 
-bool LoadTensor(const ModelInventory& inventory,
-                const TensorDescriptor& descriptor, int device,
-                hipStream_t stream, void* staging, std::size_t staging_bytes,
-                const CancellationToken* cancellation, DeviceBuffer* output,
-                std::string* error) {
-  const bool quantized = descriptor.dtype == DType::kInt8 ||
-                         descriptor.dtype == DType::kFloat8E4M3;
-  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max()) {
-    SetError(error, "MiniMax H3 tensor exceeds addressable memory");
-    return false;
-  }
-  const std::size_t bytes = static_cast<std::size_t>(descriptor.payload_bytes);
-  DeviceBuffer raw_buffer;
-  if (quantized) {
-    if (!raw_buffer.Allocate(bytes, error) ||
-        !output->Allocate(bytes * 2U, error)) {
-      return false;
-    }
-  } else if (!output->Allocate(bytes, error)) {
-    return false;
-  }
-  void* upload_dst = quantized ? raw_buffer.data() : output->data();
+bool UploadTensorBytes(const ModelInventory& inventory,
+                       const TensorDescriptor& descriptor, int device,
+                       hipStream_t stream, void* staging,
+                       std::size_t staging_bytes,
+                       const CancellationToken* cancellation, void* upload_dst,
+                       std::size_t bytes, std::string* error) {
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
   std::string open_error;
   const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
   if (!platform::FileValid(file)) {
     SetError(error, "cannot open MiniMax H3 shard " + path.string() + ": " +
                         open_error);
-    output->Reset();
     return false;
   }
   std::size_t copied = 0;
@@ -422,9 +410,112 @@ bool LoadTensor(const ModelInventory& inventory,
     copied += chunk;
   }
   platform::CloseFile(file);
-  if (!success) {
+  return success;
+}
+
+void LoadTensorScale(const ModelInventory& inventory,
+                     const TensorDescriptor& descriptor, std::size_t rows,
+                     hipStream_t stream, DeviceBuffer* scale_dev,
+                     std::size_t* scale_count, std::string* error) {
+  *scale_count = 0;
+  if (!descriptor.name.ends_with(".weight")) {
+    return;
+  }
+  const std::string base =
+      descriptor.name.substr(0, descriptor.name.size() - 7U);
+  const TensorDescriptor* scale_desc =
+      inventory.FindTensor(base + "._weight_scale");
+  if (scale_desc == nullptr) {
+    scale_desc = inventory.FindTensor(base + ".weight_scale");
+  }
+  if (scale_desc == nullptr || scale_desc->dtype != DType::kFloat32 ||
+      scale_desc->payload_bytes < 4U) {
+    return;
+  }
+  const std::size_t sc =
+      static_cast<std::size_t>(scale_desc->payload_bytes / 4U);
+  if (sc != 1U && sc != rows) {
+    return;
+  }
+  std::vector<float> host_scale(sc);
+  const std::filesystem::path spath =
+      inventory.model_root() / scale_desc->shard;
+  const platform::PlatformFile sfile = platform::OpenReadFile(spath, nullptr);
+  if (!platform::FileValid(sfile)) {
+    return;
+  }
+  std::size_t sread = 0;
+  while (sread < scale_desc->payload_bytes) {
+    const std::size_t r = platform::ReadFileAt(
+        sfile, reinterpret_cast<std::byte*>(host_scale.data()) + sread,
+        scale_desc->payload_bytes - sread, scale_desc->file_offset + sread);
+    if (r == 0) {
+      break;
+    }
+    sread += r;
+  }
+  platform::CloseFile(sfile);
+  if (sread == scale_desc->payload_bytes &&
+      scale_dev->Allocate(scale_desc->payload_bytes, error) &&
+      hipMemcpyAsync(scale_dev->data(), host_scale.data(),
+                     scale_desc->payload_bytes, hipMemcpyHostToDevice,
+                     stream) == hipSuccess) {
+    *scale_count = sc;
+  }
+}
+
+bool LoadTensor(const ModelInventory& inventory,
+                const TensorDescriptor& descriptor, int device,
+                hipStream_t stream, void* staging, std::size_t staging_bytes,
+                const CancellationToken* cancellation, DeviceBuffer* output,
+                std::string* error) {
+  const bool quantized = descriptor.dtype == DType::kInt8 ||
+                         descriptor.dtype == DType::kFloat8E4M3;
+  const bool is_f16 = descriptor.dtype == DType::kFloat16;
+  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max()) {
+    SetError(error, "MiniMax H3 tensor exceeds addressable memory");
+    return false;
+  }
+  const std::size_t bytes = static_cast<std::size_t>(descriptor.payload_bytes);
+  DeviceBuffer raw_buffer;
+  if (quantized) {
+    if (!raw_buffer.Allocate(bytes, error) ||
+        !output->Allocate(bytes * 2U, error)) {
+      return false;
+    }
+  } else if (is_f16) {
+    if (!raw_buffer.Allocate(bytes, error) || !output->Allocate(bytes, error)) {
+      return false;
+    }
+  } else if (!output->Allocate(bytes, error)) {
+    return false;
+  }
+  void* upload_dst =
+      (quantized || is_f16) ? raw_buffer.data() : output->data();
+  if (!UploadTensorBytes(inventory, descriptor, device, stream, staging,
+                         staging_bytes, cancellation, upload_dst, bytes,
+                         error)) {
     output->Reset();
     return false;
+  }
+  if (is_f16) {
+    dit_ops::LaunchF16ToBf16(raw_buffer.As<std::uint16_t>(),
+                             output->As<std::uint16_t>(),
+                             bytes / sizeof(std::uint16_t), stream);
+    const hipError_t launch_status = hipGetLastError();
+    if (launch_status != hipSuccess) {
+      SetError(error, HipError("launch F16->BF16 MiniMax H3 tensor",
+                               launch_status));
+      output->Reset();
+      return false;
+    }
+    const hipError_t sync_status = hipStreamSynchronize(stream);
+    if (sync_status != hipSuccess) {
+      SetError(error, HipError("F16->BF16 MiniMax H3 tensor", sync_status));
+      output->Reset();
+      return false;
+    }
+    return true;
   }
   if (quantized) {
     DeviceBuffer scale_dev;
@@ -437,59 +528,33 @@ bool LoadTensor(const ModelInventory& inventory,
         descriptor.shape.size() == 2
             ? static_cast<std::size_t>(descriptor.shape[0])
             : 1U;
-    if (descriptor.name.ends_with(".weight")) {
-      const std::string base =
-          descriptor.name.substr(0, descriptor.name.size() - 7U);
-      const TensorDescriptor* scale_desc =
-          inventory.FindTensor(base + "._weight_scale");
-      if (scale_desc == nullptr) {
-        scale_desc = inventory.FindTensor(base + ".weight_scale");
-      }
-      if (scale_desc != nullptr && scale_desc->dtype == DType::kFloat32 &&
-          scale_desc->payload_bytes >= 4U) {
-        const std::size_t sc =
-            static_cast<std::size_t>(scale_desc->payload_bytes / 4U);
-        if (sc == 1U || sc == rows) {
-          std::vector<float> host_scale(sc);
-          const std::filesystem::path spath =
-              inventory.model_root() / scale_desc->shard;
-          const platform::PlatformFile sfile =
-              platform::OpenReadFile(spath, nullptr);
-          if (platform::FileValid(sfile)) {
-            std::size_t sread = 0;
-            while (sread < scale_desc->payload_bytes) {
-              const std::size_t r = platform::ReadFileAt(
-                  sfile, reinterpret_cast<std::byte*>(host_scale.data()) + sread,
-                  scale_desc->payload_bytes - sread,
-                  scale_desc->file_offset + sread);
-              if (r == 0) {
-                break;
-              }
-              sread += r;
-            }
-            platform::CloseFile(sfile);
-            if (sread == scale_desc->payload_bytes &&
-                scale_dev.Allocate(scale_desc->payload_bytes, error) &&
-                hipMemcpyAsync(scale_dev.data(), host_scale.data(),
-                               scale_desc->payload_bytes, hipMemcpyHostToDevice,
-                               stream) == hipSuccess) {
-              scale_count = sc;
-            }
-          }
-        }
-      }
-    }
+    LoadTensorScale(inventory, descriptor, rows, stream, &scale_dev,
+                    &scale_count, error);
     const unsigned threads = 256U;
     const unsigned blocks = static_cast<unsigned>((bytes + threads - 1U) / threads);
     const float* scale_ptr =
         scale_count != 0U ? scale_dev.As<float>() : nullptr;
     const bool repack_qkv =
+        inventory.has_planar_qkv() &&
         descriptor.name.ends_with("attn.qkv_proj.weight") && rows == 21504U &&
         cols != 0U;
     if (descriptor.dtype == DType::kInt8) {
-      DenDequantInt8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
-          raw_buffer.As<std::int8_t>(), scale_ptr,
-          output->As<std::uint16_t>(), bytes, cols, scale_count, repack_qkv);
+      const auto convrot_gs =
+          ReadComfyConvrotGroupSize(inventory, descriptor, error);
+      if (!convrot_gs.has_value()) {
+        output->Reset();
+        return false;
+      }
+      if (*convrot_gs > 0U) {
+        LaunchDequantInt8ConvrotToBf16(
+            raw_buffer.As<std::int8_t>(), scale_ptr,
+            output->As<std::uint16_t>(), rows, cols, scale_count, *convrot_gs,
+            repack_qkv, stream);
+      } else {
+        DenDequantInt8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
+            raw_buffer.As<std::int8_t>(), scale_ptr,
+            output->As<std::uint16_t>(), bytes, cols, scale_count, repack_qkv);
+      }
     } else {
       DenDequantFp8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
           raw_buffer.As<std::uint8_t>(), scale_ptr,
@@ -508,6 +573,126 @@ bool LoadTensor(const ModelInventory& inventory,
       output->Reset();
       return false;
     }
+  } else if (descriptor.dtype == DType::kBFloat16 &&
+             inventory.has_planar_qkv() &&
+             descriptor.name.ends_with("attn.qkv_proj.weight") &&
+             descriptor.shape.size() == 2U && descriptor.shape[0] == 21504U &&
+             descriptor.shape[1] != 0U) {
+    DeviceBuffer repacked;
+    if (!repacked.Allocate(bytes, error)) {
+      output->Reset();
+      return false;
+    }
+    dit_ops::LaunchRepackPlanarQkvBf16(
+        output->As<std::uint16_t>(), repacked.As<std::uint16_t>(),
+        static_cast<std::size_t>(descriptor.shape[0]),
+        static_cast<std::size_t>(descriptor.shape[1]), stream);
+    const hipError_t launch_status = hipGetLastError();
+    if (launch_status != hipSuccess) {
+      SetError(error, HipError("launch repack MiniMax H3 QKV tensor",
+                               launch_status));
+      output->Reset();
+      return false;
+    }
+    const hipError_t sync_status = hipStreamSynchronize(stream);
+    if (sync_status != hipSuccess) {
+      SetError(error, HipError("repack MiniMax H3 QKV tensor", sync_status));
+      output->Reset();
+      return false;
+    }
+    *output = std::move(repacked);
+  }
+  return true;
+}
+
+bool LoadTensorAsF32(const ModelInventory& inventory,
+                     const TensorDescriptor& descriptor, int device,
+                     hipStream_t stream, void* staging,
+                     std::size_t staging_bytes,
+                     const CancellationToken* cancellation,
+                     DeviceBuffer* output, std::string* error) {
+  if (descriptor.payload_bytes > std::numeric_limits<std::size_t>::max()) {
+    SetError(error, "MiniMax H3 F32 tensor exceeds addressable memory");
+    return false;
+  }
+  const std::size_t bytes = static_cast<std::size_t>(descriptor.payload_bytes);
+  if (descriptor.dtype == DType::kFloat32) {
+    if (!output->Allocate(bytes, error)) {
+      return false;
+    }
+    if (!UploadTensorBytes(inventory, descriptor, device, stream, staging,
+                           staging_bytes, cancellation, output->data(), bytes,
+                           error)) {
+      output->Reset();
+      return false;
+    }
+    return true;
+  }
+  const std::size_t elem_size = DTypeSize(descriptor.dtype);
+  if (elem_size == 0U) {
+    SetError(error, "unsupported MiniMax H3 F32 conversion dtype");
+    return false;
+  }
+  const std::size_t elements = bytes / elem_size;
+  DeviceBuffer raw_buffer;
+  if (!raw_buffer.Allocate(bytes, error) ||
+      !output->Allocate(elements * sizeof(float), error)) {
+    return false;
+  }
+  if (!UploadTensorBytes(inventory, descriptor, device, stream, staging,
+                         staging_bytes, cancellation, raw_buffer.data(), bytes,
+                         error)) {
+    output->Reset();
+    return false;
+  }
+  if (descriptor.dtype == DType::kBFloat16) {
+    dit_ops::LaunchBf16ToF32(raw_buffer.As<std::uint16_t>(),
+                             output->As<float>(), elements, stream);
+  } else if (descriptor.dtype == DType::kFloat16) {
+    dit_ops::LaunchF16ToF32(raw_buffer.As<std::uint16_t>(), output->As<float>(),
+                            elements, stream);
+  } else if (descriptor.dtype == DType::kInt8 ||
+             descriptor.dtype == DType::kFloat8E4M3) {
+    DeviceBuffer scale_dev;
+    std::size_t scale_count = 0;
+    const std::size_t cols =
+        descriptor.shape.size() == 2
+            ? static_cast<std::size_t>(descriptor.shape[1])
+            : elements;
+    const std::size_t rows =
+        descriptor.shape.size() == 2
+            ? static_cast<std::size_t>(descriptor.shape[0])
+            : 1U;
+    LoadTensorScale(inventory, descriptor, rows, stream, &scale_dev,
+                    &scale_count, error);
+    const float* scale_ptr =
+        scale_count != 0U ? scale_dev.As<float>() : nullptr;
+    if (descriptor.dtype == DType::kInt8) {
+      dit_ops::LaunchDequantInt8ToF32(raw_buffer.As<std::int8_t>(), scale_ptr,
+                                      output->As<float>(), elements, cols,
+                                      scale_count, stream);
+    } else {
+      dit_ops::LaunchDequantFp8ToF32(raw_buffer.As<std::uint8_t>(), scale_ptr,
+                                      output->As<float>(), elements, cols,
+                                      scale_count, stream);
+    }
+  } else {
+    SetError(error, "unsupported MiniMax H3 F32 tensor dtype: " +
+                        std::string(ToString(descriptor.dtype)));
+    output->Reset();
+    return false;
+  }
+  const hipError_t launch_status = hipGetLastError();
+  if (launch_status != hipSuccess) {
+    SetError(error, HipError("launch widen MiniMax H3 tensor", launch_status));
+    output->Reset();
+    return false;
+  }
+  const hipError_t sync_status = hipStreamSynchronize(stream);
+  if (sync_status != hipSuccess) {
+    SetError(error, HipError("widen MiniMax H3 tensor", sync_status));
+    output->Reset();
+    return false;
   }
   return true;
 }
@@ -741,7 +926,8 @@ public:
 
   bool Run(const float* weight, const float* input, float* output,
            std::size_t batch, std::size_t rows, std::size_t columns,
-           hipStream_t stream, std::string* error) {
+           hipStream_t stream, std::string* error, float alpha = 1.0F,
+           float beta = 0.0F) {
     if (handle_ == nullptr || batch == 0 || rows == 0 || columns == 0 ||
         batch >
             static_cast<std::size_t>(std::numeric_limits<rocblas_int>::max()) ||
@@ -753,8 +939,6 @@ public:
       SetError(error, "invalid MiniMax H3 F32 projection GEMM");
       return false;
     }
-    constexpr float alpha = 1.0F;
-    constexpr float beta = 0.0F;
     const rocblas_status status = rocblas_gemm_ex(
         handle_, rocblas_operation_transpose, rocblas_operation_none,
         static_cast<rocblas_int>(rows), static_cast<rocblas_int>(batch),
@@ -775,6 +959,164 @@ public:
 private:
   rocblas_handle handle_{nullptr};
 };
+
+bool HasDenseAdalnLora(const DitLoras* loras) {
+  if (loras == nullptr) {
+    return false;
+  }
+  for (const auto& [target, terms] : loras->terms) {
+    if (!target.ends_with("adaln_proj.linear.weight")) {
+      continue;
+    }
+    for (const auto& term : terms) {
+      if (term.patch != nullptr &&
+          term.patch->cols == static_cast<int>(kTimeOutputWidth)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool TryLoadSiblingTimeEmbedder(
+    const ModelInventory& inventory, hipStream_t stream,
+    DeviceBuffer* in_weight, DeviceBuffer* in_bias, DeviceBuffer* out_weight,
+    DeviceBuffer* out_bias, std::string* error) {
+  const std::filesystem::path tx_dir =
+      inventory.model_root() / inventory.variant_dir() / "transformer";
+  const std::array<std::filesystem::path, 2> candidates = {
+      tx_dir / "time_embedder.safetensors",
+      tx_dir / "model.safetensors",
+  };
+  struct Spec {
+    const char* name;
+    std::vector<std::uint64_t> shape;
+    DeviceBuffer* target;
+  };
+  const std::array<Spec, 4> specs = {{
+      {"time_embedder.proj_in.weight", {kTimeHiddenWidth, kTimeInputWidth}, in_weight},
+      {"time_embedder.proj_in.bias", {kTimeHiddenWidth}, in_bias},
+      {"time_embedder.proj_out.weight", {kTimeOutputWidth, kTimeHiddenWidth}, out_weight},
+      {"time_embedder.proj_out.bias", {kTimeOutputWidth}, out_bias},
+  }};
+  for (const auto& path : candidates) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+      continue;
+    }
+    const platform::PlatformFile file = platform::OpenReadFile(path, nullptr);
+    if (!platform::FileValid(file)) {
+      continue;
+    }
+    const auto file_size = platform::FileSizeBytes(file);
+    std::uint64_t header_len = 0;
+    bool ok = file_size.has_value() && *file_size >= 8U;
+    if (ok) {
+      std::array<std::byte, 8> len_buf{};
+      std::size_t r = 0;
+      while (r < 8U) {
+        const std::size_t n = platform::ReadFileAt(file, len_buf.data() + r, 8U - r, r);
+        if (n == 0U) break;
+        r += n;
+      }
+      ok = r == 8U;
+      if (ok) {
+        std::memcpy(&header_len, len_buf.data(), 8U);
+        ok = header_len > 0U && header_len <= (64U << 20U) &&
+             header_len <= *file_size - 8U;
+      }
+    }
+    std::string header_str;
+    if (ok) {
+      header_str.resize(static_cast<std::size_t>(header_len));
+      std::size_t r = 0;
+      while (r < header_str.size()) {
+        const std::size_t n = platform::ReadFileAt(
+            file, header_str.data() + r, header_str.size() - r, 8U + r);
+        if (n == 0U) break;
+        r += n;
+      }
+      ok = r == header_str.size();
+    }
+    if (!ok) {
+      platform::CloseFile(file);
+      continue;
+    }
+    try {
+      const json::Value root = json::Parse(header_str);
+      const std::uint64_t payload_offset = 8U + header_len;
+      bool all_present = true;
+      for (const Spec& spec : specs) {
+        const json::Value* entry = root.Find(spec.name);
+        if (entry == nullptr || !entry->IsObject()) {
+          all_present = false;
+          break;
+        }
+        const json::Value* dt = entry->Find("dtype");
+        const json::Value* sh = entry->Find("shape");
+        const json::Value* off = entry->Find("data_offsets");
+        if (dt == nullptr || !dt->IsString() || dt->AsString() != "F32" ||
+            sh == nullptr || !sh->IsArray() || off == nullptr ||
+            !off->IsArray() || off->AsArray().size() != 2U) {
+          all_present = false;
+          break;
+        }
+        std::vector<std::uint64_t> actual_shape;
+        std::uint64_t elems = 1U;
+        for (const auto& dim : sh->AsArray()) {
+          actual_shape.push_back(dim.AsUint64());
+          elems *= dim.AsUint64();
+        }
+        const std::uint64_t b0 = off->AsArray()[0].AsUint64();
+        const std::uint64_t b1 = off->AsArray()[1].AsUint64();
+        if (actual_shape != spec.shape || b1 <= b0 ||
+            b1 - b0 != elems * sizeof(float) ||
+            payload_offset + b1 > *file_size) {
+          all_present = false;
+          break;
+        }
+      }
+      if (!all_present) {
+        platform::CloseFile(file);
+        continue;
+      }
+      for (const Spec& spec : specs) {
+        const auto& off = root.Find(spec.name)->Find("data_offsets")->AsArray();
+        const std::uint64_t b0 = off[0].AsUint64();
+        const std::size_t bytes = static_cast<std::size_t>(off[1].AsUint64() - b0);
+        std::vector<std::byte> host(bytes);
+        std::size_t r = 0;
+        while (r < bytes) {
+          const std::size_t n = platform::ReadFileAt(
+              file, host.data() + r, bytes - r, payload_offset + b0 + r);
+          if (n == 0U) break;
+          r += n;
+        }
+        if (r != bytes || !spec.target->Allocate(bytes, error) ||
+            hipMemcpyAsync(spec.target->data(), host.data(), bytes,
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+          platform::CloseFile(file);
+          for (const Spec& s : specs) s.target->Reset();
+          if (error != nullptr && error->empty()) {
+            SetError(error, "failed loading sibling MiniMax H3 time_embedder");
+          }
+          return false;
+        }
+      }
+      platform::CloseFile(file);
+      if (hipStreamSynchronize(stream) != hipSuccess) {
+        for (const Spec& s : specs) s.target->Reset();
+        SetError(error, "failed synchronizing sibling MiniMax H3 time_embedder");
+        return false;
+      }
+      return true;
+    } catch (const std::exception&) {
+      platform::CloseFile(file);
+      continue;
+    }
+  }
+  return false;
+}
 
 struct RefinerWeights {
   DeviceBuffer norm1;
@@ -832,7 +1174,7 @@ bool LoadRefinerBlock(const ModelInventory& inventory, std::size_t block,
     if (loras != nullptr && tensors[index]->shape.size() == 2U &&
         !ApplyBf16WeightLoras(*tensors[index],
                               buffers[index]->As<std::uint16_t>(), loras,
-                              stream, error)) {
+                              stream, error, inventory.has_planar_qkv())) {
       return false;
     }
     *loaded_bytes += tensors[index]->payload_bytes;
@@ -978,6 +1320,7 @@ struct DenoiserSession::Impl {
   DeviceBuffer uncond_audio_velocity_f32;
   DeviceBuffer uncond_rope_cos_device;
   DeviceBuffer uncond_rope_sin_device;
+  DeviceBuffer dense_adaln_time_embedding;
   DeviceBuffer previous_video_velocity_f32;
   DeviceBuffer previous_audio_velocity_f32;
   struct TeaCacheState {
@@ -996,6 +1339,8 @@ struct DenoiserSession::Impl {
   int active_blocks{static_cast<int>(kDitBlocks)};
   int reuse_interval{1};
   bool row_parallel_attention{true};
+  bool use_adaln_curves{false};
+  std::size_t adaln_input_width{kTimeOutputWidth};
   float cfg_scale{1.0F};
   DitAttentionHints attention_hints;
   DitAttentionHints uncond_attention_hints;
@@ -1031,6 +1376,16 @@ struct DenoiserSession::Impl {
             const CancellationToken* cancellation, std::string* error) {
     if (!LoadTensor(*inventory, descriptor, device, stream, staging,
                     kWeightStagingBytes, cancellation, output, error)) {
+      return false;
+    }
+    base_telemetry.cumulative_allocation_bytes += descriptor.payload_bytes;
+    return true;
+  }
+
+  bool LoadF32(const TensorDescriptor& descriptor, DeviceBuffer* output,
+               const CancellationToken* cancellation, std::string* error) {
+    if (!LoadTensorAsF32(*inventory, descriptor, device, stream, staging,
+                         kWeightStagingBytes, cancellation, output, error)) {
       return false;
     }
     base_telemetry.cumulative_allocation_bytes += descriptor.payload_bytes;
@@ -1291,6 +1646,125 @@ struct DenoiserSession::Impl {
   bool BuildTimeEmbedding(DeviceBuffer* output,
                           const CancellationToken* cancellation,
                           std::string* error) {
+    std::vector<float> times(time_rows.time_rows, 0.0F);
+    for (int step = 0; step < schedule.evaluations(); ++step) {
+      const std::size_t index = static_cast<std::size_t>(step);
+      times[time_rows.video_rows[index]] = 1.0F - schedule.video[index];
+      times[time_rows.audio_rows[index]] = 1.0F - schedule.audio[index];
+    }
+    for (std::size_t index = 0; index < time_rows.condition_rows.size();
+         ++index) {
+      times[time_rows.condition_rows[index]] =
+          std::max(1.0F - schedule.video[index],
+                   kH3KeyframeConditionTimestep);
+    }
+    if (const TensorDescriptor* table_desc =
+            inventory->FindTensor("adaln_t_table")) {
+      if (table_desc->dtype != DType::kFloat32 ||
+          table_desc->shape.size() != 2U || table_desc->shape[0] < 2U ||
+          table_desc->shape[1] < 1U ||
+          table_desc->payload_bytes !=
+              table_desc->shape[0] * table_desc->shape[1] * sizeof(float)) {
+        SetError(error, "MiniMax H3 adaln_t_table contract differs");
+        return false;
+      }
+      const std::size_t grid = static_cast<std::size_t>(table_desc->shape[0]);
+      const std::size_t dim = static_cast<std::size_t>(table_desc->shape[1]);
+      use_adaln_curves = true;
+      adaln_input_width = dim;
+      std::vector<float> table(grid * dim);
+      if (!ReadTensorHost(*inventory, *table_desc, table.data(),
+                          table.size() * sizeof(float), error)) {
+        return false;
+      }
+      std::vector<float> embedded(time_rows.time_rows * dim);
+      for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
+        const float t = std::clamp(times[row], 0.0F, 1.0F);
+        const float pos = t * static_cast<float>(grid - 1U);
+        const std::size_t i0 =
+            std::min(static_cast<std::size_t>(std::floor(pos)), grid - 2U);
+        const float frac = pos - static_cast<float>(i0);
+        for (std::size_t d = 0; d < dim; ++d) {
+          const float a = table[i0 * dim + d];
+          const float b = table[(i0 + 1U) * dim + d];
+          embedded[row * dim + d] = a + frac * (b - a);
+        }
+      }
+      if (!output->Allocate(embedded.size() * sizeof(float), error) ||
+          !CopyAsync(output->data(), embedded.data(), output->bytes(),
+                     hipMemcpyHostToDevice, "copy H3 curve time embedding",
+                     error)) {
+        return false;
+      }
+      base_telemetry.cumulative_allocation_bytes += output->bytes();
+      const hipError_t status = hipStreamSynchronize(stream);
+      if (status != hipSuccess) {
+        SetError(error,
+                 HipError("synchronize H3 curve time embedding", status));
+        return false;
+      }
+      if (HasDenseAdalnLora(loras.get())) {
+        DeviceBuffer in_w, in_b, out_w, out_b;
+        std::string sibling_error;
+        if (TryLoadSiblingTimeEmbedder(*inventory, stream, &in_w, &in_b, &out_w,
+                                       &out_b, &sibling_error)) {
+          std::vector<float> features(time_rows.time_rows * kTimeInputWidth);
+          for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
+            for (std::size_t index = 0; index < kTimeInputWidth / 2U; ++index) {
+              const float frequency =
+                  std::exp(-std::log(10000.0F) * static_cast<float>(index) /
+                           static_cast<float>(kTimeInputWidth / 2U));
+              const float angle = times[row] * frequency;
+              features[row * kTimeInputWidth + index] = std::cos(angle);
+              features[row * kTimeInputWidth + kTimeInputWidth / 2U + index] =
+                  std::sin(angle);
+            }
+          }
+          DeviceBuffer d_in, d_hidden, d_act, d_proj;
+          if (!d_in.Allocate(features.size() * sizeof(float), error) ||
+              !d_hidden.Allocate(
+                  time_rows.time_rows * kTimeHiddenWidth * sizeof(float),
+                  error) ||
+              !d_act.Allocate(d_hidden.bytes(), error) ||
+              !d_proj.Allocate(
+                  time_rows.time_rows * kTimeOutputWidth * sizeof(float),
+                  error) ||
+              !dense_adaln_time_embedding.Allocate(
+                  time_rows.time_rows * kTimeOutputWidth * sizeof(float),
+                  error) ||
+              !CopyAsync(d_in.data(), features.data(), d_in.bytes(),
+                         hipMemcpyHostToDevice,
+                         "copy H3 dense AdaLN timestep features", error)) {
+            return false;
+          }
+          dit_ops::LaunchF32Projection(
+              d_in.As<float>(), in_w.As<float>(), in_b.As<float>(),
+              d_hidden.As<float>(), time_rows.time_rows, kTimeInputWidth,
+              kTimeHiddenWidth, stream);
+          dit_ops::LaunchSiluF32(d_hidden.As<float>(), d_act.As<float>(),
+                                 time_rows.time_rows * kTimeHiddenWidth,
+                                 stream);
+          dit_ops::LaunchF32Projection(
+              d_act.As<float>(), out_w.As<float>(), out_b.As<float>(),
+              d_proj.As<float>(), time_rows.time_rows, kTimeHiddenWidth,
+              kTimeOutputWidth, stream);
+          dit_ops::LaunchSiluF32(d_proj.As<float>(),
+                                 dense_adaln_time_embedding.As<float>(),
+                                 time_rows.time_rows * kTimeOutputWidth,
+                                 stream);
+          if (!CheckLaunch("H3 dense AdaLN timestep embedding", error)) {
+            return false;
+          }
+          const hipError_t dense_sync = hipStreamSynchronize(stream);
+          if (dense_sync != hipSuccess) {
+            SetError(error, HipError("synchronize H3 dense AdaLN time embedding",
+                                     dense_sync));
+            return false;
+          }
+        }
+      }
+      return true;
+    }
     const TensorDescriptor* input_weight = RequireTensor(
         *inventory, "time_embedder.proj_in.weight", DType::kFloat32,
         {kTimeHiddenWidth, kTimeInputWidth}, error);
@@ -1306,18 +1780,6 @@ struct DenoiserSession::Impl {
     if (input_weight == nullptr || input_bias == nullptr ||
         output_weight == nullptr || output_bias == nullptr) {
       return false;
-    }
-    std::vector<float> times(time_rows.time_rows, 0.0F);
-    for (int step = 0; step < schedule.evaluations(); ++step) {
-      const std::size_t index = static_cast<std::size_t>(step);
-      times[time_rows.video_rows[index]] = 1.0F - schedule.video[index];
-      times[time_rows.audio_rows[index]] = 1.0F - schedule.audio[index];
-    }
-    for (std::size_t index = 0; index < time_rows.condition_rows.size();
-         ++index) {
-      times[time_rows.condition_rows[index]] =
-          std::max(1.0F - schedule.video[index],
-                   kH3KeyframeConditionTimestep);
     }
     std::vector<float> features(time_rows.time_rows * kTimeInputWidth);
     for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
@@ -1394,6 +1856,146 @@ struct DenoiserSession::Impl {
                          const CancellationToken* cancellation,
                          std::vector<std::uint16_t>* host_output,
                          std::string* error) {
+    if (use_adaln_curves) {
+      const TensorDescriptor* weight = RequireTensor(
+          *inventory, std::string(prefix) + ".linear.weight", DType::kBFloat16,
+          {output_width, adaln_input_width}, error);
+      const TensorDescriptor* bias =
+          RequireTensor(*inventory, std::string(prefix) + ".linear.bias",
+                        DType::kFloat32, {output_width}, error);
+      if (weight == nullptr || bias == nullptr) {
+        return false;
+      }
+      DeviceBuffer weight_device;
+      DeviceBuffer bias_device;
+      DeviceBuffer output_f32;
+      DeviceBuffer output;
+      if (!LoadF32(*weight, &weight_device, cancellation, error) ||
+          !LoadF32(*bias, &bias_device, cancellation, error) ||
+          !output_f32.Allocate(
+              time_rows.time_rows * output_width * sizeof(float), error) ||
+          !output.Allocate(
+              time_rows.time_rows * output_width * sizeof(std::uint16_t),
+              error)) {
+        return false;
+      }
+      base_telemetry.cumulative_allocation_bytes += output.bytes();
+      dit_ops::LaunchF32Projection(
+          time_embedding.As<float>(), weight_device.As<float>(),
+          bias_device.As<float>(), output_f32.As<float>(), time_rows.time_rows,
+          static_cast<std::uint32_t>(adaln_input_width),
+          static_cast<std::uint32_t>(output_width), stream);
+      if (!CheckLaunch("H3 curve AdaLN projection", error)) {
+        return false;
+      }
+      if (loras != nullptr) {
+        const auto it = loras->terms.find(weight->name);
+        if (it != loras->terms.end() && !it->second.empty()) {
+          for (const auto& term : it->second) {
+            if (term.patch == nullptr) {
+              continue;
+            }
+            const auto& patch = *term.patch;
+            if (patch.base_row != 0 ||
+                patch.rows != static_cast<int>(output_width) ||
+                patch.magnitude.data) {
+              SetError(error,
+                       "unsupported MiniMax H3 AdaLN LoRA patch layout for " +
+                           weight->name);
+              return false;
+            }
+            const float* emb_ptr = nullptr;
+            std::size_t emb_width = 0;
+            if (patch.cols == static_cast<int>(adaln_input_width)) {
+              emb_ptr = time_embedding.As<float>();
+              emb_width = adaln_input_width;
+            } else if (patch.cols == static_cast<int>(kTimeOutputWidth) &&
+                       dense_adaln_time_embedding.data() != nullptr) {
+              emb_ptr = dense_adaln_time_embedding.As<float>();
+              emb_width = kTimeOutputWidth;
+            } else {
+              continue;
+            }
+            if (patch.diff.data) {
+              const std::size_t diff_count = output_width * emb_width;
+              const auto diff_host = LoraFloats(patch.diff, 0, diff_count);
+              DeviceBuffer diff_dev;
+              if (!diff_dev.Allocate(diff_count * sizeof(float), error) ||
+                  !CopyAsync(diff_dev.data(), diff_host.data(),
+                             diff_dev.bytes(), hipMemcpyHostToDevice,
+                             "upload H3 AdaLN LoRA diff", error) ||
+                  !projection_gemm.Run(diff_dev.As<float>(), emb_ptr,
+                                       output_f32.As<float>(),
+                                       time_rows.time_rows, output_width,
+                                       emb_width, stream, error, term.strength,
+                                       1.0F)) {
+                return false;
+              }
+              const hipError_t sync = hipStreamSynchronize(stream);
+              if (sync != hipSuccess) {
+                SetError(error, HipError("sync H3 AdaLN LoRA diff", sync));
+                return false;
+              }
+              continue;
+            }
+            const std::size_t rank = static_cast<std::size_t>(patch.rank);
+            const std::size_t down_count = rank * emb_width;
+            const std::size_t up_count = output_width * rank;
+            const auto down_host = LoraFloats(patch.down, 0, down_count);
+            const auto up_host = LoraFloats(patch.up, 0, up_count);
+            DeviceBuffer down_dev;
+            DeviceBuffer up_dev;
+            DeviceBuffer tmp_dev;
+            if (!down_dev.Allocate(down_count * sizeof(float), error) ||
+                !up_dev.Allocate(up_count * sizeof(float), error) ||
+                !tmp_dev.Allocate(time_rows.time_rows * rank * sizeof(float),
+                                  error) ||
+                !CopyAsync(down_dev.data(), down_host.data(), down_dev.bytes(),
+                           hipMemcpyHostToDevice, "upload H3 AdaLN LoRA down",
+                           error) ||
+                !CopyAsync(up_dev.data(), up_host.data(), up_dev.bytes(),
+                           hipMemcpyHostToDevice, "upload H3 AdaLN LoRA up",
+                           error) ||
+                !projection_gemm.Run(down_dev.As<float>(), emb_ptr,
+                                     tmp_dev.As<float>(), time_rows.time_rows,
+                                     rank, emb_width, stream, error, 1.0F,
+                                     0.0F) ||
+                !projection_gemm.Run(up_dev.As<float>(), tmp_dev.As<float>(),
+                                     output_f32.As<float>(),
+                                     time_rows.time_rows, output_width, rank,
+                                     stream, error, patch.scale * term.strength,
+                                     1.0F)) {
+              return false;
+            }
+            const hipError_t sync = hipStreamSynchronize(stream);
+            if (sync != hipSuccess) {
+              SetError(error, HipError("sync H3 AdaLN LoRA pair", sync));
+              return false;
+            }
+          }
+        }
+      }
+      dit_ops::LaunchF32ToBf16(output_f32.As<float>(),
+                               output.As<std::uint16_t>(),
+                               time_rows.time_rows * output_width, stream);
+      if (!CheckLaunch("H3 curve AdaLN cast", error)) {
+        return false;
+      }
+      host_output->resize(time_rows.time_rows * output_width);
+      if (!CopyAsync(host_output->data(), output.data(),
+                     host_output->size() * sizeof(std::uint16_t),
+                     hipMemcpyDeviceToHost, "read H3 curve AdaLN projection",
+                     error)) {
+        return false;
+      }
+      const hipError_t status = hipStreamSynchronize(stream);
+      if (status != hipSuccess) {
+        SetError(error,
+                 HipError("synchronize H3 curve AdaLN projection", status));
+        return false;
+      }
+      return true;
+    }
     const TensorDescriptor* weight = RequireTensor(
         *inventory, std::string(prefix) + ".linear.weight", DType::kBFloat16,
         {output_width, kTimeOutputWidth}, error);
@@ -1698,6 +2300,7 @@ struct DenoiserSession::Impl {
         base_telemetry.core_load_ms +=
             Milliseconds(prepare_begin, Clock::now());
       }
+      dense_adaln_time_embedding.Reset();
       return true;
     }
 
@@ -1759,6 +2362,7 @@ struct DenoiserSession::Impl {
     }
     base_telemetry.adaln_precompute_ms +=
         Milliseconds(final_begin, Clock::now());
+    dense_adaln_time_embedding.Reset();
     return true;
   }
 
@@ -1798,27 +2402,27 @@ struct DenoiserSession::Impl {
         final_audio_bias_descriptor == nullptr) {
       return false;
     }
-    if (!Load(*video_weight, &video_patch_weight, cancellation, error) ||
+    if (!LoadF32(*video_weight, &video_patch_weight, cancellation, error) ||
         !ApplyFloat32Loras(*video_weight, &video_patch_weight, loras.get(),
                            stream, error) ||
-        !Load(*video_bias, &video_patch_bias, cancellation, error) ||
-        !Load(*audio_weight, &audio_patch_weight, cancellation, error) ||
+        !LoadF32(*video_bias, &video_patch_bias, cancellation, error) ||
+        !LoadF32(*audio_weight, &audio_patch_weight, cancellation, error) ||
         !ApplyFloat32Loras(*audio_weight, &audio_patch_weight, loras.get(),
                            stream, error) ||
-        !Load(*audio_bias, &audio_patch_bias, cancellation, error) ||
+        !LoadF32(*audio_bias, &audio_patch_bias, cancellation, error) ||
         !Load(*final_norm, &final_norm_weight, cancellation, error) ||
-        !Load(*final_video_weight_descriptor, &final_video_weight, cancellation,
-              error) ||
+        !LoadF32(*final_video_weight_descriptor, &final_video_weight,
+                 cancellation, error) ||
         !ApplyFloat32Loras(*final_video_weight_descriptor, &final_video_weight,
                            loras.get(), stream, error) ||
-        !Load(*final_video_bias_descriptor, &final_video_bias, cancellation,
-              error) ||
-        !Load(*final_audio_weight_descriptor, &final_audio_weight, cancellation,
-              error) ||
+        !LoadF32(*final_video_bias_descriptor, &final_video_bias, cancellation,
+                 error) ||
+        !LoadF32(*final_audio_weight_descriptor, &final_audio_weight,
+                 cancellation, error) ||
         !ApplyFloat32Loras(*final_audio_weight_descriptor, &final_audio_weight,
                            loras.get(), stream, error) ||
-        !Load(*final_audio_bias_descriptor, &final_audio_bias, cancellation,
-              error) ||
+        !LoadF32(*final_audio_bias_descriptor, &final_audio_bias, cancellation,
+                 error) ||
         !final_modulation.Allocate(
             final_modulation_host.size() * sizeof(std::uint16_t), error) ||
         !CopyAsync(final_modulation.data(), final_modulation_host.data(),

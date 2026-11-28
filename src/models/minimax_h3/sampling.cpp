@@ -129,6 +129,39 @@ int VideoEncoderLatentFrameCount(int frame_count) noexcept {
   return frame_count > 0 ? (frame_count + 3) / 4 : 0;
 }
 
+std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
+                                                       std::string* error) {
+  if (total_frames < 5 || total_frames > kH3MaximumTotalFrames ||
+      (total_frames - 5) % 17 != 0) {
+    SetError(error,
+             "MiniMax H3 total frame count must be 17n+5 in 5.." +
+                 std::to_string(kH3MaximumTotalFrames));
+    return std::nullopt;
+  }
+  if (total_frames <= kH3MaximumFrames) {
+    return std::vector<int>{total_frames};
+  }
+  const int max_step = kH3MaximumFrames - 1;
+  const int segment_count =
+      (total_frames - 1 + max_step - 1) / max_step;
+  const int raw_frames_needed = total_frames + (segment_count - 1);
+  const int min_sum_n = (raw_frames_needed - 5 * segment_count + 16) / 17;
+  const int base_n = min_sum_n / segment_count;
+  const int extra_n = min_sum_n % segment_count;
+  std::vector<int> segments;
+  segments.reserve(static_cast<std::size_t>(segment_count));
+  for (int i = 0; i < segment_count; ++i) {
+    const int n = base_n + (i < extra_n ? 1 : 0);
+    const int frames = n * 17 + 5;
+    if (frames < 5 || frames > kH3MaximumFrames) {
+      SetError(error, "MiniMax H3 segment plan exceeds per-segment frame limit");
+      return std::nullopt;
+    }
+    segments.push_back(frames);
+  }
+  return segments;
+}
+
 namespace {
 
 // Python round() on a double: nearest, ties to even.

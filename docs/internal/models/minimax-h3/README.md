@@ -83,9 +83,11 @@ preset unchanged; presets that cannot condition report an error instead of
 silently ignoring the anchor.
 
 Requests use the released 24-fps, `17n + 5` frame alignment and 345-frame
-ceiling. Durations in the 5–15-second range must align within that ceiling
-(14.375 seconds of output); five seconds aligns to 124 frames. The
-one-second/22-frame diagnostic extension is also supported. The prompt
+per-segment ceiling. Durations in the 5–60-second range must align within
+the 1,450-frame total ceiling (60.417 seconds of output); five seconds aligns
+to 124 frames, and requests above 345 frames are generated as chained FL2VA
+segments (each ≤ 345 frames, conditioned on the previous segment's last frame).
+The one-second/22-frame diagnostic extension is also supported. The prompt
 encoder enforces **4,096 tokens after tokenization and NFC normalization**.
 The HTTP byte budget is a separate request-resource limit.
 
