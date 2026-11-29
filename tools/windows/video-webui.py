@@ -546,6 +546,8 @@ textarea { min-height: 104px; resize: vertical; }
             <select id="upscaleMode">
               <option value="fast" selected>Fast AI (ESPCN)</option>
               <option value="quality">Quality AI (Real-ESRGAN)</option>
+              <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
+              <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
             </select>
           </div>
         </div>
@@ -700,6 +702,7 @@ textarea { min-height: 104px; resize: vertical; }
             <optgroup label="9:16 Vertical (Portrait)">
               <option value="352x640">352x640 (9:16 360p Fast)</option>
               <option value="480x832">480x832 (9:16 480p)</option>
+              <option value="512x896">512x896 (9:16 512p)</option>
               <option value="576x1024">576x1024 (9:16 576p)</option>
               <option value="704x1280">704x1280 (9:16 720p HD)</option>
               <option value="768x1344">768x1344 (9:16 Native Max)</option>
@@ -884,6 +887,8 @@ textarea { min-height: 104px; resize: vertical; }
           <select id="editQUpscaleMode">
             <option value="fast">Fast AI (ESPCN)</option>
             <option value="quality">Quality AI (Real-ESRGAN)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
           </select>
         </div>
       </div>
@@ -2516,7 +2521,7 @@ function renderQueue() {
     const upScale = item.upscale_scale ?? item.upscaleScale;
     const upMode = item.upscale_mode ?? item.upscaleMode;
     sub.textContent = item.tab === "upscale"
-      ? `${upScale}x · ${upMode === "quality" ? "Quality AI" : "Fast AI"} · ${item.size}`
+      ? `${upScale}x · ${upMode === "seedvr2-3b" ? "SeedVR2 3B" : (upMode === "seedvr2-7b" ? "SeedVR2 7B" : (upMode === "quality" ? "Quality AI" : "Fast AI"))} · ${item.size}`
       : `${item.size} · ${item.seconds}s · ${item.steps} steps${stepReuse ? " · reuse" : ""}`;
 
     main.append(head, p, sub);
@@ -4212,11 +4217,17 @@ def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
             if scale not in (2, 3):
                 scale = 2
             mode = str(updates.get("upscale_mode", item.get("upscale_mode", "fast")) or "fast")
-            if mode not in ("fast", "quality"):
+            if mode not in ("fast", "quality", "seedvr2-3b", "seedvr2-7b"):
                 mode = "fast"
             item["upscale_scale"] = scale
             item["upscale_mode"] = mode
-            item["steps"] = "RealESRGAN" if mode == "quality" else "ESPCN"
+            item["steps"] = (
+                "SeedVR2 3B" if mode == "seedvr2-3b" else (
+                    "SeedVR2 7B" if mode == "seedvr2-7b" else (
+                        "RealESRGAN" if mode == "quality" else "ESPCN"
+                    )
+                )
+            )
             item["prompt"] = re.sub(r"^\[Upscale \d+x\]", f"[Upscale {scale}x]", item["prompt"])
             _save_persistent_state_locked()
             return True, ""
@@ -4883,6 +4894,94 @@ def _ffmpeg_has_amf(ffmpeg_exe: str) -> bool:
 
 
 def _run_video_upscale_task(task_id: str, src_path: str, scale: int, mode: str) -> None:
+    out_dir = os.path.dirname(src_path)
+    out_path = os.path.join(out_dir, f"upscaled_{scale}x.mp4")
+
+    if mode in ("seedvr2-3b", "seedvr2-7b"):
+        gufo_exe = _find_gufo_exe()
+        seedvr2_dir = os.environ.get("GUFO_SEEDVR2_DIR") or r"C:\AI\gufo-upscaler-seedvr"
+        if not gufo_exe:
+            with _UPSCALE_TASKS_LOCK:
+                t = _UPSCALE_TASKS.get(task_id)
+                if t:
+                    t["status"] = "failed"
+                    t["error"] = "gufo.exe not found for SeedVR2 upscaling."
+            return
+        if not os.path.isdir(seedvr2_dir):
+            with _UPSCALE_TASKS_LOCK:
+                t = _UPSCALE_TASKS.get(task_id)
+                if t:
+                    t["status"] = "failed"
+                    t["error"] = f"SeedVR2 weights directory not found: {seedvr2_dir}"
+            return
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t:
+                t["status"] = "in_progress"
+                t["backend"] = "SeedVR2 3B (Gufo)" if mode == "seedvr2-3b" else "SeedVR2 7B (Gufo)"
+                t["progress"] = 10
+        cmd = [
+            gufo_exe, "video",
+            "--profile",
+            "--model", seedvr2_dir,
+            "--preset", f"{scale}x",
+            "--reference-video", src_path,
+            "--output", out_path,
+            mode,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            out_lines: list[str] = []
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line_s = line.strip()
+                    if line_s:
+                        out_lines.append(line_s)
+                        _log_line(f"SeedVR2: {line_s}")
+                        m_pct = re.search(r"(\d{1,3})%", line_s)
+                        m_frac = re.search(r"(\d+)\s*/\s*(\d+)", line_s)
+                        if m_pct:
+                            pct_val = max(10, min(99, int(m_pct.group(1))))
+                            with _UPSCALE_TASKS_LOCK:
+                                t = _UPSCALE_TASKS.get(task_id)
+                                if t:
+                                    t["progress"] = pct_val
+                        elif m_frac:
+                            num = int(m_frac.group(1))
+                            den = int(m_frac.group(2))
+                            if den > 0:
+                                pct_val = max(10, min(99, int((num * 100) / den)))
+                                with _UPSCALE_TASKS_LOCK:
+                                    t = _UPSCALE_TASKS.get(task_id)
+                                    if t:
+                                        t["progress"] = pct_val
+                    with _UPSCALE_TASKS_LOCK:
+                        t = _UPSCALE_TASKS.get(task_id)
+                        if t and t.get("cancelled"):
+                            proc.kill()
+                            t["status"] = "cancelled"
+                            return
+            rc = proc.wait()
+            if rc != 0 or not os.path.isfile(out_path):
+                err_txt = " | ".join(out_lines[-4:]) if out_lines else f"exit {rc}"
+                raise RuntimeError(f"SeedVR2 failed: {err_txt}")
+            with _UPSCALE_TASKS_LOCK:
+                t = _UPSCALE_TASKS.get(task_id)
+                if t and not t.get("cancelled"):
+                    t["status"] = "completed"
+                    t["progress"] = 100
+                    t["output_path"] = out_path
+                    t["output_url"] = f"/api/upscale-video/{task_id}/content"
+        except Exception as exc:
+            with _UPSCALE_TASKS_LOCK:
+                t = _UPSCALE_TASKS.get(task_id)
+                if t and not t.get("cancelled"):
+                    t["status"] = "failed"
+                    t["error"] = str(exc)
+        return
+
     try:
         import cv2  # type: ignore
     except ImportError as exc:
@@ -4894,8 +4993,6 @@ def _run_video_upscale_task(task_id: str, src_path: str, scale: int, mode: str) 
         return
 
     sess, backend_label = _get_upscale_session(mode)
-    out_dir = os.path.dirname(src_path)
-    out_path = os.path.join(out_dir, f"upscaled_{scale}x.mp4")
 
     cap = cv2.VideoCapture(src_path)
     if not cap.isOpened():
@@ -5552,7 +5649,7 @@ def make_handler(
             if scale not in (2, 3):
                 self._send_json(400, {"error": "Scale must be 2 or 3."})
                 return
-            if mode not in ("fast", "quality"):
+            if mode not in ("fast", "quality", "seedvr2-3b", "seedvr2-7b"):
                 mode = "fast"
 
             task_dir = tempfile.mkdtemp(prefix="gufo_upscale_")
@@ -5716,7 +5813,15 @@ def make_handler(
                     "prompt": prompt,
                     "size": size,
                     "seconds": seconds,
-                    "steps": "RealESRGAN" if (tab == "upscale" and upscale_mode == "quality") else ("ESPCN" if tab == "upscale" else steps),
+                    "steps": (
+                        "SeedVR2 3B" if (tab == "upscale" and upscale_mode == "seedvr2-3b") else (
+                            "SeedVR2 7B" if (tab == "upscale" and upscale_mode == "seedvr2-7b") else (
+                                "RealESRGAN" if (tab == "upscale" and upscale_mode == "quality") else (
+                                    "ESPCN" if tab == "upscale" else steps
+                                )
+                            )
+                        )
+                    ),
                     "step_reuse": step_reuse,
                     "upscale_scale": upscale_scale,
                     "upscale_mode": upscale_mode,

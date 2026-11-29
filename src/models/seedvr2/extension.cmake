@@ -5,6 +5,7 @@ gufo_extension_target(
   SOURCES
     extension.cpp
     generation.cpp
+    media.cpp
     weights.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -32,6 +33,7 @@ if(TARGET gufo_seedvr2_hip)
   gufo_extension_hip_sources(gufo_seedvr2_hip
     SOURCES
       seedvr2.hip
+      vae.hip
   )
   target_compile_definitions(gufo_seedvr2_hip PUBLIC ENGINE_ENABLE_HIP=1)
   target_include_directories(gufo_seedvr2_hip PUBLIC
