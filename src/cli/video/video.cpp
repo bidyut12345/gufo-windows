@@ -255,40 +255,62 @@ std::string PromptSha256(std::string_view prompt) {
       reinterpret_cast<const std::uint8_t*>(prompt.data()), prompt.size()));
 }
 
+const ext::VideoProvider* SelectVideoProvider(std::string_view model_root,
+                                             std::string* error = nullptr) {
+  if (!model_root.empty()) {
+    if (const auto* probed = ext::ProbeVideoProvider(model_root)) {
+      return probed;
+    }
+  }
+  if (const auto* fallback = ext::FindVideoProvider("minimax-h3")) {
+    return fallback;
+  }
+  if (error != nullptr) {
+    *error = "no video provider available";
+  }
+  return nullptr;
+}
+
 std::optional<ext::VideoParameters> ResolveGenerationPreset(
-    std::string_view preset, std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+    std::string_view model_root, std::string_view preset,
+    std::string* error = nullptr) {
+  const auto* provider = SelectVideoProvider(model_root, error);
   if (provider && provider->resolve_preset) {
     return provider->resolve_preset(preset, error);
   }
-  if (error)
-    *error = "video provider 'minimax-h3' not available";
+  if (error != nullptr && error->empty()) {
+    *error = "video provider does not support preset resolution";
+  }
   return std::nullopt;
 }
 
-bool ValidateGenerationParameters(const ext::VideoParameters& parameters,
+bool ValidateGenerationParameters(std::string_view model_root,
+                                  const ext::VideoParameters& parameters,
                                   std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = SelectVideoProvider(model_root, error);
   if (provider && provider->validate_parameters) {
     return provider->validate_parameters(parameters, error);
   }
-  if (error)
-    *error = "video provider 'minimax-h3' not available";
+  if (error != nullptr && error->empty()) {
+    *error = "video provider does not support parameter validation";
+  }
   return false;
 }
 
-std::string GenerationParametersJson(const ext::VideoParameters& parameters,
+std::string GenerationParametersJson(std::string_view model_root,
+                                     const ext::VideoParameters& parameters,
                                      std::uint64_t seed,
                                      std::string_view prompt_sha256) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = SelectVideoProvider(model_root);
   if (provider && provider->parameters_json) {
     return provider->parameters_json(parameters, seed, prompt_sha256);
   }
   return "{}";
 }
 
-std::string GenerationTelemetryJson(const ext::VideoTelemetry& telemetry) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+std::string GenerationTelemetryJson(std::string_view model_root,
+                                    const ext::VideoTelemetry& telemetry) {
+  const auto* provider = SelectVideoProvider(model_root);
   if (provider && provider->telemetry_json) {
     return provider->telemetry_json(telemetry);
   }
@@ -356,7 +378,8 @@ std::optional<VideoCliOptions> ParseVideoOptions(
   if (!parser.Parse(args, error) || parser.IsHelpRequested()) {
     return std::nullopt;
   }
-  auto parameters = ResolveGenerationPreset(overrides.preset, error);
+  auto parameters = ResolveGenerationPreset(
+      options.request.model_root.string(), overrides.preset, error);
   if (!parameters)
     return std::nullopt;
   auto& p = *parameters;
@@ -403,7 +426,8 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     SetError(error, "the selected H3 preset requires --output");
     return std::nullopt;
   }
-  if (!ValidateGenerationParameters(options.request.parameters, error)) {
+  if (!ValidateGenerationParameters(options.request.model_root.string(),
+                                    options.request.parameters, error)) {
     return std::nullopt;
   }
   const std::filesystem::path report_base =
@@ -432,6 +456,7 @@ int RunVideo(std::span<const char* const> args) {
   }
   if (!WriteAtomic(options->parameters_path,
                    GenerationParametersJson(
+                       options->request.model_root.string(),
                        options->request.parameters, options->request.seed,
                        PromptSha256(options->request.prompt)),
                    &error)) {
@@ -457,9 +482,12 @@ int RunVideo(std::span<const char* const> args) {
   });
   CliProgress progress{&cancellation, options->profile};
   ext::VideoTelemetry telemetry;
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider =
+      SelectVideoProvider(options->request.model_root.string(), &error);
   if (!provider || !provider->create) {
-    std::cerr << "Error: MiniMax H3 video provider not registered\n";
+    std::cerr << "Error: "
+              << (error.empty() ? "video provider not registered" : error)
+              << '\n';
     return 1;
   }
   auto runner = provider->create(options->request.model_root.string(), &error);
@@ -478,7 +506,8 @@ int RunVideo(std::span<const char* const> args) {
     std::cerr << "Error: " << error << '\n';
     return cancellation.load(std::memory_order_relaxed) ? 130 : 1;
   }
-  const std::string report = GenerationTelemetryJson(telemetry);
+  const std::string report = GenerationTelemetryJson(
+      options->request.model_root.string(), telemetry);
   if (!WriteAtomic(options->telemetry_path, report, &error)) {
     std::cerr << "Error: " << error << '\n';
     return 1;

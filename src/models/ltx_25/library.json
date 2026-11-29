@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "ltx_25",
+  "target": "gufo_ltx_25",
+  "kind": "static",
+  "purpose": "LTX-2.5 INT8-ConvRot generation adapter: Gemma 4 12B prompt encoder, 22B dual-stream A/V DiT (distilled and dev), LoRA/DoRA/LoKr/IC-LoRA runtime merging, Video/Audio VAEs, and ffmpeg media muxing.",
+  "consumers": [],
+  "checks": [
+    "ltx_25_runtime_test",
+    "ltx_25_lora_test",
+    "video_api_test",
+    "video_cli_test",
+    "video_jobs_test"
+  ]
+}

@@ -18,16 +18,19 @@ import glob
 import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HTML_PAGE = r"""<!doctype html>
@@ -179,6 +182,149 @@ textarea { min-height: 104px; resize: vertical; }
   border-radius: 10px;
 }
 .video-list { display: flex; flex-direction: column; gap: 16px; }
+.left-col, .right-col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.queue-list { display: flex; flex-direction: column; gap: 8px; }
+.queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.queue-item.running { border-color: var(--accent); }
+.queue-item.failed { border-color: var(--err); }
+.queue-main { flex: 1; min-width: 0; }
+.queue-head { display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
+.queue-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.queue-badge.running { color: var(--accent); border-color: var(--accent); }
+.queue-badge.paused { color: var(--warn); border-color: var(--warn); }
+.queue-badge.failed { color: var(--err); border-color: var(--err); }
+.queue-prompt {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-sub { font-size: 11px; color: var(--muted); }
+.queue-err { font-size: 11px; color: var(--err); margin-top: 2px; }
+.terminal-details { grid-column: 1 / -1; }
+.terminal-details summary {
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 700;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.terminal-details summary::-webkit-details-marker { display: none; }
+.terminal-details summary::before {
+  content: "▸";
+  display: inline-block;
+  margin-right: 6px;
+  transition: transform .15s;
+}
+.terminal-details[open] summary::before { transform: rotate(90deg); }
+.terminal-log {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: #0b0d12;
+  color: #d1d5db;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  max-height: 280px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.queue-item.editable .queue-main { cursor: pointer; }
+.queue-item.editable .queue-main:hover .queue-prompt { color: var(--accent); }
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .6);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 1000;
+}
+.modal-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, .45);
+}
+.video-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.video-tile:hover { border-color: var(--accent); }
+.video-tile-thumb {
+  width: 96px;
+  height: 60px;
+  border-radius: 7px;
+  background: #000;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.video-tile-dev {
+  width: 96px;
+  height: 60px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.video-tile-info { flex: 1; min-width: 0; }
+.video-tile .video-prompt {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.detail-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.detail-label { color: var(--muted); font-size: 11px; font-weight: 600; }
 .video-item {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -377,8 +523,36 @@ textarea { min-height: 104px; resize: vertical; }
       <button type="button" class="tab active" id="tabGen">Create Video</button>
       <button type="button" class="tab" id="tabEdit">Video Edit</button>
       <button type="button" class="tab" id="tabSwap">Character Swap</button>
+      <button type="button" class="tab" id="tabUpscale">Upscale</button>
     </div>
     <form id="videoForm">
+      <div id="upscaleSection" style="display:none;margin-bottom:12px;">
+        <label for="upscaleVideo">Source Video to Upscale (MP4/MOV/WebM)</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input id="upscaleVideo" type="file" accept="video/mp4,video/webm,video/quicktime" style="flex:1;">
+          <button class="btn secondary" id="clearUpscaleVideoBtn" type="button" style="padding:7px 10px;font-size:12px;">Clear</button>
+        </div>
+        <video id="upscaleVideoPreview" class="video-preview" controls muted></video>
+        <div class="row" style="margin-top:10px;">
+          <div>
+            <label for="upscaleFactor">Scale Factor</label>
+            <select id="upscaleFactor">
+              <option value="2" selected>2x (Fast)</option>
+              <option value="3">3x (High Res)</option>
+            </select>
+          </div>
+          <div>
+            <label for="upscaleMode">AI Upscaler Model</label>
+            <select id="upscaleMode">
+              <option value="fast" selected>Fast AI (ESPCN)</option>
+              <option value="quality">Quality AI (Real-ESRGAN)</option>
+            </select>
+          </div>
+        </div>
+        <div class="small-note" style="margin-top:8px;">Streams frames directly through Python AI + FFmpeg and preserves original audio.</div>
+      </div>
+
+      <div id="genFieldsWrap">
       <div id="editSection" style="display:none;margin-bottom:12px;">
         <label for="editVideo">Source Video to Edit (&lt;Video 1&gt;, MP4/MOV/WebM)</label>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -481,6 +655,23 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
       </div>
 
+      <label for="systemPromptSelect">System Prompt (optional prefix applied to queued prompts)</label>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <select id="systemPromptSelect" style="flex:1;"></select>
+        <button class="mini-btn" id="addSysPromptBtn" type="button" title="Add a new system prompt">+ Add</button>
+        <button class="mini-btn" id="editSysPromptBtn" type="button" title="Edit selected system prompt" disabled>Edit</button>
+        <button class="mini-btn del" id="delSysPromptBtn" type="button" title="Delete selected system prompt" disabled>×</button>
+      </div>
+      <div id="sysPromptPreview" class="small-note" style="display:none;margin-top:5px;padding:6px 8px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;max-height:72px;overflow-y:auto;"></div>
+      <div id="sysPromptEditor" style="display:none;margin-top:8px;padding:10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+        <input id="sysPromptNameInput" type="text" placeholder="System prompt name (e.g. Cinematic 4K)" style="margin-bottom:6px;">
+        <textarea id="sysPromptTextInput" style="min-height:64px;" placeholder="Enter system prompt text..."></textarea>
+        <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px;">
+          <button class="mini-btn" id="cancelSysPromptBtn" type="button">Cancel</button>
+          <button class="mini-btn" id="saveSysPromptBtn" type="button" style="background:var(--accent);color:#fff;border-color:var(--accent);">Save</button>
+        </div>
+      </div>
+
       <label for="prompt">Prompt (video + audio description)</label>
       <textarea id="prompt" placeholder="A red fox walking through fresh snow in a quiet pine forest, soft crunching footsteps" required></textarea>
 
@@ -497,6 +688,7 @@ textarea { min-height: 104px; resize: vertical; }
             </optgroup>
             <optgroup label="16:9 Widescreen (Landscape)">
               <option value="640x352">640x352 (16:9 360p Fast)</option>
+              <option value="832x480">832x480 (16:9 480p)</option>
               <option value="896x512">896x512 (16:9 512p)</option>
               <option value="1024x576">1024x576 (16:9 576p)</option>
               <option value="1280x704">1280x704 (16:9 720p HD)</option>
@@ -624,33 +816,162 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
         <div id="loraList" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>
       </div>
+      </div>
 
       <div class="actions">
-        <button class="btn" id="runBtn" type="button">Generate Video</button>
-        <button class="btn secondary" id="pauseBtn" type="button" style="display:none;">Pause</button>
-        <button class="btn" id="resumeBtn" type="button" style="display:none;">Resume</button>
-        <button class="btn danger" id="cancelBtn" type="button" style="display:none;">Cancel</button>
+        <button class="btn" id="runBtn" type="button">Add to Queue</button>
       </div>
-      <div class="progress-wrap" id="progressWrap"><div class="progress-bar" id="progressBar"></div></div>
-      <div class="status-bar" id="statusBar"></div>
     </form>
   </section>
 
-  <section class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
-      <h2 style="margin:0;font-size:16px;">Generated Videos</h2>
-      <button class="btn secondary" id="clearBtn" type="button">Clear</button>
+  <div class="right-col">
+    <section class="card" id="queueCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h2 style="margin:0;font-size:16px;">Generation Queue (<span id="queueCount">0</span>)</h2>
+        <button class="btn secondary" id="clearQueueBtn" type="button" style="padding:6px 12px;font-size:12px;">Clear Queue</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+        <div class="progress-wrap" id="progressWrap" style="flex:1;margin:0;"><div class="progress-bar" id="progressBar"></div></div>
+        <button class="btn secondary" id="pauseBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;">Pause</button>
+        <button class="btn" id="resumeBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;flex:0 0 auto;">Resume</button>
+        <button class="btn danger" id="cancelBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;">Cancel</button>
+      </div>
+      <div class="status-bar" id="statusBar" style="margin:0 0 12px;"></div>
+      <div class="empty" id="queueEmptyState" style="padding:20px;">Queue is empty. Click "Add to Queue" to start generating.</div>
+      <div class="queue-list" id="queueList"></div>
+    </section>
+
+    <section class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <h2 style="margin:0;font-size:16px;">Generated Videos</h2>
+        <button class="btn secondary" id="clearBtn" type="button">Clear</button>
+      </div>
+      <div class="empty" id="emptyState">Generated MP4 videos will appear here.</div>
+      <div class="video-list" id="gallery"></div>
+    </section>
+  </div>
+
+  <details class="card terminal-details" id="terminalLogCard">
+    <summary>
+      <span>Terminal Log</span>
+      <span class="small-note" id="terminalLogCount">0 lines</span>
+    </summary>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;">
+      <label class="swap-check" style="margin:0;"><input id="logAutoScroll" type="checkbox" checked><span>Auto-scroll</span></label>
+      <button class="mini-btn" id="clearLogsBtn" type="button">Clear Log</button>
     </div>
-    <div class="empty" id="emptyState">Generated MP4 videos will appear here.</div>
-    <div class="video-list" id="gallery"></div>
-  </section>
+    <pre class="terminal-log" id="terminalLogBody">No logs yet.</pre>
+  </details>
 </main>
+
+<div class="modal-backdrop" id="queueEditModal">
+  <div class="modal-card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;font-size:16px;">Edit Queued Job</h3>
+      <button class="mini-btn" id="closeQueueEditBtn" type="button">×</button>
+    </div>
+    <div id="editQUpscaleFields" style="display:none;">
+      <div class="row">
+        <div>
+          <label for="editQUpscaleScale">Scale Factor</label>
+          <select id="editQUpscaleScale">
+            <option value="2">2x (Fast)</option>
+            <option value="3">3x (High Res)</option>
+          </select>
+        </div>
+        <div>
+          <label for="editQUpscaleMode">AI Upscaler Model</label>
+          <select id="editQUpscaleMode">
+            <option value="fast">Fast AI (ESPCN)</option>
+            <option value="quality">Quality AI (Real-ESRGAN)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div id="editQGenFields">
+      <label for="editQPrompt">Prompt</label>
+      <textarea id="editQPrompt" style="min-height:84px;"></textarea>
+      <label for="editQNegativePrompt">Negative Prompt</label>
+      <textarea id="editQNegativePrompt" style="min-height:50px;"></textarea>
+      <div class="row">
+        <div>
+          <label for="editQSize">Resolution</label>
+          <select id="editQSize"></select>
+        </div>
+        <div>
+          <label for="editQSteps">Steps</label>
+          <select id="editQSteps">
+            <option value="50">50 steps (Exact)</option>
+            <option value="30">30 steps (Balanced)</option>
+            <option value="20">20 steps (Fast)</option>
+            <option value="10">10 steps (Draft)</option>
+            <option value="5">5 steps (Dev)</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="editQSeconds">Duration (seconds)</label>
+          <input id="editQSeconds" type="number" min="1" max="60.417" step="0.125">
+        </div>
+        <div>
+          <label for="editQSeed">Seed (empty = 42)</label>
+          <input id="editQSeed" type="number" min="0" placeholder="42">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="editQCfgScale">CFG Scale</label>
+          <input id="editQCfgScale" type="number" min="1" max="20" step="0.5">
+        </div>
+        <div>
+          <label for="editQActiveBlocks">Active DiT Blocks</label>
+          <input id="editQActiveBlocks" type="number" min="3" max="50" step="1">
+        </div>
+      </div>
+      <label for="editQModel">Model ID</label>
+      <input id="editQModel" type="text">
+      <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;">
+        <label class="swap-check" style="margin:0;"><input id="editQStepReuse" type="checkbox"><span>Step reuse (~2× faster)</span></label>
+        <label class="swap-check" style="margin:0;"><input id="editQMatchAspect" type="checkbox"><span>Match first/last frame aspect</span></label>
+      </div>
+    </div>
+    <div class="actions" style="margin-top:16px;">
+      <button class="btn secondary" id="cancelQueueEditBtn" type="button">Cancel</button>
+      <button class="btn" id="saveQueueEditBtn" type="button">Save Changes</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="videoDetailModal">
+  <div class="modal-card" style="max-width:720px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;font-size:16px;">Video Details</h3>
+      <button class="mini-btn" id="closeVideoDetailBtn" type="button">×</button>
+    </div>
+    <div id="detailVideoWrap"></div>
+    <div style="margin-top:12px;">
+      <div class="detail-label">Prompt</div>
+      <div id="detailPrompt" style="font-size:13px;white-space:pre-wrap;margin-top:2px;"></div>
+    </div>
+    <div id="detailNegWrap" style="margin-top:8px;display:none;">
+      <div class="detail-label">Negative Prompt</div>
+      <div id="detailNegPrompt" style="font-size:12px;color:var(--muted);white-space:pre-wrap;margin-top:2px;"></div>
+    </div>
+    <div class="detail-grid" id="detailMetaGrid"></div>
+    <div class="actions" id="detailActions" style="margin-top:14px;flex-wrap:wrap;"></div>
+  </div>
+</div>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 
 let activeJobId = null;
+let activeQueueItemId = null;
+let isStartingJob = false;
+let jobQueue = [];
+let nextQueueSeq = 1;
 let pollTimer = null;
 let elapsedTimer = null;
 let jobStartMs = 0;
@@ -660,16 +981,149 @@ let refItems = []; // { file, url }
 let activeTab = "gen";
 let editVideoUrl = null;
 let swapVideoUrl = null;
+let upscaleVideoUrl = null;
 let swapChars = []; // { id, selected, label, description, note, sourceThumbUrl, file, url }
 let nextCharSeq = 1;
 let lastExtractedFrames = [];
 let pickerFrameIdx = 0;
 let pickerTargetCharId = null;
 
+const SYS_PROMPTS_KEY = "gufo_video_system_prompts";
+const SYS_PROMPT_SEL_KEY = "gufo_video_selected_system_prompt";
+let systemPrompts = [];
+let editingSysPromptId = null;
+
+function loadSystemPrompts() {
+  try {
+    const raw = localStorage.getItem(SYS_PROMPTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      systemPrompts = parsed.filter((p) => p && typeof p.id === "string" && typeof p.text === "string");
+    }
+  } catch (_) {
+    systemPrompts = [];
+  }
+  const savedSel = (() => {
+    try { return localStorage.getItem(SYS_PROMPT_SEL_KEY) || ""; } catch (_) { return ""; }
+  })();
+  renderSystemPrompts(savedSel);
+}
+
+function saveSystemPromptsStorage() {
+  try {
+    localStorage.setItem(SYS_PROMPTS_KEY, JSON.stringify(systemPrompts));
+    localStorage.setItem(SYS_PROMPT_SEL_KEY, $("systemPromptSelect").value || "");
+  } catch (_) {}
+}
+
+function getSelectedSystemPromptText() {
+  const selId = $("systemPromptSelect").value;
+  if (!selId) return "";
+  const found = systemPrompts.find((p) => p.id === selId);
+  return found ? found.text.trim() : "";
+}
+
+function renderSystemPrompts(preferId = null) {
+  const sel = $("systemPromptSelect");
+  const targetId = preferId !== null ? preferId : sel.value;
+  sel.innerHTML = "";
+  const noneOpt = document.createElement("option");
+  noneOpt.value = "";
+  noneOpt.textContent = "None (no system prompt)";
+  sel.appendChild(noneOpt);
+  for (const sp of systemPrompts) {
+    const opt = document.createElement("option");
+    opt.value = sp.id;
+    opt.textContent = sp.name || sp.text.slice(0, 40);
+    sel.appendChild(opt);
+  }
+  sel.value = systemPrompts.some((p) => p.id === targetId) ? targetId : "";
+  updateSysPromptSelectionUI();
+}
+
+function updateSysPromptSelectionUI() {
+  const selId = $("systemPromptSelect").value;
+  const found = systemPrompts.find((p) => p.id === selId);
+  $("editSysPromptBtn").disabled = !found;
+  $("delSysPromptBtn").disabled = !found;
+  if (found && found.text.trim()) {
+    $("sysPromptPreview").textContent = found.text;
+    $("sysPromptPreview").style.display = "block";
+  } else {
+    $("sysPromptPreview").textContent = "";
+    $("sysPromptPreview").style.display = "none";
+  }
+  saveSystemPromptsStorage();
+}
+
+$("systemPromptSelect").onchange = () => updateSysPromptSelectionUI();
+
+$("addSysPromptBtn").onclick = () => {
+  editingSysPromptId = null;
+  $("sysPromptNameInput").value = "";
+  $("sysPromptTextInput").value = "";
+  $("sysPromptEditor").style.display = "block";
+  $("sysPromptNameInput").focus();
+};
+
+$("editSysPromptBtn").onclick = () => {
+  const selId = $("systemPromptSelect").value;
+  const found = systemPrompts.find((p) => p.id === selId);
+  if (!found) return;
+  editingSysPromptId = found.id;
+  $("sysPromptNameInput").value = found.name || "";
+  $("sysPromptTextInput").value = found.text || "";
+  $("sysPromptEditor").style.display = "block";
+  $("sysPromptTextInput").focus();
+};
+
+$("delSysPromptBtn").onclick = () => {
+  const selId = $("systemPromptSelect").value;
+  if (!selId) return;
+  systemPrompts = systemPrompts.filter((p) => p.id !== selId);
+  if (editingSysPromptId === selId) {
+    editingSysPromptId = null;
+    $("sysPromptEditor").style.display = "none";
+  }
+  renderSystemPrompts("");
+};
+
+$("cancelSysPromptBtn").onclick = () => {
+  editingSysPromptId = null;
+  $("sysPromptEditor").style.display = "none";
+};
+
+$("saveSysPromptBtn").onclick = () => {
+  const text = $("sysPromptTextInput").value.trim();
+  if (!text) {
+    $("sysPromptTextInput").focus();
+    return;
+  }
+  const rawName = $("sysPromptNameInput").value.trim();
+  const name = rawName || (text.length > 36 ? text.slice(0, 36) + "..." : text);
+  let nextSelId = editingSysPromptId;
+  if (editingSysPromptId) {
+    const target = systemPrompts.find((p) => p.id === editingSysPromptId);
+    if (target) {
+      target.name = name;
+      target.text = text;
+    }
+  } else {
+    nextSelId = `sp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    systemPrompts.push({ id: nextSelId, name, text });
+  }
+  editingSysPromptId = null;
+  $("sysPromptEditor").style.display = "none";
+  renderSystemPrompts(nextSelId);
+};
+
+loadSystemPrompts();
+
 function tabRunLabel() {
-  if (activeTab === "edit") return "Edit Video";
-  if (activeTab === "swap") return "Swap Characters";
-  return "Generate Video";
+  if (activeTab === "edit") return "Add Edit to Queue";
+  if (activeTab === "swap") return "Add Swap to Queue";
+  if (activeTab === "upscale") return "Add Upscale to Queue";
+  return "Add to Queue";
 }
 
 function switchTab(tab) {
@@ -677,6 +1131,9 @@ function switchTab(tab) {
   $("tabGen").className = tab === "gen" ? "tab active" : "tab";
   $("tabEdit").className = tab === "edit" ? "tab active" : "tab";
   $("tabSwap").className = tab === "swap" ? "tab active" : "tab";
+  $("tabUpscale").className = tab === "upscale" ? "tab active" : "tab";
+  $("upscaleSection").style.display = tab === "upscale" ? "block" : "none";
+  $("genFieldsWrap").style.display = tab === "upscale" ? "none" : "block";
   $("editSection").style.display = tab === "edit" ? "block" : "none";
   $("swapSection").style.display = tab === "swap" ? "block" : "none";
   $("keyframeSection").style.display = tab === "gen" ? "block" : "none";
@@ -690,6 +1147,25 @@ function switchTab(tab) {
 $("tabGen").onclick = () => switchTab("gen");
 $("tabEdit").onclick = () => switchTab("edit");
 $("tabSwap").onclick = () => switchTab("swap");
+$("tabUpscale").onclick = () => switchTab("upscale");
+
+$("upscaleVideo").onchange = (e) => {
+  if (upscaleVideoUrl) { URL.revokeObjectURL(upscaleVideoUrl); upscaleVideoUrl = null; }
+  const f = e.target.files[0];
+  if (f) {
+    upscaleVideoUrl = URL.createObjectURL(f);
+    $("upscaleVideoPreview").src = upscaleVideoUrl;
+    $("upscaleVideoPreview").style.display = "block";
+  } else {
+    $("upscaleVideoPreview").style.display = "none";
+  }
+};
+$("clearUpscaleVideoBtn").onclick = () => {
+  $("upscaleVideo").value = "";
+  if (upscaleVideoUrl) { URL.revokeObjectURL(upscaleVideoUrl); upscaleVideoUrl = null; }
+  $("upscaleVideoPreview").removeAttribute("src");
+  $("upscaleVideoPreview").style.display = "none";
+};
 
 $("editVideo").onchange = (e) => {
   if (editVideoUrl) { URL.revokeObjectURL(editVideoUrl); editVideoUrl = null; }
@@ -1661,57 +2137,475 @@ pollHealth();
 setInterval(pollHealth, 3000);
 
 function setBusy(isBusy, isPaused = false) {
-  $("runBtn").disabled = isBusy || isPaused;
-  $("runBtn").textContent = isPaused ? "Paused" : (isBusy ? "Generating..." : tabRunLabel());
+  $("runBtn").disabled = false;
+  $("runBtn").textContent = tabRunLabel();
   $("pauseBtn").style.display = (isBusy && !isPaused) ? "inline-block" : "none";
   $("resumeBtn").style.display = isPaused ? "inline-block" : "none";
   $("cancelBtn").style.display = (isBusy || isPaused) ? "inline-block" : "none";
   $("progressWrap").style.display = (isBusy || isPaused) ? "block" : "none";
 }
 
-function addVideoResult(job, promptText, preset) {
-  $("emptyState").style.display = "none";
-  const contentUrl = `/v1/videos/${encodeURIComponent(job.id)}/content`;
-  const item = document.createElement("div");
-  item.className = "video-item";
+function closeVideoDetailDialog() {
+  $("videoDetailModal").style.display = "none";
+  const v = $("detailVideoWrap").querySelector("video");
+  if (v) { try { v.pause(); } catch (_) {} }
+  $("detailVideoWrap").innerHTML = "";
+}
+$("closeVideoDetailBtn").onclick = closeVideoDetailDialog;
+$("videoDetailModal").onclick = (e) => {
+  if (e.target === $("videoDetailModal")) closeVideoDetailDialog();
+};
 
+function openVideoDetailDialog(job, promptText, preset, resId = "") {
+  const contentUrl = job.content_url || `/v1/videos/${encodeURIComponent(job.id)}/content`;
+  const wrap = $("detailVideoWrap");
+  wrap.innerHTML = "";
   if (job.output_format === "mp4") {
     const video = document.createElement("video");
     video.controls = true;
-    video.autoplay = true;
+    video.autoplay = false;
     video.loop = true;
+    video.style.cssText = "width:100%;max-height:460px;border-radius:8px;background:#000;display:block;";
     video.src = contentUrl;
-    item.appendChild(video);
+    wrap.appendChild(video);
   } else {
     const note = document.createElement("div");
     note.style.padding = "16px";
     note.textContent = `Dev output (${job.output_format}) ready for download.`;
-    item.appendChild(note);
+    wrap.appendChild(note);
   }
 
-  const meta = document.createElement("div");
-  meta.className = "video-meta";
-  const left = document.createElement("div");
+  $("detailPrompt").textContent = promptText || "";
+  if (job.negative_prompt) {
+    $("detailNegPrompt").textContent = job.negative_prompt;
+    $("detailNegWrap").style.display = "block";
+  } else {
+    $("detailNegWrap").style.display = "none";
+  }
+
+  const grid = $("detailMetaGrid");
+  grid.innerHTML = "";
+  const rows = [
+    ["Resolution", job.size || "-"],
+    ["Duration", `${job.seconds || "-"}s`],
+    ["Time Taken", job.elapsed || "-"],
+    ["Preset / Mode", preset || "-"],
+    ["Model", job.model || "-"],
+    ["Steps", job.steps || "-"],
+    ["Seed", job.seed !== undefined && job.seed !== "" ? String(job.seed) : "42 (default)"],
+    ["CFG Scale", job.cfg_scale !== undefined ? String(job.cfg_scale) : "1.0"],
+    ["Job ID", job.id || "-"],
+  ];
+  for (const [k, v] of rows) {
+    const cell = document.createElement("div");
+    const lbl = document.createElement("div");
+    lbl.className = "detail-label";
+    lbl.textContent = k;
+    const val = document.createElement("div");
+    val.textContent = v;
+    cell.append(lbl, val);
+    grid.appendChild(cell);
+  }
+
+  const acts = $("detailActions");
+  acts.innerHTML = "";
+  if (job.output_format === "mp4") {
+    for (const factor of [2, 3]) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn secondary";
+      upBtn.textContent = `Upscale ${factor}x`;
+      upBtn.onclick = () => {
+        enqueueVideoUpscaleFromResult(job, promptText, factor);
+        closeVideoDetailDialog();
+      };
+      acts.appendChild(upBtn);
+    }
+  }
+  const dl = document.createElement("a");
+  dl.className = "btn";
+  dl.style.cssText = "text-align:center;text-decoration:none;";
+  dl.href = contentUrl;
+  dl.download = `minimax-h3-${job.id}.${job.output_format || "mp4"}`;
+  dl.textContent = `Download ${String(job.output_format || "mp4").toUpperCase()}`;
+  acts.appendChild(dl);
+  if (resId) {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn danger";
+    delBtn.textContent = "Remove";
+    delBtn.onclick = async () => {
+      await fetch(`/api/results/${encodeURIComponent(resId)}`, { method: "DELETE" });
+      closeVideoDetailDialog();
+      await syncQueue();
+    };
+    acts.appendChild(delBtn);
+  }
+
+  $("videoDetailModal").style.display = "flex";
+}
+
+function addVideoResult(job, promptText, preset, resId = "") {
+  $("emptyState").style.display = "none";
+  const contentUrl = job.content_url || `/v1/videos/${encodeURIComponent(job.id)}/content`;
+  const item = document.createElement("div");
+  item.className = "video-tile";
+  if (resId) item.dataset.resultId = resId;
+  item.title = "Tap to view video and all details";
+  item.onclick = () => openVideoDetailDialog(job, promptText, preset, resId);
+
+  if (job.output_format === "mp4") {
+    const thumb = document.createElement("video");
+    thumb.className = "video-tile-thumb";
+    thumb.preload = "metadata";
+    thumb.muted = true;
+    thumb.autoplay = false;
+    thumb.playsInline = true;
+    thumb.src = contentUrl;
+    item.appendChild(thumb);
+  } else {
+    const devBox = document.createElement("div");
+    devBox.className = "video-tile-dev";
+    devBox.textContent = String(job.output_format || "DEV").toUpperCase();
+    item.appendChild(devBox);
+  }
+
+  const info = document.createElement("div");
+  info.className = "video-tile-info";
   const p = document.createElement("div");
   p.className = "video-prompt";
   p.textContent = promptText;
   const sub = document.createElement("div");
   sub.className = "video-sub";
-  sub.textContent = `${preset} | ${job.size} | ${job.seconds}s | id: ${job.id}`;
-  left.append(p, sub);
+  const elapsedPart = job.elapsed ? ` · took ${job.elapsed}` : "";
+  sub.textContent = `${job.size} · ${job.seconds}s${elapsedPart} · ${preset}`;
+  info.append(p, sub);
+
+  const actionsWrap = document.createElement("div");
+  actionsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex-shrink:0;";
+
+  if (job.output_format === "mp4") {
+    for (const factor of [2, 3]) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "mini-btn";
+      upBtn.textContent = `${factor}x`;
+      upBtn.title = `Queue ${factor}x AI upscale`;
+      upBtn.onclick = (e) => {
+        e.stopPropagation();
+        enqueueVideoUpscaleFromResult(job, promptText, factor);
+      };
+      actionsWrap.appendChild(upBtn);
+    }
+  }
 
   const dl = document.createElement("a");
   dl.className = "dl";
   dl.href = contentUrl;
   dl.download = `minimax-h3-${job.id}.${job.output_format || "mp4"}`;
-  dl.textContent = `Download ${String(job.output_format || "mp4").toUpperCase()}`;
+  dl.textContent = "Download";
+  dl.onclick = (e) => e.stopPropagation();
+  actionsWrap.appendChild(dl);
 
-  meta.append(left, dl);
-  item.appendChild(meta);
+  if (resId) {
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "mini-btn del";
+    delBtn.textContent = "×";
+    delBtn.title = "Remove from task list";
+    delBtn.onclick = async (e) => {
+      e.stopPropagation();
+      await fetch(`/api/results/${encodeURIComponent(resId)}`, { method: "DELETE" });
+      await syncQueue();
+    };
+    actionsWrap.appendChild(delBtn);
+  }
+
+  item.append(info, actionsWrap);
   $("gallery").prepend(item);
 }
 
-$("clearBtn").onclick = () => {
+let renderedResultIds = new Set();
+let queueSyncTimer = null;
+
+async function fetchTerminalLogs() {
+  try {
+    const resp = await fetch("/api/logs");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const lines = Array.isArray(data.lines) ? data.lines : [];
+    $("terminalLogCount").textContent = `${lines.length} line${lines.length === 1 ? "" : "s"}`;
+    const body = $("terminalLogBody");
+    const nextText = lines.length ? lines.join("\n") : "No logs yet.";
+    if (body.textContent !== nextText) {
+      body.textContent = nextText;
+      if ($("logAutoScroll").checked) {
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+  } catch (_) {}
+}
+
+$("terminalLogCard").addEventListener("toggle", () => {
+  if ($("terminalLogCard").open) {
+    fetchTerminalLogs();
+  }
+});
+
+$("clearLogsBtn").onclick = async () => {
+  await fetch("/api/logs/clear", { method: "POST" });
+  fetchTerminalLogs();
+};
+
+async function syncQueue() {
+  try {
+    const resp = await fetch("/api/queue");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    jobQueue = Array.isArray(data.queue) ? data.queue : [];
+    renderQueue();
+
+    const active = jobQueue.find((q) => q.status === "running" || q.status === "paused") || null;
+    if (active) {
+      activeQueueItemId = active.id;
+      activeJobId = active.backend_job_id || active.id;
+      const isPaused = active.status === "paused";
+      setBusy(!isPaused, isPaused);
+      const pct = typeof active.progress === "number" ? active.progress : 0;
+      lastProgress = pct;
+      $("progressBar").style.width = `${pct}%`;
+      lastStatusText = active.status_text || `${active.status} (${pct}%)`;
+      if (active.started_at && !isPaused) {
+        jobStartMs = active.started_at;
+        updateTimingStatus();
+      } else {
+        $("statusBar").className = "status-bar";
+        $("statusBar").textContent = lastStatusText;
+      }
+      if (isPaused) {
+        stopElapsedTimer();
+      } else if (!elapsedTimer) {
+        elapsedTimer = setInterval(updateTimingStatus, 1000);
+      }
+    } else {
+      const wasActive = Boolean(activeQueueItemId);
+      activeQueueItemId = null;
+      activeJobId = null;
+      stopElapsedTimer();
+      setBusy(false, false);
+      if (wasActive) {
+        $("progressBar").style.width = "100%";
+        if (data.last_message) {
+          $("statusBar").className = data.last_error ? "status-bar error" : "status-bar";
+          $("statusBar").textContent = data.last_message;
+        }
+      }
+    }
+
+    const results = Array.isArray(data.results) ? data.results : [];
+    const activeResultIds = new Set(results.map((r) => r.id));
+    for (const tile of Array.from($("gallery").children)) {
+      const rid = tile.dataset.resultId;
+      if (rid && !activeResultIds.has(rid)) {
+        tile.remove();
+        renderedResultIds.delete(rid);
+      }
+    }
+    for (const res of results) {
+      if (!renderedResultIds.has(res.id)) {
+        renderedResultIds.add(res.id);
+        addVideoResult(res.job, res.prompt, res.preset, res.id);
+      }
+    }
+    if (results.length === 0) {
+      renderedResultIds.clear();
+      $("gallery").innerHTML = "";
+      $("emptyState").style.display = "block";
+    }
+  } catch (_) {}
+}
+
+function scheduleQueueSync() {
+  if (queueSyncTimer) clearTimeout(queueSyncTimer);
+  const hasActive = jobQueue.some((q) => q.status === "running" || q.status === "paused");
+  queueSyncTimer = setTimeout(async () => {
+    await syncQueue();
+    if ($("terminalLogCard").open) {
+      await fetchTerminalLogs();
+    }
+    scheduleQueueSync();
+  }, hasActive ? 1000 : 2000);
+}
+
+async function enqueueVideoUpscaleFromResult(job, promptText, scale) {
+  const mode = $("upscaleMode") ? $("upscaleMode").value : "fast";
+  try {
+    const resp = await fetch("/api/queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tab: "upscale",
+        prompt: `[Upscale ${scale}x] ${promptText}`,
+        upscale_source_job_id: job.upscale_task_id ? "" : job.id,
+        upscale_source_task_id: job.upscale_task_id || "",
+        upscale_scale: scale,
+        upscale_mode: mode,
+        size: `${scale}x (${job.size})`,
+        seconds: String(job.seconds || "-"),
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
+    }
+    await syncQueue();
+  } catch (err) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = `Error: ${err.message}`;
+  }
+}
+
+function queueTabLabel(tab) {
+  if (tab === "edit") return "Edit";
+  if (tab === "swap") return "Swap";
+  if (tab === "upscale") return "Upscale";
+  return "Create";
+}
+
+function renderQueue() {
+  const list = $("queueList");
+  list.innerHTML = "";
+  $("queueCount").textContent = String(jobQueue.length);
+  $("queueEmptyState").style.display = jobQueue.length === 0 ? "block" : "none";
+
+  const queuedIndices = [];
+  jobQueue.forEach((item, idx) => {
+    if (item.status === "queued") queuedIndices.push(idx);
+  });
+
+  jobQueue.forEach((item, idx) => {
+    const editable = item.status === "queued" || item.status === "failed";
+    const row = document.createElement("div");
+    row.className = "queue-item" + (item.status === "running" ? " running" : (item.status === "failed" ? " failed" : "")) + (editable ? " editable" : "");
+
+    const main = document.createElement("div");
+    main.className = "queue-main";
+    if (editable) {
+      main.title = "Tap to edit parameters";
+      main.onclick = () => openQueueEditDialog(item);
+    }
+
+    const head = document.createElement("div");
+    head.className = "queue-head";
+    const badge = document.createElement("span");
+    badge.className = "queue-badge " + item.status;
+    badge.textContent = item.status === "running" ? "Generating" : (item.status === "paused" ? "Paused" : (item.status === "failed" ? "Failed" : "Queued"));
+    const mode = document.createElement("span");
+    mode.className = "small-note";
+    mode.textContent = queueTabLabel(item.tab);
+    head.append(badge, mode);
+
+    const p = document.createElement("div");
+    p.className = "queue-prompt";
+    p.textContent = item.prompt;
+    p.title = item.prompt;
+
+    const sub = document.createElement("div");
+    sub.className = "queue-sub";
+    const stepReuse = Boolean(item.step_reuse ?? item.stepReuse);
+    const upScale = item.upscale_scale ?? item.upscaleScale;
+    const upMode = item.upscale_mode ?? item.upscaleMode;
+    sub.textContent = item.tab === "upscale"
+      ? `${upScale}x · ${upMode === "quality" ? "Quality AI" : "Fast AI"} · ${item.size}`
+      : `${item.size} · ${item.seconds}s · ${item.steps} steps${stepReuse ? " · reuse" : ""}`;
+
+    main.append(head, p, sub);
+    if (item.status === "failed" && item.error) {
+      const errEl = document.createElement("div");
+      errEl.className = "queue-err";
+      errEl.textContent = item.error;
+      main.appendChild(errEl);
+    }
+
+    const btns = document.createElement("div");
+    btns.className = "ref-btns";
+
+    if (item.status === "queued") {
+      const qPos = queuedIndices.indexOf(idx);
+      const up = document.createElement("button");
+      up.type = "button";
+      up.className = "mini-btn";
+      up.textContent = "↑";
+      up.title = "Move up";
+      up.disabled = qPos <= 0;
+      up.onclick = async () => {
+        await fetch(`/api/queue/${encodeURIComponent(item.id)}/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ direction: "up" }),
+        });
+        await syncQueue();
+      };
+
+      const down = document.createElement("button");
+      down.type = "button";
+      down.className = "mini-btn";
+      down.textContent = "↓";
+      down.title = "Move down";
+      down.disabled = qPos < 0 || qPos >= queuedIndices.length - 1;
+      down.onclick = async () => {
+        await fetch(`/api/queue/${encodeURIComponent(item.id)}/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ direction: "down" }),
+        });
+        await syncQueue();
+      };
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "mini-btn del";
+      del.textContent = "×";
+      del.title = "Remove from queue";
+      del.onclick = async () => {
+        await fetch(`/api/queue/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        await syncQueue();
+      };
+      btns.append(up, down, del);
+    } else if (item.status === "failed") {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "mini-btn";
+      retry.textContent = "Retry";
+      retry.onclick = async () => {
+        await fetch(`/api/queue/${encodeURIComponent(item.id)}/retry`, { method: "POST" });
+        await syncQueue();
+      };
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "mini-btn del";
+      del.textContent = "×";
+      del.title = "Remove";
+      del.onclick = async () => {
+        await fetch(`/api/queue/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        await syncQueue();
+      };
+      btns.append(retry, del);
+    }
+
+    row.append(main, btns);
+    list.appendChild(row);
+  });
+}
+
+$("clearQueueBtn").onclick = async () => {
+  await fetch("/api/queue/clear", { method: "POST" });
+  await syncQueue();
+};
+
+$("clearBtn").onclick = async () => {
+  await fetch("/api/results/clear", { method: "POST" });
+  renderedResultIds.clear();
   $("gallery").innerHTML = "";
   $("emptyState").style.display = "block";
 };
@@ -1719,28 +2613,27 @@ $("clearBtn").onclick = () => {
 let currentPollFn = null;
 
 $("pauseBtn").onclick = async () => {
-  if (!activeJobId) return;
+  if (!activeQueueItemId) return;
   try {
     $("pauseBtn").disabled = true;
-    await fetch(`/v1/videos/${encodeURIComponent(activeJobId)}/pause`, { method: "POST" });
+    await fetch(`/api/queue/${encodeURIComponent(activeQueueItemId)}/pause`, { method: "POST" });
     $("statusBar").textContent = "Pausing at next checkpoint...";
+    await syncQueue();
   } catch (_) {
     $("pauseBtn").disabled = false;
   }
 };
 
 $("resumeBtn").onclick = async () => {
-  if (!activeJobId) return;
+  if (!activeQueueItemId) return;
   try {
     $("resumeBtn").disabled = true;
-    const resp = await fetch(`/v1/videos/${encodeURIComponent(activeJobId)}/resume`, { method: "POST" });
+    const resp = await fetch(`/api/queue/${encodeURIComponent(activeQueueItemId)}/resume`, { method: "POST" });
     const data = await resp.json();
-    if (!resp.ok) throw new Error((data && data.error && data.error.message) || `HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     $("pauseBtn").disabled = false;
     $("resumeBtn").disabled = false;
-    setBusy(true, false);
-    startElapsedTimer();
-    if (currentPollFn) currentPollFn();
+    await syncQueue();
   } catch (err) {
     $("resumeBtn").disabled = false;
     $("statusBar").className = "status-bar error";
@@ -1749,29 +2642,146 @@ $("resumeBtn").onclick = async () => {
 };
 
 $("cancelBtn").onclick = async () => {
-  if (!activeJobId) return;
+  if (!activeQueueItemId) return;
   try {
-    await fetch(`/v1/videos/${encodeURIComponent(activeJobId)}`, { method: "DELETE" });
-    $("statusBar").textContent = "Job cancelled.";
+    await fetch(`/api/queue/${encodeURIComponent(activeQueueItemId)}`, { method: "DELETE" });
   } catch (_) {}
-  if (pollTimer) clearTimeout(pollTimer);
-  stopElapsedTimer();
-  activeJobId = null;
-  currentPollFn = null;
   $("pauseBtn").disabled = false;
   $("resumeBtn").disabled = false;
-  setBusy(false, false);
+  await syncQueue();
 };
 
 $("videoForm").onsubmit = (e) => {
   e.preventDefault();
 };
 
-$("runBtn").onclick = async () => {
-  if (activeJobId) return;
+function processQueue() {
+  syncQueue();
+  return true;
+}
 
-  const prompt = $("prompt").value.trim();
-  if (!prompt) return;
+let editingQueueId = null;
+$("editQSize").innerHTML = $("resolution").innerHTML;
+
+function openQueueEditDialog(item) {
+  editingQueueId = item.id;
+  const isUpscale = item.tab === "upscale";
+  $("editQUpscaleFields").style.display = isUpscale ? "block" : "none";
+  $("editQGenFields").style.display = isUpscale ? "none" : "block";
+  if (isUpscale) {
+    $("editQUpscaleScale").value = String(item.upscale_scale || 2);
+    $("editQUpscaleMode").value = item.upscale_mode || "fast";
+  } else {
+    $("editQPrompt").value = item.prompt || "";
+    $("editQNegativePrompt").value = item.negative_prompt || "";
+    if ([...$("editQSize").options].some((o) => o.value === item.size)) {
+      $("editQSize").value = item.size;
+    }
+    $("editQSteps").value = String(item.steps || "50");
+    $("editQSeconds").value = String(item.seconds || "5");
+    $("editQSeed").value = item.seed !== null && item.seed !== undefined && item.seed !== "" ? String(item.seed) : "";
+    $("editQCfgScale").value = String(item.cfg_scale || 1.0);
+    $("editQActiveBlocks").value = String(item.active_blocks || 50);
+    $("editQModel").value = item.model || "minimax-h3";
+    $("editQStepReuse").checked = Boolean(item.step_reuse);
+    $("editQMatchAspect").checked = Boolean(item.match_aspect);
+  }
+  $("queueEditModal").style.display = "flex";
+}
+
+function closeQueueEditDialog() {
+  editingQueueId = null;
+  $("queueEditModal").style.display = "none";
+}
+
+$("closeQueueEditBtn").onclick = closeQueueEditDialog;
+$("cancelQueueEditBtn").onclick = closeQueueEditDialog;
+$("queueEditModal").onclick = (e) => {
+  if (e.target === $("queueEditModal")) closeQueueEditDialog();
+};
+
+$("saveQueueEditBtn").onclick = async () => {
+  if (!editingQueueId) return;
+  const item = jobQueue.find((q) => q.id === editingQueueId);
+  if (!item) { closeQueueEditDialog(); return; }
+  const payload = item.tab === "upscale"
+    ? {
+        upscale_scale: parseInt($("editQUpscaleScale").value, 10) || 2,
+        upscale_mode: $("editQUpscaleMode").value || "fast",
+      }
+    : {
+        prompt: $("editQPrompt").value.trim(),
+        negative_prompt: $("editQNegativePrompt").value.trim(),
+        size: $("editQSize").value,
+        steps: parseInt($("editQSteps").value, 10) || 50,
+        seconds: $("editQSeconds").value.trim() || "5",
+        seed: $("editQSeed").value.trim(),
+        cfg_scale: Math.min(20, Math.max(1, parseFloat($("editQCfgScale").value) || 1.0)),
+        active_blocks: Math.min(50, Math.max(3, parseInt($("editQActiveBlocks").value, 10) || 50)),
+        model: $("editQModel").value.trim() || "minimax-h3",
+        step_reuse: $("editQStepReuse").checked,
+        match_aspect: $("editQMatchAspect").checked,
+      };
+  if (item.tab !== "upscale" && !payload.prompt) {
+    $("editQPrompt").focus();
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/queue/${encodeURIComponent(editingQueueId)}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
+    }
+    closeQueueEditDialog();
+    await syncQueue();
+  } catch (err) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = `Edit error: ${err.message}`;
+  }
+};
+
+syncQueue().then(scheduleQueueSync);
+
+$("runBtn").onclick = async () => {
+  if (activeTab === "upscale") {
+    const upFile = $("upscaleVideo").files[0] || null;
+    if (!upFile) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = "Error: Please select a Source Video to upscale.";
+      return;
+    }
+    const scale = parseInt($("upscaleFactor").value, 10) || 2;
+    const mode = $("upscaleMode").value || "fast";
+    const form = new FormData();
+    form.append("tab", "upscale");
+    form.append("prompt", `[Upscale ${scale}x] ${upFile.name}`);
+    form.append("upscale_scale", String(scale));
+    form.append("upscale_mode", mode);
+    form.append("size", upFile.name);
+    form.append("seconds", "-");
+    form.append("upscale_video", upFile);
+    try {
+      const resp = await fetch("/api/queue", { method: "POST", body: form });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      await syncQueue();
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error: ${err.message}`;
+    }
+    return;
+  }
+
+  const userPrompt = $("prompt").value.trim();
+  if (!userPrompt) return;
+  const systemPrompt = getSelectedSystemPromptText();
+  const prompt = systemPrompt ? `${systemPrompt}\n${userPrompt}` : userPrompt;
 
   const size = $("resolution").value;
   const steps = parseInt($("steps").value, 10);
@@ -1780,10 +2790,10 @@ $("runBtn").onclick = async () => {
   const seconds = $("seconds").value.trim() || "5";
   const seedStr = $("seed").value.trim();
   const model = $("modelName").value.trim() || "minimax-h3";
-  const firstFile = activeTab === "gen" ? $("firstFrame").files[0] : null;
-  const lastFile = activeTab === "gen" ? $("lastFrame").files[0] : null;
-  const editVideoFile = activeTab === "edit" ? $("editVideo").files[0] : null;
-  const swapVideoFile = activeTab === "swap" ? $("swapVideo").files[0] : null;
+  const firstFile = activeTab === "gen" ? ($("firstFrame").files[0] || null) : null;
+  const lastFile = activeTab === "gen" ? ($("lastFrame").files[0] || null) : null;
+  const editVideoFile = activeTab === "edit" ? ($("editVideo").files[0] || null) : null;
+  const swapVideoFile = activeTab === "swap" ? ($("swapVideo").files[0] || null) : null;
   if (activeTab === "edit" && !editVideoFile) {
     $("statusBar").className = "status-bar error";
     $("statusBar").textContent = "Error: Please attach a Source Video to edit.";
@@ -1838,102 +2848,51 @@ $("runBtn").onclick = async () => {
   if (isDev) gufoOpts.output_format = "ppm";
   if (seedStr) gufoOpts.seed = parseInt(seedStr, 10);
 
-  setBusy(true);
-  lastProgress = 0;
-  lastStatusText = "Submitting video job...";
-  startElapsedTimer();
-  $("progressBar").style.width = "0%";
-  $("statusBar").className = "status-bar";
-  $("statusBar").textContent = lastStatusText;
-
+  const loras = selectedLoras();
   try {
-    const loras = selectedLoras();
     let resp;
     if (firstFile || lastFile || sourceVideoFile || refFiles.length > 0) {
       const form = new FormData();
+      form.append("tab", activeTab);
       form.append("model", model);
       form.append("prompt", prompt);
       if (negativePrompt) form.append("negative_prompt", negativePrompt);
       form.append("size", size);
       form.append("seconds", seconds);
+      form.append("steps", String(steps));
+      form.append("step_reuse", stepReuse ? "1" : "0");
       form.append("gufo", JSON.stringify(gufoOpts));
       if (loras !== null) form.append("loras", JSON.stringify(loras));
       if (firstFile) form.append("first_frame", firstFile);
       if (lastFile) form.append("last_frame", lastFile);
       if (sourceVideoFile) form.append("reference_video_0", sourceVideoFile);
       refFiles.forEach((f, idx) => form.append(`reference_${idx}`, f));
-      resp = await fetch("/v1/videos", { method: "POST", body: form });
+      resp = await fetch("/api/queue", { method: "POST", body: form });
     } else {
-      const payload = { model, prompt, size, seconds: parseFloat(seconds), gufo: gufoOpts };
+      const payload = {
+        tab: activeTab,
+        model,
+        prompt,
+        size,
+        seconds: parseFloat(seconds),
+        steps,
+        step_reuse: stepReuse,
+        gufo: gufoOpts,
+      };
       if (negativePrompt) payload.negative_prompt = negativePrompt;
       if (loras !== null) payload.loras = loras;
-      resp = await fetch("/v1/videos", {
+      resp = await fetch("/api/queue", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
     }
-
-    const job = await resp.json();
     if (!resp.ok) {
-      throw new Error((job && job.error && job.error.message) || `HTTP ${resp.status}`);
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
     }
-
-    activeJobId = job.id;
-    const poll = async () => {
-      if (!activeJobId) return;
-      try {
-        const sr = await fetch(`/v1/videos/${encodeURIComponent(activeJobId)}`);
-        const sj = await sr.json();
-        if (!sr.ok) throw new Error((sj && sj.error && sj.error.message) || `HTTP ${sr.status}`);
-        const pct = typeof sj.progress === "number" ? sj.progress : 0;
-        lastProgress = pct;
-        $("progressBar").style.width = `${pct}%`;
-        const stageInfo = sj.checkpoint_stage
-          ? ` [${sj.checkpoint_stage}${sj.checkpoint_total ? ` ${sj.checkpoint_step}/${sj.checkpoint_total}` : ""}]`
-          : "";
-        lastStatusText = pct === 0 && sj.status === "in_progress"
-          ? `Job ${sj.id}: in_progress (0%) — encoding prompt & loading weights`
-          : `Job ${sj.id}: ${sj.status} (${pct}%)${stageInfo}`;
-        updateTimingStatus();
-
-        if (sj.status === "paused") {
-          stopElapsedTimer();
-          $("pauseBtn").disabled = false;
-          setBusy(false, true);
-          $("statusBar").textContent = `Paused${stageInfo} (${pct}%). Click Resume to continue.`;
-          return;
-        }
-        if (sj.status === "completed") {
-          const totalElapsed = formatDuration(Date.now() - jobStartMs);
-          stopElapsedTimer();
-          activeJobId = null;
-          currentPollFn = null;
-          setBusy(false, false);
-          $("statusBar").textContent = `Completed (${sj.size}, ${sj.seconds}s) in ${totalElapsed}.`;
-          addVideoResult(sj, prompt, `${size} / ${steps} steps${stepReuse ? " / reuse" : ""}`);
-          return;
-        }
-        if (sj.status === "failed") {
-          const msg = (sj.error && sj.error.message) || "Video generation failed";
-          throw new Error(msg);
-        }
-        pollTimer = setTimeout(poll, 1500);
-      } catch (err) {
-        stopElapsedTimer();
-        activeJobId = null;
-        currentPollFn = null;
-        setBusy(false);
-        $("statusBar").className = "status-bar error";
-        $("statusBar").textContent = `Error: ${err.message}`;
-      }
-    };
-    currentPollFn = poll;
-    poll();
+    await syncQueue();
   } catch (err) {
-    stopElapsedTimer();
-    activeJobId = null;
-    setBusy(false);
     $("statusBar").className = "status-bar error";
     $("statusBar").textContent = `Error: ${err.message}`;
   }
@@ -3079,6 +4038,1037 @@ class ManagedVlmServer:
             self.stop_locked()
 
 
+_UPSCALE_MODELS = {
+    "fast": (
+        "super-resolution-10.onnx",
+        "https://huggingface.co/onnxmodelzoo/super-resolution-10/resolve/main/super-resolution-10.onnx",
+    ),
+    "quality": (
+        "realesr-general-x4v3.onnx",
+        "https://huggingface.co/Heliosoph/realesrgan-onnx/resolve/main/realesr-general-x4v3.onnx",
+    ),
+}
+_UPSCALE_MODEL_LOCK = threading.Lock()
+_UPSCALE_SESSION_CACHE: dict[str, tuple[object, str]] = {}
+_UPSCALE_TASKS_LOCK = threading.Lock()
+_UPSCALE_TASKS: dict[str, dict] = {}
+
+_SHARED_QUEUE_LOCK = threading.Lock()
+_QUEUE_COND = threading.Condition(_SHARED_QUEUE_LOCK)
+_SHARED_QUEUE: list[dict] = []
+_SHARED_RESULTS: list[dict] = []
+_QUEUE_LAST_MESSAGE = ""
+_QUEUE_LAST_ERROR = False
+_QUEUE_SEQ = 1
+_RESULTS_SEQ = 1
+_QUEUE_WORKER_STARTED = False
+_TERMINAL_LOG_LOCK = threading.Lock()
+_TERMINAL_LOGS: deque[str] = deque(maxlen=500)
+
+
+def _state_file_path() -> str:
+    return os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH") or os.path.join(
+        os.path.expanduser("~"), ".cache", "gufo", "video_webui_state.json"
+    )
+
+
+def _results_cache_dir() -> str:
+    return os.path.join(os.path.dirname(_state_file_path()), "video_webui_results")
+
+
+def _queue_files_dir() -> str:
+    return os.path.join(os.path.dirname(_state_file_path()), "video_webui_queue_files")
+
+
+def _save_persistent_state_locked() -> None:
+    path = _state_file_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "queue_seq": _QUEUE_SEQ,
+            "results_seq": _RESULTS_SEQ,
+            "last_message": _QUEUE_LAST_MESSAGE,
+            "last_error": _QUEUE_LAST_ERROR,
+            "queue": _SHARED_QUEUE,
+            "results": _SHARED_RESULTS,
+        }
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
+
+
+def _load_persistent_state() -> None:
+    global _QUEUE_SEQ, _RESULTS_SEQ, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    path = _state_file_path()
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_SEQ = max(_QUEUE_SEQ, int(data.get("queue_seq", 1) or 1))
+        _RESULTS_SEQ = max(_RESULTS_SEQ, int(data.get("results_seq", 1) or 1))
+        _QUEUE_LAST_MESSAGE = str(data.get("last_message", "") or "")
+        _QUEUE_LAST_ERROR = bool(data.get("last_error", False))
+        loaded_q = data.get("queue")
+        if isinstance(loaded_q, list):
+            restored_q = []
+            for item in loaded_q:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                if item.get("status") in ("running", "paused"):
+                    item["status"] = "queued"
+                    item["progress"] = 0
+                    item["backend_job_id"] = ""
+                    item["status_text"] = "Queued (restored)"
+                item["cancelled"] = False
+                restored_q.append(item)
+            _SHARED_QUEUE[:] = restored_q
+        loaded_res = data.get("results")
+        if isinstance(loaded_res, list):
+            _SHARED_RESULTS[:] = [r for r in loaded_res if isinstance(r, dict) and "id" in r]
+
+
+def _log_line(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    line = f"[{ts}] {msg}"
+    with _TERMINAL_LOG_LOCK:
+        _TERMINAL_LOGS.append(line)
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
+def _cleanup_queue_item_files(item: dict) -> None:
+    temp_dir = item.get("temp_dir")
+    if temp_dir and os.path.isdir(temp_dir):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    item["temp_dir"] = ""
+
+
+def _extract_gufo_opts(item: dict) -> dict:
+    if item.get("payload_type") == "multipart":
+        raw = (item.get("form_fields") or {}).get("gufo", "{}")
+        try:
+            return json.loads(raw) if isinstance(raw, str) else {}
+        except Exception:
+            return {}
+    return dict((item.get("json_payload") or {}).get("gufo") or {})
+
+
+def _public_queue_item(item: dict) -> dict:
+    gufo_opts = _extract_gufo_opts(item)
+    if item.get("payload_type") == "multipart":
+        fields = item.get("form_fields") or {}
+        model = fields.get("model", "minimax-h3")
+        neg = fields.get("negative_prompt", "")
+    else:
+        jp = item.get("json_payload") or {}
+        model = jp.get("model", "minimax-h3")
+        neg = jp.get("negative_prompt", "")
+    return {
+        "id": item["id"],
+        "tab": item["tab"],
+        "prompt": item["prompt"],
+        "negative_prompt": neg,
+        "model": model,
+        "size": item["size"],
+        "seconds": item["seconds"],
+        "steps": item["steps"],
+        "step_reuse": item["step_reuse"],
+        "seed": gufo_opts.get("seed", ""),
+        "cfg_scale": gufo_opts.get("cfg_scale", 1.0),
+        "active_blocks": gufo_opts.get("active_blocks", 50),
+        "match_aspect": not gufo_opts.get("lock_resolution", True),
+        "upscale_scale": item.get("upscale_scale", 2),
+        "upscale_mode": item.get("upscale_mode", "fast"),
+        "status": item["status"],
+        "progress": item.get("progress", 0),
+        "status_text": item.get("status_text", ""),
+        "started_at": item.get("started_at", 0),
+        "backend_job_id": item.get("backend_job_id", ""),
+        "error": item.get("error", ""),
+    }
+
+
+def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
+    with _SHARED_QUEUE_LOCK:
+        item = next((q for q in _SHARED_QUEUE if q["id"] == item_id), None)
+        if not item:
+            return False, "Queue item not found."
+        if item["status"] not in ("queued", "failed"):
+            return False, "Cannot edit an active job."
+
+        if item["tab"] == "upscale":
+            scale = int(updates.get("upscale_scale", item.get("upscale_scale", 2)) or 2)
+            if scale not in (2, 3):
+                scale = 2
+            mode = str(updates.get("upscale_mode", item.get("upscale_mode", "fast")) or "fast")
+            if mode not in ("fast", "quality"):
+                mode = "fast"
+            item["upscale_scale"] = scale
+            item["upscale_mode"] = mode
+            item["steps"] = "RealESRGAN" if mode == "quality" else "ESPCN"
+            item["prompt"] = re.sub(r"^\[Upscale \d+x\]", f"[Upscale {scale}x]", item["prompt"])
+            _save_persistent_state_locked()
+            return True, ""
+
+        prompt = str(updates.get("prompt", item["prompt"]) or "").strip()
+        if not prompt:
+            return False, "Prompt cannot be empty."
+        neg = str(updates.get("negative_prompt", "") or "").strip()
+        size = str(updates.get("size", item["size"]) or item["size"])
+        steps = int(updates.get("steps", item["steps"]) or 50)
+        seconds = str(updates.get("seconds", item["seconds"]) or "5").strip()
+        model = str(updates.get("model", "minimax-h3") or "minimax-h3").strip()
+        step_reuse = bool(updates.get("step_reuse", item["step_reuse"]))
+        match_aspect = bool(updates.get("match_aspect", False))
+        cfg_scale = min(20.0, max(1.0, float(updates.get("cfg_scale", 1.0) or 1.0)))
+        active_blocks = min(50, max(3, int(updates.get("active_blocks", 50) or 50)))
+        seed_raw = str(updates.get("seed", "") or "").strip()
+
+        is_dev = size == "256x256"
+        preset = "dev" if is_dev else ("exact-1344x768" if size == "1344x768" else "exact")
+        gufo_opts = _extract_gufo_opts(item)
+        gufo_opts["preset"] = preset
+        gufo_opts["steps"] = steps
+        gufo_opts["lock_resolution"] = not match_aspect
+        gufo_opts["step_reuse"] = step_reuse
+        if cfg_scale > 1.0:
+            gufo_opts["cfg_scale"] = cfg_scale
+        else:
+            gufo_opts.pop("cfg_scale", None)
+        if active_blocks < 50 and not (step_reuse and active_blocks == 45):
+            gufo_opts["active_blocks"] = active_blocks
+        else:
+            gufo_opts.pop("active_blocks", None)
+        if is_dev:
+            gufo_opts["output_format"] = "ppm"
+        else:
+            gufo_opts.pop("output_format", None)
+        if seed_raw:
+            gufo_opts["seed"] = int(seed_raw)
+        else:
+            gufo_opts.pop("seed", None)
+
+        item["prompt"] = prompt
+        item["size"] = size
+        item["steps"] = str(steps)
+        item["seconds"] = seconds
+        item["step_reuse"] = step_reuse
+
+        if item.get("payload_type") == "multipart":
+            fields = item.setdefault("form_fields", {})
+            fields["model"] = model
+            fields["prompt"] = prompt
+            fields["size"] = size
+            fields["seconds"] = seconds
+            fields["gufo"] = json.dumps(gufo_opts)
+            if neg:
+                fields["negative_prompt"] = neg
+            else:
+                fields.pop("negative_prompt", None)
+        else:
+            jp = item.setdefault("json_payload", {})
+            jp["model"] = model
+            jp["prompt"] = prompt
+            jp["size"] = size
+            try:
+                jp["seconds"] = float(seconds)
+            except ValueError:
+                jp["seconds"] = 5.0
+            jp["gufo"] = gufo_opts
+            if neg:
+                jp["negative_prompt"] = neg
+            else:
+                jp.pop("negative_prompt", None)
+        _save_persistent_state_locked()
+        return True, ""
+
+
+def _public_queue_snapshot() -> dict:
+    with _SHARED_QUEUE_LOCK:
+        return {
+            "queue": [_public_queue_item(item) for item in _SHARED_QUEUE],
+            "results": list(_SHARED_RESULTS),
+            "last_message": _QUEUE_LAST_MESSAGE,
+            "last_error": _QUEUE_LAST_ERROR,
+        }
+
+
+def _move_queue_item(item_id: str, direction: str) -> bool:
+    with _SHARED_QUEUE_LOCK:
+        queued_indices = [i for i, q in enumerate(_SHARED_QUEUE) if q["status"] == "queued"]
+        idx = next((i for i, q in enumerate(_SHARED_QUEUE) if q["id"] == item_id), -1)
+        if idx not in queued_indices:
+            return False
+        q_pos = queued_indices.index(idx)
+        if direction == "up" and q_pos > 0:
+            other = queued_indices[q_pos - 1]
+            _SHARED_QUEUE[other], _SHARED_QUEUE[idx] = _SHARED_QUEUE[idx], _SHARED_QUEUE[other]
+            _save_persistent_state_locked()
+            return True
+        if direction == "down" and q_pos < len(queued_indices) - 1:
+            other = queued_indices[q_pos + 1]
+            _SHARED_QUEUE[other], _SHARED_QUEUE[idx] = _SHARED_QUEUE[idx], _SHARED_QUEUE[other]
+            _save_persistent_state_locked()
+            return True
+        return False
+
+
+def _multipart_encode(fields: dict[str, str], files: list[tuple[str, str, str]]) -> tuple[str, bytes]:
+    boundary = f"----GufoBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(v).encode("utf-8"))
+        chunks.append(b"\r\n")
+    for field_name, filename, path in files:
+        safe_name = os.path.basename(filename or "file.bin").replace('"', "_")
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        )
+        with open(path, "rb") as f:
+            chunks.append(f.read())
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+def _format_duration_py(ms: float) -> str:
+    total_sec = max(0, int(ms // 1000))
+    h = total_sec // 3600
+    m = (total_sec % 3600) // 60
+    s = total_sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
+    scale = int(item.get("upscale_scale", 2) or 2)
+    mode = str(item.get("upscale_mode", "fast") or "fast")
+    task_dir = tempfile.mkdtemp(prefix="gufo_upscale_")
+    src_path = os.path.join(task_dir, "source.mp4")
+
+    try:
+        up_file = item.get("upscale_file")
+        prev_task_id = item.get("upscale_source_task_id", "")
+        prev_job_id = item.get("upscale_source_job_id", "")
+        if up_file and os.path.isfile(up_file):
+            shutil.copy2(up_file, src_path)
+        elif prev_task_id:
+            with _UPSCALE_TASKS_LOCK:
+                prev = _UPSCALE_TASKS.get(prev_task_id)
+                prev_path = prev.get("output_path", "") if prev else ""
+            if not prev_path or not os.path.isfile(prev_path):
+                cand = os.path.join(_results_cache_dir(), f"{re.sub(r'[^A-Za-z0-9_.-]', '_', prev_task_id)}.mp4")
+                if os.path.isfile(cand):
+                    prev_path = cand
+            if not prev_path or not os.path.isfile(prev_path):
+                raise RuntimeError("Source upscaled video not found.")
+            shutil.copy2(prev_path, src_path)
+        elif prev_job_id:
+            cached_cand = os.path.join(_results_cache_dir(), f"{re.sub(r'[^A-Za-z0-9_.-]', '_', prev_job_id)}.mp4")
+            if os.path.isfile(cached_cand):
+                shutil.copy2(cached_cand, src_path)
+            else:
+                src_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(prev_job_id, safe='')}/content"
+                with urllib.request.urlopen(src_url, timeout=60) as resp, open(src_path, "wb") as out_f:
+                    shutil.copyfileobj(resp, out_f)
+        else:
+            raise RuntimeError("Missing source video for upscale.")
+
+        task_id = f"up_{uuid.uuid4().hex[:12]}"
+        with _UPSCALE_TASKS_LOCK:
+            _UPSCALE_TASKS[task_id] = {
+                "id": task_id,
+                "status": "queued",
+                "progress": 0,
+                "frame": 0,
+                "total_frames": 0,
+                "scale": scale,
+                "mode": mode,
+                "backend": mode,
+                "in_width": 0,
+                "in_height": 0,
+                "out_width": 0,
+                "out_height": 0,
+                "duration_sec": 0.0,
+                "output_path": "",
+                "output_url": "",
+                "error": "",
+                "cancelled": False,
+            }
+        with _SHARED_QUEUE_LOCK:
+            item["backend_job_id"] = task_id
+            item["status_text"] = f"Starting {scale}x AI upscale..."
+        _log_line(f"Queue {item['id']}: started {scale}x upscale ({mode})")
+
+        worker = threading.Thread(
+            target=_run_video_upscale_task,
+            args=(task_id, src_path, scale, mode),
+            daemon=True,
+        )
+        worker.start()
+
+        while True:
+            with _SHARED_QUEUE_LOCK:
+                if item.get("cancelled"):
+                    with _UPSCALE_TASKS_LOCK:
+                        t = _UPSCALE_TASKS.get(task_id)
+                        if t:
+                            t["cancelled"] = True
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = "Upscale cancelled."
+                    _QUEUE_LAST_ERROR = False
+                    return
+            with _UPSCALE_TASKS_LOCK:
+                sj = dict(_UPSCALE_TASKS.get(task_id) or {})
+            pct = int(sj.get("progress", 0) or 0)
+            total_f = int(sj.get("total_frames", 0) or 0)
+            cur_f = int(sj.get("frame", 0) or 0)
+            frame_info = f" ({cur_f}/{total_f} frames)" if total_f else ""
+            with _SHARED_QUEUE_LOCK:
+                item["progress"] = pct
+                item["status_text"] = f"Upscale {scale}x: {sj.get('status', 'in_progress')} ({pct}%){frame_info}"
+
+            status = sj.get("status")
+            if status == "completed":
+                elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
+                res_id = f"res_{_RESULTS_SEQ}"
+                os.makedirs(_results_cache_dir(), exist_ok=True)
+                cached_out = os.path.join(_results_cache_dir(), f"{sj['id']}.mp4")
+                if sj.get("output_path") and os.path.isfile(sj["output_path"]):
+                    try:
+                        shutil.copy2(sj["output_path"], cached_out)
+                    except Exception:
+                        pass
+                res_entry = {
+                    "id": res_id,
+                    "job": {
+                        "id": sj["id"],
+                        "upscale_task_id": sj["id"],
+                        "content_url": f"/api/results/{res_id}/content",
+                        "output_format": "mp4",
+                        "size": f"{sj['out_width']}x{sj['out_height']}",
+                        "seconds": f"{sj['duration_sec']:.1f}" if sj.get("duration_sec") else item["seconds"],
+                        "elapsed": elapsed,
+                    },
+                    "prompt": item["prompt"],
+                    "preset": f"upscale {scale}x ({sj.get('backend') or mode})",
+                    "cached_path": cached_out if os.path.isfile(cached_out) else sj.get("output_path", ""),
+                }
+                with _SHARED_QUEUE_LOCK:
+                    _RESULTS_SEQ += 1
+                    _SHARED_RESULTS.append(res_entry)
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = f"Upscaled {scale}x ({sj['out_width']}x{sj['out_height']}) in {elapsed}."
+                    _QUEUE_LAST_ERROR = False
+                    _save_persistent_state_locked()
+                _log_line(f"Queue {item['id']}: completed upscale {sj['out_width']}x{sj['out_height']} in {elapsed}")
+                return
+            if status in ("failed", "cancelled"):
+                raise RuntimeError(sj.get("error") or f"Upscale {status}")
+            time.sleep(0.4)
+    except Exception as exc:
+        with _SHARED_QUEUE_LOCK:
+            if item.get("cancelled"):
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                _QUEUE_LAST_MESSAGE = "Upscale cancelled."
+                _QUEUE_LAST_ERROR = False
+            else:
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                item["status_text"] = f"Upscale error: {exc}"
+                _QUEUE_LAST_MESSAGE = f"Upscale error: {exc}"
+                _QUEUE_LAST_ERROR = True
+            _save_persistent_state_locked()
+
+
+def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
+    if vlm_manager is not None:
+        vlm_manager.stop()
+
+    try:
+        ready_url = f"{backend_url.rstrip('/')}/ready"
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            with _SHARED_QUEUE_LOCK:
+                if item.get("cancelled"):
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = "Job cancelled."
+                    _QUEUE_LAST_ERROR = False
+                    _save_persistent_state_locked()
+                    return
+            try:
+                with urllib.request.urlopen(ready_url, timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                pass
+            with _SHARED_QUEUE_LOCK:
+                item["status_text"] = "Waiting for video backend to be ready..."
+            time.sleep(1.0)
+
+        submit_url = f"{backend_url.rstrip('/')}/v1/videos"
+        if item["payload_type"] == "multipart":
+            ctype, body = _multipart_encode(item["form_fields"], item["files"])
+        else:
+            ctype = "application/json"
+            body = json.dumps(item["json_payload"]).encode("utf-8")
+
+        req = urllib.request.Request(submit_url, data=body, headers={"Content-Type": ctype}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                job = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as http_exc:
+            err_msg = f"HTTP {http_exc.code}"
+            try:
+                err_data = json.loads(http_exc.read().decode("utf-8"))
+                err_msg = (err_data.get("error") or {}).get("message") or err_msg
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from http_exc
+
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            raise RuntimeError("Backend did not return a job id.")
+
+        with _SHARED_QUEUE_LOCK:
+            item["backend_job_id"] = job_id
+            item["status_text"] = f"Job {job_id}: submitted"
+        _log_line(f"Queue {item['id']}: submitted {item['tab']} job {job_id} ({item['size']}, {item['seconds']}s)")
+
+        poll_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}"
+        while True:
+            with _SHARED_QUEUE_LOCK:
+                if item.get("cancelled"):
+                    try:
+                        del_req = urllib.request.Request(poll_url, method="DELETE")
+                        urllib.request.urlopen(del_req, timeout=10).close()
+                    except Exception:
+                        pass
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = "Job cancelled."
+                    _QUEUE_LAST_ERROR = False
+                    return
+                if item["status"] == "paused":
+                    _QUEUE_COND.wait(timeout=1.0)
+                    continue
+
+            try:
+                with urllib.request.urlopen(poll_url, timeout=30) as sr:
+                    sj = json.loads(sr.read().decode("utf-8"))
+            except urllib.error.HTTPError as http_exc:
+                err_msg = f"HTTP {http_exc.code}"
+                try:
+                    err_data = json.loads(http_exc.read().decode("utf-8"))
+                    err_msg = (err_data.get("error") or {}).get("message") or err_msg
+                except Exception:
+                    pass
+                raise RuntimeError(err_msg) from http_exc
+
+            pct = sj.get("progress")
+            pct = int(pct) if isinstance(pct, (int, float)) else 0
+            stage = sj.get("checkpoint_stage")
+            step = sj.get("checkpoint_step")
+            total = sj.get("checkpoint_total")
+            stage_info = f" [{stage}{f' {step}/{total}' if total else ''}]" if stage else ""
+            status = sj.get("status", "")
+
+            if status == "paused":
+                with _SHARED_QUEUE_LOCK:
+                    item["status"] = "paused"
+                    item["progress"] = pct
+                    item["status_text"] = f"Paused{stage_info} ({pct}%). Click Resume to continue."
+                continue
+
+            if status == "completed":
+                elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
+                preset_str = f"{item['size']} / {item['steps']} steps{' / reuse' if item['step_reuse'] else ''}"
+                pub = _public_queue_item(item)
+                res_id = f"res_{_RESULTS_SEQ}"
+                job_out = dict(sj)
+                job_out["elapsed"] = elapsed
+                job_out["model"] = pub.get("model", "")
+                job_out["negative_prompt"] = pub.get("negative_prompt", "")
+                job_out["steps"] = pub.get("steps", "")
+                job_out["seed"] = pub.get("seed", "")
+                job_out["cfg_scale"] = pub.get("cfg_scale", 1.0)
+                cached_path = ""
+                if sj.get("output_format") == "mp4":
+                    try:
+                        os.makedirs(_results_cache_dir(), exist_ok=True)
+                        safe_jid = re.sub(r"[^A-Za-z0-9_.-]", "_", job_id)
+                        cand = os.path.join(_results_cache_dir(), f"{safe_jid}.mp4")
+                        c_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
+                        with urllib.request.urlopen(c_url, timeout=60) as cr, open(cand, "wb") as cf:
+                            shutil.copyfileobj(cr, cf)
+                        cached_path = cand
+                        job_out["content_url"] = f"/api/results/{res_id}/content"
+                    except Exception:
+                        pass
+                res_entry = {
+                    "id": res_id,
+                    "job": job_out,
+                    "prompt": item["prompt"],
+                    "preset": preset_str,
+                    "cached_path": cached_path,
+                }
+                with _SHARED_QUEUE_LOCK:
+                    _RESULTS_SEQ += 1
+                    _SHARED_RESULTS.append(res_entry)
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = f"Completed ({sj.get('size', item['size'])}, {sj.get('seconds', item['seconds'])}s) in {elapsed}."
+                    _QUEUE_LAST_ERROR = False
+                    _save_persistent_state_locked()
+                _log_line(f"Queue {item['id']}: completed job {job_id} in {elapsed}")
+                return
+
+            if status == "failed":
+                msg = (sj.get("error") or {}).get("message") or "Video generation failed"
+                raise RuntimeError(msg)
+
+            with _SHARED_QUEUE_LOCK:
+                item["status"] = "running"
+                item["progress"] = pct
+                item["status_text"] = (
+                    f"Job {job_id}: in_progress (0%) — encoding prompt & loading weights"
+                    if pct == 0 and status == "in_progress"
+                    else f"Job {job_id}: {status} ({pct}%){stage_info}"
+                )
+            time.sleep(1.2)
+    except Exception as exc:
+        with _SHARED_QUEUE_LOCK:
+            if item.get("cancelled"):
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                _QUEUE_LAST_MESSAGE = "Job cancelled."
+                _QUEUE_LAST_ERROR = False
+            else:
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                item["status_text"] = f"Error: {exc}"
+                _QUEUE_LAST_MESSAGE = f"Error: {exc}"
+                _QUEUE_LAST_ERROR = True
+                _save_persistent_state_locked()
+                _log_line(f"Queue {item['id']}: failed ({exc})")
+
+
+def _queue_worker_loop(backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
+    while True:
+        with _SHARED_QUEUE_LOCK:
+            while True:
+                has_paused = any(q["status"] == "paused" for q in _SHARED_QUEUE)
+                next_item = None if has_paused else next((q for q in _SHARED_QUEUE if q["status"] == "queued"), None)
+                if next_item is not None:
+                    next_item["status"] = "running"
+                    next_item["error"] = ""
+                    next_item["progress"] = 0
+                    next_item["started_at"] = time.time() * 1000.0
+                    next_item["status_text"] = "Submitting video job..."
+                    break
+                _QUEUE_COND.wait(timeout=1.0)
+
+        if next_item["tab"] == "upscale":
+            _run_upscale_queue_item(next_item, backend_url)
+        else:
+            _run_generation_queue_item(next_item, backend_url, vlm_manager)
+
+
+def _ensure_queue_worker(backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
+    global _QUEUE_WORKER_STARTED
+    _load_persistent_state()
+    with _SHARED_QUEUE_LOCK:
+        if _QUEUE_WORKER_STARTED:
+            return
+        _QUEUE_WORKER_STARTED = True
+    t = threading.Thread(
+        target=_queue_worker_loop,
+        args=(backend_url, vlm_manager),
+        daemon=True,
+    )
+    t.start()
+
+
+def _upscale_cache_dir() -> str:
+    return (
+        os.environ.get("GUFO_UPSCALE_CACHE_DIR")
+        or os.path.join(_vision_cache_dir(), "upscale")
+    )
+
+
+def _get_upscale_session(mode: str) -> tuple[object | None, str]:
+    mode_key = "quality" if mode == "quality" else "fast"
+    with _UPSCALE_MODEL_LOCK:
+        cached = _UPSCALE_SESSION_CACHE.get(mode_key)
+        if cached is not None:
+            return cached
+
+        filename, url = _UPSCALE_MODELS[mode_key]
+        dest_path = os.path.join(_upscale_cache_dir(), filename)
+        if not _download_cached_file(url, dest_path, timeout_sec=60.0):
+            return None, "opencl"
+
+        try:
+            import onnxruntime as ort  # type: ignore
+        except ImportError:
+            return None, "opencl"
+
+        avail = set(ort.get_available_providers())
+        gpu_eps = [
+            p for p in ("DmlExecutionProvider", "ROCMExecutionProvider", "CUDAExecutionProvider")
+            if p in avail
+        ]
+        providers = gpu_eps or ["CPUExecutionProvider"]
+        try:
+            opts = ort.SessionOptions()
+            opts.log_severity_level = 3
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            if "DmlExecutionProvider" in providers:
+                opts.enable_mem_pattern = False
+            sess = ort.InferenceSession(dest_path, sess_options=opts, providers=providers)
+            active_ep = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
+            ep_short = active_ep.replace("ExecutionProvider", "")
+            label = f"{'Real-ESRGAN' if mode_key == 'quality' else 'ESPCN'} ({ep_short})"
+            if active_ep == "CPUExecutionProvider":
+                _log_line("Upscaler running on CPU (install 'onnxruntime-directml' for fast GPU acceleration)")
+            _UPSCALE_SESSION_CACHE[mode_key] = (sess, label)
+            return sess, label
+        except Exception:
+            return None, "opencl"
+
+
+def _upscale_frame_opencl_fallback(bgr, out_w: int, out_h: int):
+    import cv2  # type: ignore
+
+    if cv2.ocl.haveOpenCL():
+        try:
+            u = cv2.UMat(bgr)
+            up = cv2.resize(u, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+            blur = cv2.GaussianBlur(up, (0, 0), 1.2)
+            sharp = cv2.addWeighted(up, 1.35, blur, -0.35, 0)
+            return sharp.get()
+        except Exception:
+            pass
+    up = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+    blur = cv2.GaussianBlur(up, (0, 0), 1.2)
+    return cv2.addWeighted(up, 1.35, blur, -0.35, 0)
+
+
+def _run_onnx_tiled(sess, inp_name: str, chw_float, fixed_hw: tuple[int, int] | None, model_scale: int, tile_size: int = 384, overlap: int = 16):
+    import numpy as np  # type: ignore
+
+    c, h, w = chw_float.shape
+    if fixed_hw is not None:
+        th, tw = fixed_hw
+        step_y = max(32, th - overlap)
+        step_x = max(32, tw - overlap)
+    elif h <= tile_size and w <= tile_size:
+        out = sess.run(None, {inp_name: chw_float[None, ...].astype(np.float32)})[0][0]
+        return out
+    else:
+        th = tw = tile_size
+        step_y = max(32, th - overlap)
+        step_x = max(32, tw - overlap)
+
+    out_h, out_w = h * model_scale, w * model_scale
+    acc = np.zeros((c, out_h, out_w), dtype=np.float32)
+    weight = np.zeros((1, out_h, out_w), dtype=np.float32)
+
+    ys = list(range(0, max(1, h - th + 1), step_y))
+    if ys[-1] + th < h:
+        ys.append(max(0, h - th))
+    xs = list(range(0, max(1, w - tw + 1), step_x))
+    if xs[-1] + tw < w:
+        xs.append(max(0, w - tw))
+
+    tiles_meta: list[tuple[int, int, int, int]] = []
+    batch_list: list = []
+    for y in ys:
+        for x in xs:
+            y2 = min(h, y + th)
+            x2 = min(w, x + tw)
+            patch = chw_float[:, y:y2, x:x2]
+            ph, pw = patch.shape[1], patch.shape[2]
+            if ph < th or pw < tw:
+                padded = np.zeros((c, th, tw), dtype=np.float32)
+                padded[:, :ph, :pw] = patch
+                batch_list.append(padded)
+            else:
+                batch_list.append(patch)
+            tiles_meta.append((y, x, ph, pw))
+
+    batch = np.stack(batch_list, axis=0).astype(np.float32, copy=False)
+    preds = sess.run(None, {inp_name: batch})[0]
+    for idx, (y, x, ph, pw) in enumerate(tiles_meta):
+        pred = preds[idx][:, :ph * model_scale, :pw * model_scale]
+        oy1, ox1 = y * model_scale, x * model_scale
+        oy2, ox2 = oy1 + ph * model_scale, ox1 + pw * model_scale
+        acc[:, oy1:oy2, ox1:ox2] += pred
+        weight[:, oy1:oy2, ox1:ox2] += 1.0
+
+    return acc / np.maximum(weight, 1e-6)
+
+
+def _upscale_frame(bgr, scale: int, mode: str, sess=None):
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    h, w = bgr.shape[:2]
+    out_w, out_h = w * scale, h * scale
+    if sess is None:
+        return _upscale_frame_opencl_fallback(bgr, out_w, out_h)
+
+    inp_meta = sess.get_inputs()[0]
+    inp_name = inp_meta.name
+    shape = inp_meta.shape
+    fixed_hw = None
+    if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
+        fixed_hw = (shape[2], shape[3])
+
+    if mode == "quality":
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        chw = np.transpose(rgb, (2, 0, 1))
+        out_chw = _run_onnx_tiled(sess, inp_name, chw, fixed_hw, model_scale=4, tile_size=384, overlap=16)
+        out_rgb = np.clip(np.transpose(out_chw, (1, 2, 0)), 0.0, 1.0)
+        out_bgr = cv2.cvtColor((out_rgb * 255.0 + 0.5).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        if out_bgr.shape[1] != out_w or out_bgr.shape[0] != out_h:
+            out_bgr = cv2.resize(out_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        return out_bgr
+
+    # Fast mode: ESPCN 3x on Y channel in YCrCb
+    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    y_chan = ycrcb[:, :, 0:1].astype(np.float32) / 255.0
+    chw_y = np.transpose(y_chan, (2, 0, 1))
+    out_y = _run_onnx_tiled(sess, inp_name, chw_y, fixed_hw, model_scale=3, tile_size=512, overlap=16)
+    y_up = np.clip(out_y[0] * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if y_up.shape[1] != out_w or y_up.shape[0] != out_h:
+        y_up = cv2.resize(y_up, (out_w, out_h), interpolation=cv2.INTER_AREA if scale < 3 else cv2.INTER_CUBIC)
+    cr_up = cv2.resize(ycrcb[:, :, 1], (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+    cb_up = cv2.resize(ycrcb[:, :, 2], (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+    merged = cv2.merge([y_up, cr_up, cb_up])
+    return cv2.cvtColor(merged, cv2.COLOR_YCrCb2BGR)
+
+
+_FFMPEG_AMF_AVAILABLE: bool | None = None
+
+
+def _ffmpeg_has_amf(ffmpeg_exe: str) -> bool:
+    global _FFMPEG_AMF_AVAILABLE
+    if _FFMPEG_AMF_AVAILABLE is not None:
+        return _FFMPEG_AMF_AVAILABLE
+    try:
+        r = subprocess.run([ffmpeg_exe, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
+        _FFMPEG_AMF_AVAILABLE = "h264_amf" in (r.stdout or "")
+    except Exception:
+        _FFMPEG_AMF_AVAILABLE = False
+    return _FFMPEG_AMF_AVAILABLE
+
+
+def _run_video_upscale_task(task_id: str, src_path: str, scale: int, mode: str) -> None:
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t:
+                t["status"] = "failed"
+                t["error"] = f"OpenCV (cv2) is required for video upscaling: {exc}"
+        return
+
+    sess, backend_label = _get_upscale_session(mode)
+    out_dir = os.path.dirname(src_path)
+    out_path = os.path.join(out_dir, f"upscaled_{scale}x.mp4")
+
+    cap = cv2.VideoCapture(src_path)
+    if not cap.isOpened():
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t:
+                t["status"] = "failed"
+                t["error"] = "Failed to open source video."
+        return
+
+    ffmpeg_proc = None
+    writer = None
+    try:
+        in_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        in_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if fps <= 0.0 or fps > 120.0:
+            fps = 24.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        out_w = (in_w * scale) & ~1
+        out_h = (in_h * scale) & ~1
+        if in_w <= 0 or in_h <= 0 or out_w <= 0 or out_h <= 0:
+            raise RuntimeError("Invalid source video dimensions.")
+
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t:
+                t["status"] = "in_progress"
+                t["backend"] = backend_label
+                t["in_width"] = in_w
+                t["in_height"] = in_h
+                t["out_width"] = out_w
+                t["out_height"] = out_h
+                t["total_frames"] = total_frames
+                t["duration_sec"] = (total_frames / fps) if total_frames > 0 else 0.0
+
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if ffmpeg_exe:
+            vcodec_args = (
+                ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18"]
+                if _ffmpeg_has_amf(ffmpeg_exe)
+                else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            )
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-v", "error",
+                "-f", "rawvideo",
+                "-vcodec", "rawvideo",
+                "-pix_fmt", "bgr24",
+                "-s", f"{out_w}x{out_h}",
+                "-r", f"{fps:.6f}",
+                "-i", "-",
+                "-i", src_path,
+                "-map", "0:v:0",
+                "-map", "1:a?",
+                *vcodec_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                out_path,
+            ]
+            ffmpeg_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(out_path, fourcc, fps, (out_w, out_h))
+
+        read_q: queue.Queue = queue.Queue(maxsize=4)
+        write_q: queue.Queue = queue.Queue(maxsize=4)
+        pipe_err: list[Exception] = []
+
+        def _reader_worker() -> None:
+            try:
+                while True:
+                    with _UPSCALE_TASKS_LOCK:
+                        t = _UPSCALE_TASKS.get(task_id)
+                        if not t or t.get("cancelled"):
+                            break
+                    ok, frm = cap.read()
+                    if not ok or frm is None:
+                        break
+                    read_q.put(frm)
+            except Exception as exc:
+                pipe_err.append(exc)
+            finally:
+                read_q.put(None)
+
+        def _writer_worker() -> None:
+            try:
+                while True:
+                    buf = write_q.get()
+                    if buf is None:
+                        break
+                    if ffmpeg_proc is not None and ffmpeg_proc.stdin is not None:
+                        ffmpeg_proc.stdin.write(buf)
+                    elif writer is not None:
+                        writer.write(buf)
+            except Exception as exc:
+                pipe_err.append(exc)
+
+        rt = threading.Thread(target=_reader_worker, daemon=True)
+        wt = threading.Thread(target=_writer_worker, daemon=True)
+        rt.start()
+        wt.start()
+
+        frame_idx = 0
+        try:
+            while True:
+                with _UPSCALE_TASKS_LOCK:
+                    t = _UPSCALE_TASKS.get(task_id)
+                    if not t or t.get("cancelled"):
+                        if t:
+                            t["status"] = "cancelled"
+                        return
+                frame = read_q.get()
+                if frame is None:
+                    break
+                up = _upscale_frame(frame, scale, mode, sess=sess)
+                if up.shape[1] != out_w or up.shape[0] != out_h:
+                    up = cv2.resize(up, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                write_q.put(up.tobytes() if ffmpeg_proc is not None else up)
+                frame_idx += 1
+                with _UPSCALE_TASKS_LOCK:
+                    t = _UPSCALE_TASKS.get(task_id)
+                    if t:
+                        t["frame"] = frame_idx
+                        if total_frames > 0:
+                            t["progress"] = min(99, int((frame_idx * 100) / total_frames))
+                if pipe_err:
+                    raise pipe_err[0]
+        finally:
+            write_q.put(None)
+            rt.join(timeout=2)
+            wt.join(timeout=5)
+
+        if ffmpeg_proc is not None:
+            if ffmpeg_proc.stdin is not None:
+                ffmpeg_proc.stdin.close()
+            _, stderr_data = ffmpeg_proc.communicate()
+            if ffmpeg_proc.returncode != 0:
+                err_msg = stderr_data.decode("utf-8", errors="replace").strip() if stderr_data else f"exit {ffmpeg_proc.returncode}"
+                raise RuntimeError(f"FFmpeg encode failed: {err_msg}")
+        elif writer is not None:
+            writer.release()
+            writer = None
+
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t and not t.get("cancelled"):
+                t["status"] = "completed"
+                t["progress"] = 100
+                t["output_path"] = out_path
+                t["output_url"] = f"/api/upscale-video/{task_id}/content"
+                if total_frames <= 0:
+                    t["total_frames"] = frame_idx
+                    t["duration_sec"] = frame_idx / fps
+    except Exception as exc:
+        with _UPSCALE_TASKS_LOCK:
+            t = _UPSCALE_TASKS.get(task_id)
+            if t and not t.get("cancelled"):
+                t["status"] = "failed"
+                t["error"] = str(exc)
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        if ffmpeg_proc is not None and ffmpeg_proc.poll() is None:
+            try:
+                ffmpeg_proc.kill()
+            except Exception:
+                pass
+
+
 def make_handler(
     backend_url: str,
     default_model: str,
@@ -3092,8 +5082,16 @@ def make_handler(
     backend_port = parsed.port or (443 if parsed.scheme == "https" else 80)
     video_content_re = re.compile(r"^/v1/videos/([^/]+)/content(?:\?.*)?$")
 
+    _ensure_queue_worker(backend_url, vlm_manager)
+
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
 
         def log_message(self, format: str, *args) -> None:
             pass
@@ -3430,8 +5428,33 @@ def make_handler(
                 conn.close()
 
         def do_GET(self) -> None:
-            if self.path == "/" or self.path == "/index.html":
+            path = self.path.split("?", 1)[0]
+            if path == "/" or path == "/index.html":
                 self._send_html()
+            elif path == "/api/queue":
+                self._send_json(200, _public_queue_snapshot())
+            elif path.startswith("/api/results/") and path.endswith("/content"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/content")])
+                with _SHARED_QUEUE_LOCK:
+                    res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                cached_path = res.get("cached_path", "") if res else ""
+                if cached_path and os.path.isfile(cached_path):
+                    size = os.path.getsize(cached_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    with open(cached_path, "rb") as f:
+                        shutil.copyfileobj(f, self.wfile)
+                else:
+                    self._send_json(404, {"error": "Cached result video not found"})
+            elif path == "/api/logs":
+                with _TERMINAL_LOG_LOCK:
+                    lines = list(_TERMINAL_LOGS)
+                self._send_json(200, {"lines": lines})
+            elif self.path.startswith("/api/upscale-video/"):
+                self._handle_upscale_get()
             elif self.path == "/sw.js":
                 js = b"self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.registration.unregister()));"
                 self.send_response(200)
@@ -3486,17 +5509,398 @@ def make_handler(
             result = _crop_reference_face_if_wide(image_bytes, filename)
             self._send_json(200, result)
 
+        def _handle_upscale_post(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            content_type = self.headers.get("Content-Type", "")
+            scale = 2
+            mode = "fast"
+            job_id = ""
+            upscale_task_id = ""
+            video_bytes = b""
+
+            if "multipart/form-data" in content_type.lower():
+                raw_msg = (
+                    f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+                    + body
+                )
+                msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+                if msg.is_multipart():
+                    for part in msg.iter_parts():
+                        name = part.get_param("name", header="content-disposition")
+                        payload = part.get_payload(decode=True)
+                        if name == "video" and isinstance(payload, (bytes, bytearray)):
+                            video_bytes = bytes(payload)
+                        elif name == "scale" and isinstance(payload, (bytes, bytearray)):
+                            try:
+                                scale = int(payload.decode("utf-8").strip())
+                            except Exception:
+                                pass
+                        elif name == "mode" and isinstance(payload, (bytes, bytearray)):
+                            mode = payload.decode("utf-8").strip() or "fast"
+            else:
+                try:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                scale = int(req.get("scale", 2) or 2)
+                mode = str(req.get("mode", "fast") or "fast").strip()
+                job_id = str(req.get("job_id", "") or "").strip()
+                upscale_task_id = str(req.get("upscale_task_id", "") or "").strip()
+
+            if scale not in (2, 3):
+                self._send_json(400, {"error": "Scale must be 2 or 3."})
+                return
+            if mode not in ("fast", "quality"):
+                mode = "fast"
+
+            task_dir = tempfile.mkdtemp(prefix="gufo_upscale_")
+            src_path = os.path.join(task_dir, "source.mp4")
+            try:
+                if video_bytes:
+                    with open(src_path, "wb") as f:
+                        f.write(video_bytes)
+                elif upscale_task_id:
+                    with _UPSCALE_TASKS_LOCK:
+                        prev = _UPSCALE_TASKS.get(upscale_task_id)
+                        prev_path = prev.get("output_path", "") if prev else ""
+                    if not prev_path or not os.path.isfile(prev_path):
+                        self._send_json(404, {"error": "Source upscaled video not found."})
+                        return
+                    shutil.copy2(prev_path, src_path)
+                elif job_id:
+                    src_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
+                    with urllib.request.urlopen(src_url, timeout=60) as resp, open(src_path, "wb") as out_f:
+                        shutil.copyfileobj(resp, out_f)
+                else:
+                    self._send_json(400, {"error": "Missing source video or job_id."})
+                    return
+            except Exception as exc:
+                self._send_json(500, {"error": f"Failed to load source video: {exc}"})
+                return
+
+            task_id = f"up_{uuid.uuid4().hex[:12]}"
+            with _UPSCALE_TASKS_LOCK:
+                _UPSCALE_TASKS[task_id] = {
+                    "id": task_id,
+                    "status": "queued",
+                    "progress": 0,
+                    "frame": 0,
+                    "total_frames": 0,
+                    "scale": scale,
+                    "mode": mode,
+                    "backend": mode,
+                    "in_width": 0,
+                    "in_height": 0,
+                    "out_width": 0,
+                    "out_height": 0,
+                    "duration_sec": 0.0,
+                    "output_path": "",
+                    "output_url": "",
+                    "error": "",
+                    "cancelled": False,
+                }
+            t = threading.Thread(
+                target=_run_video_upscale_task,
+                args=(task_id, src_path, scale, mode),
+                daemon=True,
+            )
+            t.start()
+            self._send_json(200, {"id": task_id, "status": "queued", "scale": scale, "mode": mode})
+
+        def _handle_upscale_get(self) -> None:
+            path = self.path.split("?", 1)[0]
+            rest = path[len("/api/upscale-video/"):]
+            is_content = rest.endswith("/content")
+            task_id = rest[:-len("/content")] if is_content else rest
+            with _UPSCALE_TASKS_LOCK:
+                task = dict(_UPSCALE_TASKS.get(task_id) or {})
+            if not task:
+                self._send_json(404, {"error": "Upscale task not found"})
+                return
+            if is_content:
+                out_path = task.get("output_path", "")
+                if not out_path or not os.path.isfile(out_path):
+                    self._send_json(404, {"error": "Upscaled video not ready"})
+                    return
+                size = os.path.getsize(out_path)
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(out_path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+                return
+            task.pop("output_path", None)
+            self._send_json(200, task)
+
+        def _handle_queue_post(self) -> None:
+            global _QUEUE_SEQ
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            content_type = self.headers.get("Content-Type", "")
+            fields: dict[str, str] = {}
+            files: list[tuple[str, str, str]] = []
+            upscale_file = ""
+            temp_dir = ""
+
+            if "multipart/form-data" in content_type.lower():
+                raw_msg = (
+                    f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+                    + body
+                )
+                msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+                if msg.is_multipart():
+                    for part in msg.iter_parts():
+                        name = part.get_param("name", header="content-disposition") or ""
+                        filename = part.get_filename("")
+                        payload = part.get_payload(decode=True)
+                        if not isinstance(payload, (bytes, bytearray)):
+                            continue
+                        if filename is not None and filename != "":
+                            if not temp_dir:
+                                os.makedirs(_queue_files_dir(), exist_ok=True)
+                                temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                                os.makedirs(temp_dir, exist_ok=True)
+                            safe_fn = os.path.basename(filename) or f"{name}.bin"
+                            dest = os.path.join(temp_dir, f"{len(files)}_{safe_fn}")
+                            with open(dest, "wb") as f:
+                                f.write(bytes(payload))
+                            if name == "upscale_video":
+                                upscale_file = dest
+                            else:
+                                files.append((name, safe_fn, dest))
+                        else:
+                            fields[name] = bytes(payload).decode("utf-8", errors="replace")
+                tab = fields.pop("tab", "gen")
+                steps = fields.pop("steps", "50")
+                step_reuse = fields.pop("step_reuse", "0") == "1"
+                upscale_scale = int(fields.pop("upscale_scale", "2") or 2)
+                upscale_mode = fields.pop("upscale_mode", "fast")
+                prompt = fields.get("prompt", "").strip()
+                size = fields.get("size", "")
+                seconds = fields.get("seconds", "5")
+                payload_type = "upscale" if tab == "upscale" else "multipart"
+                json_payload = {}
+            else:
+                try:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                tab = str(req.pop("tab", "gen") or "gen")
+                steps = str(req.pop("steps", "50"))
+                step_reuse = bool(req.pop("step_reuse", False))
+                upscale_scale = int(req.get("upscale_scale", 2) or 2)
+                upscale_mode = str(req.get("upscale_mode", "fast") or "fast")
+                prompt = str(req.get("prompt", "") or "").strip()
+                size = str(req.get("size", "") or "")
+                seconds = str(req.get("seconds", "5") or "5")
+                payload_type = "upscale" if tab == "upscale" else "json"
+                json_payload = req
+
+            if not prompt:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                self._send_json(400, {"error": "Prompt is required."})
+                return
+
+            with _SHARED_QUEUE_LOCK:
+                qid = f"q_{_QUEUE_SEQ}"
+                _QUEUE_SEQ += 1
+                item = {
+                    "id": qid,
+                    "tab": tab,
+                    "prompt": prompt,
+                    "size": size,
+                    "seconds": seconds,
+                    "steps": "RealESRGAN" if (tab == "upscale" and upscale_mode == "quality") else ("ESPCN" if tab == "upscale" else steps),
+                    "step_reuse": step_reuse,
+                    "upscale_scale": upscale_scale,
+                    "upscale_mode": upscale_mode,
+                    "upscale_source_job_id": str(json_payload.get("upscale_source_job_id", "") or ""),
+                    "upscale_source_task_id": str(json_payload.get("upscale_source_task_id", "") or ""),
+                    "upscale_file": upscale_file,
+                    "payload_type": payload_type,
+                    "form_fields": fields,
+                    "files": files,
+                    "json_payload": json_payload,
+                    "temp_dir": temp_dir,
+                    "status": "queued",
+                    "progress": 0,
+                    "status_text": "Queued",
+                    "started_at": 0,
+                    "backend_job_id": "",
+                    "error": "",
+                    "cancelled": False,
+                }
+                _SHARED_QUEUE.append(item)
+                _save_persistent_state_locked()
+                _QUEUE_COND.notify_all()
+            _log_line(f"Queue {qid}: added {tab} ({size})")
+            self._send_json(200, {"id": qid, **_public_queue_snapshot()})
+
+        def _handle_queue_action(self, path: str) -> None:
+            rest = path[len("/api/queue/"):]
+            parts = rest.split("/", 1)
+            item_id = urllib.parse.unquote(parts[0])
+            action = parts[1] if len(parts) > 1 else ""
+
+            if action == "move":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                req = json.loads(raw.decode("utf-8") or "{}")
+                _move_queue_item(item_id, str(req.get("direction", "")))
+                self._send_json(200, _public_queue_snapshot())
+                return
+
+            if action == "update":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8") or "{}")
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                ok, err_msg = _update_queue_item(item_id, req)
+                if not ok:
+                    self._send_json(400, {"error": err_msg})
+                    return
+                _log_line(f"Queue {item_id}: updated parameters")
+                self._send_json(200, _public_queue_snapshot())
+                return
+
+            if action == "retry":
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q["id"] == item_id), None)
+                    if item and item["status"] == "failed":
+                        item["status"] = "queued"
+                        item["error"] = ""
+                        item["progress"] = 0
+                        item["status_text"] = "Queued"
+                        _save_persistent_state_locked()
+                        _QUEUE_COND.notify_all()
+                self._send_json(200, _public_queue_snapshot())
+                return
+
+            if action in ("pause", "resume"):
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q["id"] == item_id), None)
+                    b_id = item.get("backend_job_id", "") if item else ""
+                    is_upscale = bool(item and item["tab"] == "upscale")
+                if not item or not b_id or is_upscale:
+                    self._send_json(400, {"error": "Job cannot be paused/resumed."})
+                    return
+                target_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(b_id, safe='')}/{action}"
+                try:
+                    req = urllib.request.Request(target_url, data=b"", method="POST")
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        data = json.loads(resp.read().decode("utf-8") or "{}")
+                    if action == "resume":
+                        with _SHARED_QUEUE_LOCK:
+                            item["status"] = "running"
+                            _QUEUE_COND.notify_all()
+                    self._send_json(200, data)
+                except urllib.error.HTTPError as http_exc:
+                    err_msg = f"HTTP {http_exc.code}"
+                    try:
+                        err_data = json.loads(http_exc.read().decode("utf-8"))
+                        err_msg = (err_data.get("error") or {}).get("message") or err_msg
+                    except Exception:
+                        pass
+                    self._send_json(http_exc.code, {"error": err_msg})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            self._send_json(404, {"error": "Unknown queue action"})
+
         def do_POST(self) -> None:
-            if self.path == "/api/detect-characters":
+            path = self.path.split("?", 1)[0]
+            if path == "/api/detect-characters":
                 self._handle_detect_characters()
-            elif self.path == "/api/crop-face":
+            elif path == "/api/crop-face":
                 self._handle_crop_face()
+            elif path == "/api/upscale-video":
+                self._handle_upscale_post()
+            elif path == "/api/queue":
+                self._handle_queue_post()
+            elif path == "/api/queue/clear":
+                with _SHARED_QUEUE_LOCK:
+                    kept = []
+                    for q in _SHARED_QUEUE:
+                        if q["status"] in ("running", "paused"):
+                            kept.append(q)
+                        else:
+                            _cleanup_queue_item_files(q)
+                    _SHARED_QUEUE[:] = kept
+                    _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+            elif path == "/api/results/clear":
+                with _SHARED_QUEUE_LOCK:
+                    for r in _SHARED_RESULTS:
+                        cp = r.get("cached_path", "")
+                        if cp and os.path.isfile(cp):
+                            try:
+                                os.remove(cp)
+                            except OSError:
+                                pass
+                    _SHARED_RESULTS.clear()
+                    _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+            elif path == "/api/logs/clear":
+                with _TERMINAL_LOG_LOCK:
+                    _TERMINAL_LOGS.clear()
+                self._send_json(200, {"lines": []})
+            elif path.startswith("/api/queue/"):
+                self._handle_queue_action(path)
             else:
                 if self.path == "/v1/videos" and vlm_manager is not None:
                     vlm_manager.stop()
                 self._proxy()
 
         def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/api/queue/"):
+                item_id = urllib.parse.unquote(path[len("/api/queue/"):])
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q["id"] == item_id), None)
+                    if item:
+                        if item["status"] in ("running", "paused"):
+                            item["cancelled"] = True
+                            item["status"] = "running"
+                            _QUEUE_COND.notify_all()
+                        else:
+                            _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item_id]
+                            _cleanup_queue_item_files(item)
+                            _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+                return
+            if path.startswith("/api/results/"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):])
+                with _SHARED_QUEUE_LOCK:
+                    removed = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                    if removed:
+                        cp = removed.get("cached_path", "")
+                        if cp and os.path.isfile(cp):
+                            try:
+                                os.remove(cp)
+                            except OSError:
+                                pass
+                        _SHARED_RESULTS[:] = [r for r in _SHARED_RESULTS if r.get("id") != res_id]
+                        _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+                return
+            if self.path.startswith("/api/upscale-video/"):
+                task_id = self.path.split("?", 1)[0][len("/api/upscale-video/"):]
+                with _UPSCALE_TASKS_LOCK:
+                    task = _UPSCALE_TASKS.get(task_id)
+                    if task:
+                        task["cancelled"] = True
+                self._send_json(200, {"id": task_id, "cancelled": True})
+                return
             self._proxy()
 
     return ProxyHandler
@@ -3517,6 +5921,12 @@ def _watch_parent(pid: int) -> None:
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def _find_free_port(start_port: int = 8082) -> int:

@@ -1456,6 +1456,39 @@ endfunction()
     LABELS "cpu;models;minimax-h3;safetensors;residency;failure-injection")
   endif()
 
+  if (TARGET gufo_ltx_25)
+  set(gufo_ltx_25_test_libraries gufo_ltx_25)
+  if (TARGET gufo_ltx_25_hip)
+    list(APPEND gufo_ltx_25_test_libraries gufo_ltx_25_hip)
+  endif()
+  add_executable(ltx_25_runtime_test
+    tests/models/ltx_25/runtime_test.cpp)
+  target_link_libraries(ltx_25_runtime_test PRIVATE gufo_core ${gufo_ltx_25_test_libraries})
+  add_test(NAME ltx_25_runtime_test COMMAND ltx_25_runtime_test)
+  set_tests_properties(ltx_25_runtime_test PROPERTIES
+    LABELS "cpu;models;ltx-2.5;safetensors")
+
+  add_executable(ltx_25_lora_test
+    tests/models/ltx_25/lora_test.cpp)
+  target_link_libraries(ltx_25_lora_test PRIVATE gufo_core ${gufo_ltx_25_test_libraries})
+  add_test(NAME ltx_25_lora_test COMMAND ltx_25_lora_test)
+  set_tests_properties(ltx_25_lora_test PROPERTIES
+    LABELS "cpu;models;ltx-2.5;lora")
+  endif()
+
+  if (TARGET gufo_seedvr2)
+  set(gufo_seedvr2_test_libraries gufo_seedvr2)
+  if (TARGET gufo_seedvr2_hip)
+    list(APPEND gufo_seedvr2_test_libraries gufo_seedvr2_hip)
+  endif()
+  add_executable(seedvr2_runtime_test
+    tests/models/seedvr2/runtime_test.cpp)
+  target_link_libraries(seedvr2_runtime_test PRIVATE gufo_core ${gufo_seedvr2_test_libraries})
+  add_test(NAME seedvr2_runtime_test COMMAND seedvr2_runtime_test)
+  set_tests_properties(seedvr2_runtime_test PROPERTIES
+    LABELS "cpu;models;seedvr2;gguf")
+  endif()
+
   if (TARGET gufo_qwen3_tts)
   add_executable(qwen3_tts_loader_test
     tests/models/qwen3_tts/loader_test.cpp)

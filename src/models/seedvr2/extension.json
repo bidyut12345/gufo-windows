@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "name": "seedvr2",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "seedvr2_register",
+  "registration_target": "gufo_seedvr2",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "seedvr2",
+      "capability": "video_generation",
+      "keys": [
+        "gguf:seedvr2",
+        "safetensors:seedvr2"
+      ],
+      "model_ids": [
+        "seedvr2-3b",
+        "seedvr2-7b"
+      ],
+      "target": "gufo_seedvr2_hip",
+      "entry": "seedvr2_provider_register"
+    }
+  ],
+  "models": [
+    {
+      "id": "seedvr2-3b",
+      "provider": "seedvr2",
+      "license": "apache-2.0",
+      "description": "SeedVR2 3B Q8_0 video restoration and super-resolution",
+      "components": [
+        {
+          "role": "dit",
+          "option": "--model",
+          "install": "required",
+          "entry": "seedvr2_ema_3b-Q8_0.gguf",
+          "source": {
+            "hf": "cmeka/SeedVR2-GGUF"
+          }
+        },
+        {
+          "role": "vae",
+          "install": "required",
+          "entry": "ema_vae_fp16.safetensors",
+          "source": {
+            "hf": "numz/SeedVR2_comfyUI"
+          }
+        }
+      ]
+    },
+    {
+      "id": "seedvr2-7b",
+      "provider": "seedvr2",
+      "license": "apache-2.0",
+      "description": "SeedVR2 7B Q8_0 video restoration and super-resolution",
+      "components": [
+        {
+          "role": "dit",
+          "option": "--model",
+          "install": "required",
+          "entry": "seedvr2_ema_7b-Q8_0.gguf",
+          "source": {
+            "hf": "cmeka/SeedVR2-GGUF"
+          }
+        },
+        {
+          "role": "vae",
+          "install": "required",
+          "entry": "ema_vae_fp16.safetensors",
+          "source": {
+            "hf": "numz/SeedVR2_comfyUI"
+          }
+        }
+      ]
+    }
+  ],
+  "targets": {
+    "gufo_seedvr2": {
+      "requires": []
+    },
+    "gufo_seedvr2_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "packages": [
+    {
+      "nix": "ffmpeg-headless",
+      "windows": "ffmpeg"
+    }
+  ],
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "SeedVR2 Video Upscaler",
+    "inputs": "SeedVR2 3B/7B Q8_0 GGUF + Causal 3D VAE FP16 safetensors; video super-resolution",
+    "guide": "docs/models/seedvr2.md"
+  },
+  "tests": [
+    {
+      "target": "seedvr2_runtime_test",
+      "ctest": "seedvr2_runtime_test",
+      "check_pr": true,
+      "windows_build": true
+    }
+  ],
+  "test_labels": [
+    "seedvr2"
+  ]
+}

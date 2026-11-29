@@ -24,36 +24,39 @@
 namespace gufo::server {
 namespace {
 
-std::optional<int> ResolveDurationFrames(std::string_view seconds,
+std::optional<int> ResolveDurationFrames(std::string_view provider_id,
+                                         std::string_view seconds,
                                          std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->resolve_duration_frames) {
     return provider->resolve_duration_frames(seconds, error);
   }
   if (error)
-    *error = "video provider 'minimax-h3' not available";
+    *error = "video provider '" + std::string(provider_id) + "' not available";
   return std::nullopt;
 }
 
 std::optional<ext::VideoParameters> ResolveGenerationPreset(
-    std::string_view preset, std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+    std::string_view provider_id, std::string_view preset,
+    std::string* error = nullptr) {
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->resolve_preset) {
     return provider->resolve_preset(preset, error);
   }
   if (error)
-    *error = "video provider 'minimax-h3' not available";
+    *error = "video provider '" + std::string(provider_id) + "' not available";
   return std::nullopt;
 }
 
-bool ValidateGenerationParameters(const ext::VideoParameters& parameters,
+bool ValidateGenerationParameters(std::string_view provider_id,
+                                  const ext::VideoParameters& parameters,
                                   std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->validate_parameters) {
     return provider->validate_parameters(parameters, error);
   }
   if (error)
-    *error = "video provider 'minimax-h3' not available";
+    *error = "video provider '" + std::string(provider_id) + "' not available";
   return false;
 }
 
@@ -361,25 +364,39 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                  "missing_required_parameter");
   }
   std::string duration_error;
-  const auto duration_frames = ResolveDurationFrames(seconds, &duration_error);
+  const auto duration_frames =
+      ResolveDurationFrames(service.provider_id(), seconds, &duration_error);
   if (!duration_frames) {
     return Error(400, "Bad Request", duration_error, "invalid_seconds");
   }
   std::string preset = size == "1344x768" ? "exact-1344x768" : "exact";
   std::string model_preset;
-  if (model == "minimax-h3-exact") {
-    model_preset = "exact";
-  } else if (model == "minimax-h3-fast") {
-    model_preset = "fast";
-  } else if (model == "minimax-h3-aggressive") {
-    model_preset = "aggressive";
-  } else if (model == "minimax-h3-dev") {
-    model_preset = "dev";
-  } else if (model == "minimax-h3-fullres") {
-    model_preset = "exact-1344x768";
-  } else if (model != "minimax-h3") {
-    return Error(400, "Bad Request", "unsupported video model",
-                 "invalid_model");
+  if (service.provider_id() == "ltx-25") {
+    if (model == "ltx-2.5-distilled") {
+      model_preset = "distilled-512";
+    } else if (model == "ltx-2.5-dev") {
+      model_preset = "dev-512";
+    } else if (model == "ltx-2.5-768p") {
+      model_preset = "exact-1344x768";
+    } else if (model != "ltx-2.5" && model != "ltx-25") {
+      return Error(400, "Bad Request", "unsupported video model",
+                   "invalid_model");
+    }
+  } else {
+    if (model == "minimax-h3-exact") {
+      model_preset = "exact";
+    } else if (model == "minimax-h3-fast") {
+      model_preset = "fast";
+    } else if (model == "minimax-h3-aggressive") {
+      model_preset = "aggressive";
+    } else if (model == "minimax-h3-dev") {
+      model_preset = "dev";
+    } else if (model == "minimax-h3-fullres") {
+      model_preset = "exact-1344x768";
+    } else if (model != "minimax-h3") {
+      return Error(400, "Bad Request", "unsupported video model",
+                   "invalid_model");
+    }
   }
   if (!model_preset.empty()) {
     preset = model_preset;
@@ -393,7 +410,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   std::optional<int> reuse_interval;
   bool lock_resolution = false;
   bool step_reuse = false;
-  bool decode_audio = true;
+  std::optional<bool> decode_audio;
   float cfg_scale = 1.0F;
   bool preset_explicit = false;
   if (const json::Value* extension = body.find("gufo")) {
@@ -522,7 +539,8 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   }
 
   std::string preset_error;
-  auto parameters = ResolveGenerationPreset(preset, &preset_error);
+  auto parameters =
+      ResolveGenerationPreset(service.provider_id(), preset, &preset_error);
   if (!parameters.has_value()) {
     return Error(400, "Bad Request", preset_error, "invalid_preset");
   }
@@ -539,11 +557,14 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   if (reuse_interval.has_value()) {
     parameters->reuse_interval = *reuse_interval;
   }
-  parameters->decode_audio = decode_audio;
+  if (decode_audio.has_value()) {
+    parameters->decode_audio = *decode_audio;
+  }
   parameters->cfg_scale = cfg_scale;
   if (size_value != nullptr && output_format == "mp4" &&
-      model == "minimax-h3" &&
+      (model == "minimax-h3" || model == "ltx-2.5" || model == "ltx-25") &&
       (parameters->preset == "exact-512" ||
+       parameters->preset == "distilled-512" ||
        parameters->preset == "exact-1344x768")) {
     int custom_w = 0;
     int custom_h = 0;
@@ -607,7 +628,8 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                  "invalid_output_format");
   }
   std::string parameter_error;
-  if (!ValidateGenerationParameters(*parameters, &parameter_error)) {
+  if (!ValidateGenerationParameters(service.provider_id(), *parameters,
+                                    &parameter_error)) {
     return Error(400, "Bad Request", parameter_error, "invalid_frames");
   }
   if (parameters->frames != *duration_frames) {

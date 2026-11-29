@@ -32,49 +32,78 @@
 namespace gufo::server {
 namespace {
 
-std::optional<int> ResolveDurationFrames(std::string_view seconds,
+std::string SelectProviderId(const std::filesystem::path& model_root) {
+  if (!model_root.empty()) {
+    if (const auto* probed = ext::ProbeVideoProvider(model_root.string())) {
+      if (!probed->id.empty()) {
+        return probed->id;
+      }
+    }
+  }
+  return "minimax-h3";
+}
+
+std::optional<int> ResolveDurationFrames(std::string_view provider_id,
+                                         std::string_view seconds,
                                          std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->resolve_duration_frames) {
     return provider->resolve_duration_frames(seconds, error);
   }
   return std::nullopt;
 }
 
-bool ValidateGenerationParameters(const ext::VideoParameters& parameters,
+bool ValidateGenerationParameters(std::string_view provider_id,
+                                  const ext::VideoParameters& parameters,
                                   std::string* error = nullptr) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->validate_parameters) {
     return provider->validate_parameters(parameters, error);
   }
   return false;
 }
 
-std::string GenerationParametersJson(const ext::VideoParameters& parameters,
+std::string GenerationParametersJson(std::string_view provider_id,
+                                     const ext::VideoParameters& parameters,
                                      std::uint64_t seed,
                                      std::string_view prompt_sha256) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->parameters_json) {
     return provider->parameters_json(parameters, seed, prompt_sha256);
   }
   return "{}";
 }
 
-std::string GenerationTelemetryJson(const ext::VideoTelemetry& telemetry) {
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+std::string GenerationTelemetryJson(std::string_view provider_id,
+                                    const ext::VideoTelemetry& telemetry) {
+  const auto* provider = ext::FindVideoProvider(provider_id);
   if (provider && provider->telemetry_json) {
     return provider->telemetry_json(telemetry);
   }
   return "{}";
 }
 
-bool IsH3Model(std::string_view model) {
+bool IsKnownVideoModel(std::string_view provider_id, std::string_view model) {
+  if (provider_id == "ltx-25") {
+    return model == "ltx-2.5" || model == "ltx-2.5-distilled" ||
+           model == "ltx-2.5-dev" || model == "ltx-2.5-768p" ||
+           model == "ltx-25";
+  }
   return model == "minimax-h3" || model == "minimax-h3-exact" ||
          model == "minimax-h3-fast" || model == "minimax-h3-aggressive" ||
          model == "minimax-h3-dev" || model == "minimax-h3-fullres";
 }
 
-bool ModelMatchesPreset(std::string_view model, std::string_view preset) {
+bool ModelMatchesPreset(std::string_view provider_id, std::string_view model,
+                        std::string_view preset) {
+  if (provider_id == "ltx-25") {
+    if (model == "ltx-2.5" || model == "ltx-25") {
+      return true;
+    }
+    return (model == "ltx-2.5-distilled" && preset == "distilled-512") ||
+           (model == "ltx-2.5-dev" && preset == "dev-512") ||
+           (model == "ltx-2.5-768p" && preset == "exact-1344x768");
+  }
   if (model == "minimax-h3") {
     return true;
   }
@@ -85,11 +114,12 @@ bool ModelMatchesPreset(std::string_view model, std::string_view preset) {
          (model == "minimax-h3-fullres" && preset == "exact-1344x768");
 }
 
-bool MatchesOutputContract(const VideoJobRequest& request) {
+bool MatchesOutputContract(std::string_view provider_id,
+                           const VideoJobRequest& request) {
   const auto& parameters = request.parameters;
-  const auto frames = ResolveDurationFrames(request.seconds);
+  const auto frames = ResolveDurationFrames(provider_id, request.seconds);
   if (!frames || parameters.frames != *frames ||
-      !ModelMatchesPreset(request.model, parameters.preset)) {
+      !ModelMatchesPreset(provider_id, request.model, parameters.preset)) {
     return false;
   }
   if (request.output_format == "mp4") {
@@ -275,12 +305,13 @@ void AddKeyframeProvenance(json::Value& root,
 /// Provider parameters report with the job's keyframe provenance merged in
 /// (issue #177). The integrator's `parameters_json` provider hook stays
 /// untouched; unknown provider payloads are passed through unmodified.
-std::string ParametersReportJson(const ext::VideoParameters& parameters,
+std::string ParametersReportJson(std::string_view provider_id,
+                                 const ext::VideoParameters& parameters,
                                  std::uint64_t seed,
                                  std::string_view prompt_sha256,
                                  const VideoJobSnapshot& snapshot) {
   const std::string base =
-      GenerationParametersJson(parameters, seed, prompt_sha256);
+      GenerationParametersJson(provider_id, parameters, seed, prompt_sha256);
   if (snapshot.first_frame_sha256.empty() &&
       snapshot.last_frame_sha256.empty()) {
     return base;
@@ -399,7 +430,8 @@ struct VideoJobService::Impl {
   };
 
   explicit Impl(VideoJobServiceOptions supplied)
-      : options(std::move(supplied)) {
+      : options(std::move(supplied)),
+        provider_id(SelectProviderId(options.model_root)) {
     if (!options.id_factory) {
       options.id_factory = RandomVideoId;
     }
@@ -407,7 +439,7 @@ struct VideoJobService::Impl {
       options.now = UnixNow;
     }
     if (!options.runner) {
-      const auto* provider = ext::FindVideoProvider("minimax-h3");
+      const auto* provider = ext::FindVideoProvider(provider_id);
       if (provider && provider->create) {
         std::string create_err;
         auto video_runner =
@@ -427,22 +459,23 @@ struct VideoJobService::Impl {
         }
       }
     }
-    if (options.model_root.empty() || options.source_manifest.empty() ||
+    if (options.model_root.empty() ||
+        (provider_id == "minimax-h3" && options.source_manifest.empty()) ||
         options.storage_root.empty() || options.queue_capacity == 0 ||
         options.artifact_ttl <= std::chrono::seconds::zero()) {
-      initialization_error = "invalid MiniMax H3 video job configuration";
+      initialization_error = "invalid video job configuration";
       return;
     }
 #if !defined(ENGINE_ENABLE_HIP)
     if (options.validate_model_inventory) {
       initialization_error =
-          "MiniMax H3 video serving requires a ROCm HIP-enabled build; no CPU "
+          "video serving requires a ROCm HIP-enabled build; no CPU "
           "inference fallback is provided";
       return;
     }
 #endif
     if (options.validate_model_inventory) {
-      const auto* provider = ext::FindVideoProvider("minimax-h3");
+      const auto* provider = ext::FindVideoProvider(provider_id);
       std::string resolve_error;
       if (provider == nullptr ||
           (provider->resolve &&
@@ -450,7 +483,7 @@ struct VideoJobService::Impl {
                               options.source_manifest.string(),
                               &resolve_error))) {
         initialization_error = resolve_error.empty()
-                                   ? "MiniMax H3 model not resolved"
+                                   ? "video model not resolved"
                                    : std::move(resolve_error);
         return;
       }
@@ -589,8 +622,9 @@ struct VideoJobService::Impl {
         if ((schema != std::string(kVideoJobSchema) &&
              schema != std::string(kLegacyVideoJobSchema)) ||
             !IsVideoId(job->snapshot.id) || job->snapshot.id != directory_id ||
-            !IsH3Model(job->snapshot.model) ||
-            !ResolveDurationFrames(job->snapshot.seconds) || !valid_output ||
+            !IsKnownVideoModel(provider_id, job->snapshot.model) ||
+            !ResolveDurationFrames(provider_id, job->snapshot.seconds) ||
+            !valid_output ||
             !valid_numbers || expires_at <= static_cast<double>(now_value) ||
             value.member_str("status") != "completed") {
           std::filesystem::remove_all(entry.path(), filesystem_error);
@@ -769,7 +803,8 @@ struct VideoJobService::Impl {
               generation.prompt.size()));
       std::string metadata_error;
       if (!WriteAtomic(job->directory / "parameters.json",
-                       GenerationParametersJson(job->request.parameters,
+                       GenerationParametersJson(provider_id,
+                                                job->request.parameters,
                                                 job->request.seed, prompt_hash),
                        &metadata_error)) {
         WipeString(&generation.prompt);
@@ -838,7 +873,7 @@ struct VideoJobService::Impl {
       if (output_ready) {
         std::string telemetry_error;
         if (!WriteAtomic(job->directory / "telemetry.json",
-                         GenerationTelemetryJson(telemetry),
+                         GenerationTelemetryJson(provider_id, telemetry),
                          &telemetry_error)) {
           output_ready = false;
           storage_failure = true;
@@ -929,6 +964,7 @@ struct VideoJobService::Impl {
   }
 
   VideoJobServiceOptions options;
+  std::string provider_id{"minimax-h3"};
   bool ready{false};
   std::string initialization_error;
   std::filesystem::path canonical_storage_root;
@@ -954,17 +990,23 @@ std::string VideoJobService::initialization_error() const {
                           : impl_->initialization_error;
 }
 
+std::string VideoJobService::provider_id() const {
+  return impl_ == nullptr ? "minimax-h3" : impl_->provider_id;
+}
+
 bool VideoJobService::serves_model(std::string_view name) const {
-  return IsH3Model(name) ||
+  return IsKnownVideoModel(provider_id(), name) ||
          std::find(impl_->options.model_aliases.begin(),
                    impl_->options.model_aliases.end(),
                    std::string(name)) != impl_->options.model_aliases.end();
 }
 
 std::string VideoJobService::normalize_model(std::string_view name) const {
-  if (IsH3Model(name))
+  if (IsKnownVideoModel(provider_id(), name))
     return std::string(name);
-  return serves_model(name) ? "minimax-h3" : std::string(name);
+  if (!serves_model(name))
+    return std::string(name);
+  return provider_id() == "ltx-25" ? "ltx-2.5" : "minimax-h3";
 }
 
 const std::vector<std::string>& VideoJobService::model_aliases() const {
@@ -996,11 +1038,13 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
             .job = std::nullopt,
             .error = initialization_error()};
   }
-  if (!IsH3Model(request.model) || request.prompt.empty() ||
+  if (!IsKnownVideoModel(impl_->provider_id, request.model) ||
+      request.prompt.empty() ||
       request.prompt.find('\0') != std::string::npos ||
       (request.output_format != "mp4" && request.output_format != "ppm") ||
-      !ValidateGenerationParameters(request.parameters, nullptr) ||
-      !MatchesOutputContract(request)) {
+      !ValidateGenerationParameters(impl_->provider_id, request.parameters,
+                                    nullptr) ||
+      !MatchesOutputContract(impl_->provider_id, request)) {
     return {.result = VideoJobResult::kInvalid,
             .job = std::nullopt,
             .error = "invalid MiniMax H3 video job request"};
@@ -1326,7 +1370,7 @@ bool VideoJobService::AnalyzeFrames(
     }
     return false;
   }
-  const auto* provider = ext::FindVideoProvider("minimax-h3");
+  const auto* provider = ext::FindVideoProvider(impl_->provider_id);
   if (provider == nullptr || provider->analyze_frames == nullptr) {
     if (error != nullptr) {
       *error = "MiniMax H3 VLM frame analysis is unavailable";

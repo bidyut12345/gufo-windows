@@ -1,0 +1,152 @@
+#include <chrono>
+#include <filesystem>
+#include <gufo/ext/generated/seedvr2_constants.hpp>
+#include <gufo/ext/registry.hpp>
+#include <gufo/ext/video.hpp>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include "src/models/seedvr2/generation.hpp"
+#include "src/models/seedvr2/probe.hpp"
+
+namespace gufo::models::seedvr2 {
+
+class SeedVr2RunnerImpl : public gufo::ext::VideoRunner {
+ public:
+  explicit SeedVr2RunnerImpl(std::filesystem::path model_root)
+      : model_root_(std::move(model_root)) {}
+
+  bool Generate(const gufo::ext::VideoRequest& request,
+                const gufo::ext::CancellationCheck& is_cancelled,
+                gufo::ext::VideoProgress progress, void* progress_opaque,
+                gufo::ext::VideoTelemetry* telemetry,
+                std::string* error) override {
+#if defined(ENGINE_ENABLE_HIP)
+    gufo::seedvr2::GenerationRequest req{
+        .model_root =
+            request.model_root.empty() ? model_root_ : request.model_root,
+        .source_manifest = request.source_manifest,
+        .output_path = request.output_path,
+        .frames_directory = request.frames_directory,
+        .latents_directory = request.latents_directory,
+        .prompt = request.prompt,
+        .negative_prompt = request.negative_prompt,
+        .seed = request.seed,
+        .parameters =
+            {
+                .preset = request.parameters.preset,
+                .internal_width = request.parameters.internal_width,
+                .internal_height = request.parameters.internal_height,
+                .output_width = request.parameters.output_width,
+                .output_height = request.parameters.output_height,
+                .frames = request.parameters.frames,
+                .evaluations = request.parameters.evaluations,
+                .active_blocks = request.parameters.active_blocks,
+                .reuse_interval = request.parameters.reuse_interval,
+                .row_parallel_attention =
+                    request.parameters.row_parallel_attention,
+                .decode_audio = request.parameters.decode_audio,
+                .mux = request.parameters.mux,
+                .cfg_scale = request.parameters.cfg_scale,
+                .selected_frames = request.parameters.selected_frames,
+            },
+        .first_frame_path = request.first_frame_path,
+        .last_frame_path = request.last_frame_path,
+        .reference_images = request.reference_images,
+        .reference_videos = request.reference_videos,
+        .lock_canvas_to_preset = request.lock_canvas_to_preset,
+        .checkpoint_directory = request.checkpoint_directory,
+        .resume_from_checkpoint = request.resume_from_checkpoint,
+    };
+    gufo::seedvr2::CancellationToken token;
+    std::jthread watcher;
+    if (is_cancelled) {
+      watcher =
+          std::jthread([&token, &is_cancelled](const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+              if (is_cancelled()) {
+                token.Cancel();
+                break;
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+          });
+    }
+    gufo::seedvr2::GenerationTelemetry internal_telem;
+    const bool ok = gufo::seedvr2::UpscaleVideo(
+        req, &token,
+        reinterpret_cast<gufo::seedvr2::GenerationProgress>(progress),
+        progress_opaque, &internal_telem, error);
+    if (is_cancelled) {
+      watcher.request_stop();
+      if (watcher.joinable()) {
+        watcher.join();
+      }
+    }
+    if (telemetry != nullptr) {
+      telemetry->inventory_ms = internal_telem.inventory_ms;
+      telemetry->tokenizer_ms = internal_telem.tokenizer_ms;
+      telemetry->prompt_ms = internal_telem.prompt_ms;
+      telemetry->denoise_ms = internal_telem.denoiser_ms;
+      telemetry->video_vae_ms = internal_telem.video_vae_ms;
+      telemetry->first_preview_ms = internal_telem.first_preview_ms;
+      telemetry->audio_vae_ms = internal_telem.audio_vae_ms;
+      telemetry->media_ms = internal_telem.media_ms;
+      telemetry->total_ms = internal_telem.total_ms;
+      telemetry->prompt_tokens = internal_telem.prompt_tokens;
+      telemetry->extra_json =
+          gufo::seedvr2::GenerationTelemetryJson(internal_telem);
+    }
+    return ok;
+#else
+    (void)request;
+    (void)is_cancelled;
+    (void)progress;
+    (void)progress_opaque;
+    (void)telemetry;
+    if (error != nullptr) {
+      *error = "SeedVR2 upscaling requires HIP support";
+    }
+    return false;
+#endif
+  }
+
+ private:
+  std::filesystem::path model_root_;
+};
+
+#if defined(ENGINE_ENABLE_HIP)
+std::unique_ptr<ext::VideoRunner> CreateSeedVr2Runner(
+    const std::string& model_root, std::string* error) {
+  if (!ProbeSeedVr2(model_root)) {
+    if (error != nullptr) {
+      *error = "not a valid SeedVR2 model directory: " + model_root;
+    }
+    return nullptr;
+  }
+  return std::make_unique<SeedVr2RunnerImpl>(std::filesystem::path(model_root));
+}
+#endif
+
+}  // namespace gufo::models::seedvr2
+
+void seedvr2_provider_register(gufo::ext::Registry& registry) {
+  registry.AddProvider(
+      gufo::ext::generated::extension_seedvr2::kProvider_seedvr2);
+#if defined(ENGINE_ENABLE_HIP)
+  using namespace gufo::models::seedvr2;
+  registry.AddVideoProvider({
+      .id = "seedvr2",
+      .probe = &ProbeSeedVr2,
+      .resolve = &ResolveSeedVr2Artifacts,
+      .create = &CreateSeedVr2Runner,
+      .resolve_preset = &ResolvePreset,
+      .resolve_duration_frames = &ResolveDuration,
+      .validate_parameters = &ValidateParameters,
+      .parameters_json = &ParametersJson,
+      .telemetry_json = &TelemetryJson,
+  });
+#endif
+}

@@ -278,6 +278,174 @@ class VideoWebuiDetectTest(unittest.TestCase):
         self.assertNotIn("Edit <Video 1> directly without changing", html)
         self.assertIn("Keep the reference character's exact face, hair, and clothing", html)
 
+    def test_queue_and_no_autoplay_ui_contracts(self) -> None:
+        html = self.webui.HTML_PAGE
+        self.assertIn('id="systemPromptSelect"', html)
+        self.assertIn('id="addSysPromptBtn"', html)
+        self.assertIn('id="saveSysPromptBtn"', html)
+        self.assertIn('id="queueCard"', html)
+        self.assertIn('id="queueList"', html)
+        self.assertIn('id="clearQueueBtn"', html)
+        self.assertIn('id="tabUpscale"', html)
+        self.assertIn('id="upscaleSection"', html)
+        self.assertIn('id="upscaleFactor"', html)
+        self.assertIn('id="upscaleMode"', html)
+        self.assertIn("Upscale ${factor}x", html)
+        self.assertIn("/api/queue", html)
+        self.assertIn("syncQueue()", html)
+        self.assertIn('<details class="card terminal-details" id="terminalLogCard">', html)
+        self.assertIn('id="terminalLogBody"', html)
+        self.assertIn('id="queueEditModal"', html)
+        self.assertIn('id="saveQueueEditBtn"', html)
+        self.assertIn('id="videoDetailModal"', html)
+        self.assertIn("openVideoDetailDialog", html)
+        self.assertIn("video-tile", html)
+        self.assertIn("took ${job.elapsed}", html)
+        self.assertIn("/api/logs", html)
+        self.assertIn("Add to Queue", html)
+        self.assertIn("video.autoplay = false;", html)
+        self.assertNotIn("video.autoplay = true;", html)
+
+    def test_shared_queue_move_and_snapshot(self) -> None:
+        with self.webui._SHARED_QUEUE_LOCK:
+            orig_queue = list(self.webui._SHARED_QUEUE)
+            self.webui._SHARED_QUEUE[:] = [
+                {"id": "q_1", "tab": "gen", "prompt": "run", "size": "512x512", "seconds": "5", "steps": "50", "step_reuse": False, "status": "running", "payload_type": "json", "json_payload": {}},
+                {"id": "q_2", "tab": "gen", "prompt": "first", "size": "512x512", "seconds": "5", "steps": "50", "step_reuse": False, "status": "queued", "payload_type": "json", "json_payload": {"model": "minimax-h3", "gufo": {"steps": 50}}},
+                {"id": "q_3", "tab": "upscale", "prompt": "[Upscale 2x] second", "size": "2x", "seconds": "5", "steps": "ESPCN", "step_reuse": False, "upscale_scale": 2, "upscale_mode": "fast", "status": "queued"},
+            ]
+        try:
+            self.assertTrue(self.webui._move_queue_item("q_3", "up"))
+            snap = self.webui._public_queue_snapshot()
+            self.assertEqual([q["id"] for q in snap["queue"]], ["q_1", "q_3", "q_2"])
+            self.assertFalse(self.webui._move_queue_item("q_1", "up"))
+
+            ok, err = self.webui._update_queue_item("q_2", {"prompt": "edited", "size": "832x480", "steps": 30, "seed": "99"})
+            self.assertTrue(ok, err)
+            ok_up, err_up = self.webui._update_queue_item("q_3", {"upscale_scale": 3, "upscale_mode": "quality"})
+            self.assertTrue(ok_up, err_up)
+            ok_run, _ = self.webui._update_queue_item("q_1", {"prompt": "nope"})
+            self.assertFalse(ok_run)
+
+            snap2 = self.webui._public_queue_snapshot()
+            q2 = next(q for q in snap2["queue"] if q["id"] == "q_2")
+            q3 = next(q for q in snap2["queue"] if q["id"] == "q_3")
+            self.assertEqual(q2["prompt"], "edited")
+            self.assertEqual(q2["size"], "832x480")
+            self.assertEqual(q2["seed"], 99)
+            self.assertEqual(q3["upscale_scale"], 3)
+            self.assertEqual(q3["upscale_mode"], "quality")
+        finally:
+            with self.webui._SHARED_QUEUE_LOCK:
+                self.webui._SHARED_QUEUE[:] = orig_queue
+
+    def test_persistent_queue_and_results_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "state.json")
+            orig_env = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+            os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = state_path
+            with self.webui._SHARED_QUEUE_LOCK:
+                orig_q = list(self.webui._SHARED_QUEUE)
+                orig_r = list(self.webui._SHARED_RESULTS)
+            try:
+                with self.webui._SHARED_QUEUE_LOCK:
+                    self.webui._SHARED_QUEUE[:] = [
+                        {"id": "q_10", "tab": "gen", "prompt": "in flight", "size": "512x512", "seconds": "5", "steps": "50", "step_reuse": False, "status": "running", "payload_type": "json", "json_payload": {}},
+                        {"id": "q_11", "tab": "gen", "prompt": "waiting", "size": "832x480", "seconds": "5", "steps": "30", "step_reuse": False, "status": "queued", "payload_type": "json", "json_payload": {}},
+                    ]
+                    self.webui._SHARED_RESULTS[:] = [
+                        {"id": "res_5", "job": {"id": "v_5", "output_format": "mp4", "size": "512x512", "seconds": "5", "elapsed": "00:12"}, "prompt": "done", "preset": "512x512 / 50 steps"},
+                    ]
+                    self.webui._save_persistent_state_locked()
+                    self.webui._SHARED_QUEUE.clear()
+                    self.webui._SHARED_RESULTS.clear()
+
+                self.webui._load_persistent_state()
+                snap = self.webui._public_queue_snapshot()
+                self.assertEqual(len(snap["queue"]), 2)
+                self.assertEqual(snap["queue"][0]["status"], "queued")
+                self.assertEqual(snap["queue"][1]["status"], "queued")
+                self.assertEqual(len(snap["results"]), 1)
+                self.assertEqual(snap["results"][0]["id"], "res_5")
+            finally:
+                with self.webui._SHARED_QUEUE_LOCK:
+                    self.webui._SHARED_QUEUE[:] = orig_q
+                    self.webui._SHARED_RESULTS[:] = orig_r
+                if orig_env is None:
+                    os.environ.pop("GUFO_VIDEO_WEBUI_STATE_PATH", None)
+                else:
+                    os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = orig_env
+
+    def test_persistent_queue_and_results_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "state.json")
+            orig_env = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+            os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = state_path
+            with self.webui._SHARED_QUEUE_LOCK:
+                orig_q = list(self.webui._SHARED_QUEUE)
+                orig_r = list(self.webui._SHARED_RESULTS)
+            try:
+                with self.webui._SHARED_QUEUE_LOCK:
+                    self.webui._SHARED_QUEUE[:] = [
+                        {"id": "q_10", "tab": "gen", "prompt": "in flight", "size": "512x512", "seconds": "5", "steps": "50", "step_reuse": False, "status": "running", "payload_type": "json", "json_payload": {}},
+                        {"id": "q_11", "tab": "gen", "prompt": "waiting", "size": "832x480", "seconds": "5", "steps": "30", "step_reuse": False, "status": "queued", "payload_type": "json", "json_payload": {}},
+                    ]
+                    self.webui._SHARED_RESULTS[:] = [
+                        {"id": "res_5", "job": {"id": "v_5", "output_format": "mp4", "size": "512x512", "seconds": "5", "elapsed": "00:12"}, "prompt": "done", "preset": "512x512 / 50 steps"},
+                    ]
+                    self.webui._save_persistent_state_locked()
+                    self.webui._SHARED_QUEUE.clear()
+                    self.webui._SHARED_RESULTS.clear()
+
+                self.webui._load_persistent_state()
+                snap = self.webui._public_queue_snapshot()
+                self.assertEqual(len(snap["queue"]), 2)
+                self.assertEqual(snap["queue"][0]["status"], "queued")
+                self.assertEqual(snap["queue"][1]["status"], "queued")
+                self.assertEqual(len(snap["results"]), 1)
+                self.assertEqual(snap["results"][0]["id"], "res_5")
+            finally:
+                with self.webui._SHARED_QUEUE_LOCK:
+                    self.webui._SHARED_QUEUE[:] = orig_q
+                    self.webui._SHARED_RESULTS[:] = orig_r
+                if orig_env is None:
+                    os.environ.pop("GUFO_VIDEO_WEBUI_STATE_PATH", None)
+                else:
+                    os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = orig_env
+
+    @unittest.skipUnless(_has_cv2(), "cv2 not installed")
+    def test_upscale_frame_2x_and_3x_fallback(self) -> None:
+        import numpy as np  # type: ignore
+
+        frame = np.full((64, 96, 3), 128, dtype=np.uint8)
+        up2 = self.webui._upscale_frame(frame, scale=2, mode="fast", sess=None)
+        self.assertEqual(up2.shape, (128, 192, 3))
+        up3 = self.webui._upscale_frame(frame, scale=3, mode="fast", sess=None)
+        self.assertEqual(up3.shape, (192, 288, 3))
+
+        class FakeInput:
+            def __init__(self, shape):
+                self.name = "input"
+                self.shape = shape
+
+        class FakeSess:
+            def __init__(self, shape, scale):
+                self._inp = FakeInput(shape)
+                self._scale = scale
+
+            def get_inputs(self):
+                return [self._inp]
+
+            def run(self, _out, feed):
+                x = feed["input"]
+                b, c, h, w = x.shape
+                return [np.full((b, c, h * self._scale, w * self._scale), 0.5, dtype=np.float32)]
+
+        up_fast = self.webui._upscale_frame(frame, scale=2, mode="fast", sess=FakeSess(["b", 1, 224, 224], 3))
+        self.assertEqual(up_fast.shape, (128, 192, 3))
+        up_qual = self.webui._upscale_frame(frame, scale=3, mode="quality", sess=FakeSess(["b", 3, "h", "w"], 4))
+        self.assertEqual(up_qual.shape, (192, 288, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

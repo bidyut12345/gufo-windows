@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "name": "ltx_25",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "ltx_25_register",
+  "registration_target": "gufo_ltx_25",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "ltx-25",
+      "capability": "video_generation",
+      "keys": [
+        "safetensors:ltx_25",
+        "safetensors:AVTransformer3DModel"
+      ],
+      "model_ids": [
+        "ltx-2.5",
+        "ltx-2.5-distilled",
+        "ltx-2.5-dev"
+      ],
+      "target": "gufo_ltx_25_hip",
+      "entry": "ltx_25_provider_register"
+    }
+  ],
+  "targets": {
+    "gufo_ltx_25": {
+      "requires": []
+    },
+    "gufo_ltx_25_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "packages": [
+    {
+      "nix": "ffmpeg-headless",
+      "windows": "ffmpeg[avformat]"
+    },
+    {
+      "nix": "ffmpeg-headless",
+      "windows": "ffmpeg[avcodec]"
+    },
+    {
+      "nix": "ffmpeg-headless",
+      "windows": "ffmpeg"
+    },
+    {
+      "nix": "ffmpeg-headless",
+      "windows": "ffmpeg[swscale]"
+    }
+  ],
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "LTX-2.5 INT8",
+    "inputs": "LTX-2.5 safetensors (distilled/dev INT8-ConvRot + Gemma 4 12B + Video/Audio VAEs); text/image to audiovisual output",
+    "guide": "docs/models/ltx-25.md"
+  },
+  "tests": [
+    {
+      "target": "ltx_25_runtime_test",
+      "ctest": "ltx_25_runtime_test",
+      "check_pr": true,
+      "windows_build": true
+    },
+    {
+      "target": "ltx_25_lora_test",
+      "ctest": "ltx_25_lora_test",
+      "check_pr": true,
+      "windows_build": true
+    }
+  ],
+  "test_labels": [
+    "ltx-2.5"
+  ]
+}

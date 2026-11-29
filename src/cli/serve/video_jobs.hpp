@@ -139,10 +139,11 @@ public:
 
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] std::string initialization_error() const;
-  /// True for a canonical `minimax-h3` name or a configured alias (#957).
+  [[nodiscard]] std::string provider_id() const;
+  /// True for a canonical video model name or a configured alias (#957).
   [[nodiscard]] bool serves_model(std::string_view name) const;
   /// The request name as a canonical model: aliases map to the root
-  /// `minimax-h3`, unknown names are returned unchanged for rejection.
+  /// provider model name, unknown names are returned unchanged for rejection.
   [[nodiscard]] std::string normalize_model(std::string_view name) const;
   [[nodiscard]] const std::vector<std::string>& model_aliases() const;
   [[nodiscard]] const std::vector<std::pair<std::string, std::filesystem::path>>&

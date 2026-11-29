@@ -4,6 +4,7 @@
     "deepseek_v4_flash",
     "embedding_gemma2",
     "inkling2",
+    "ltx_25",
     "minimax_h3",
     "qwen",
     "qwen3_asr",

@@ -438,8 +438,8 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
           <input id="guidance" type="number" min="0" max="100" step="0.5" value="1">
         </div>
         <div>
-          <label for="strength">Strength</label>
-          <input id="strength" type="number" min="0.01" max="1" step="0.05" value="1">
+          <label for="strength">Strength (1 = ref edit)</label>
+          <input id="strength" type="number" min="0.01" max="1" step="any" value="1">
         </div>
         <div>
           <label for="count">Count (n)</label>
@@ -732,7 +732,12 @@ function addResult(b64, promptText, metaText) {
     setMode("edit");
   };
 
-  actions.append(dl, toEdit);
+  const upscaleBtn = document.createElement("button");
+  upscaleBtn.type = "button";
+  upscaleBtn.textContent = "Upscale 2x";
+  upscaleBtn.onclick = () => upscaleResult(url, img.naturalWidth || 1024, img.naturalHeight || 1024, promptText, upscaleBtn);
+
+  actions.append(dl, toEdit, upscaleBtn);
   body.append(p, meta, actions);
   card.append(img, body);
   $("gallery").prepend(card);
@@ -786,6 +791,91 @@ function recordTiming(isEdit, sizeStr, steps, guidance, count, totalSec) {
     const next = Number.isFinite(prev) && prev > 0.1 ? (prev * 0.6 + rate * 0.4) : rate;
     localStorage.setItem("gufo_img_sec_per_unit", next.toFixed(4));
   } catch {}
+}
+
+function computeUpscaleSize(w, h) {
+  const maxPixels = 4194304;
+  const maxScale = Math.min(2.0, 4096 / w, 4096 / h, Math.sqrt(maxPixels / (w * h)));
+  let uw = Math.max(32, Math.round((w * maxScale) / 32) * 32);
+  let uh = Math.max(32, Math.round((h * maxScale) / 32) * 32);
+  while (uw * uh > maxPixels && (uw > 32 || uh > 32)) {
+    if (uw >= uh && uw > 32) uw -= 32;
+    else if (uh > 32) uh -= 32;
+  }
+  return `${uw}x${uh}`;
+}
+
+async function upscaleResult(dataUrl, srcW, srcH, promptText, btn) {
+  if (busy) return;
+  const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
+  const targetSize = computeUpscaleSize(srcW, srcH);
+  const stepsStr = $("steps").value.trim();
+  const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 16);
+  const guidance = parseFloat($("guidance").value || "1");
+  const neg = $("negativePrompt").value.trim();
+  const bg = $("background").value;
+  const seedStr = $("seed").value.trim();
+
+  busy = true;
+  $("runBtn").disabled = true;
+  if (btn) btn.disabled = true;
+  $("statusBar").className = "status-bar";
+  const estTotal = estimateTotalSec(false, targetSize, stepsNum, guidance, 1);
+  const t0 = performance.now();
+  const updateTimer = () => {
+    const elapsed = (performance.now() - t0) / 1000;
+    const rem = estTotal - elapsed;
+    const etaText = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
+    $("statusBar").textContent = `Upscaling to ${targetSize}... Elapsed ${formatDuration(elapsed)} | ${etaText}`;
+  };
+  updateTimer();
+  const timerId = setInterval(updateTimer, 200);
+
+  try {
+    const payload = {
+      model,
+      prompt: promptText,
+      size: targetSize,
+      n: 1,
+      background: bg,
+      guidance_scale: guidance,
+      steps: stepsNum,
+      image: dataUrl,
+      strength: 0.35,
+    };
+    if (seedStr) payload.seed = parseInt(seedStr, 10);
+    if (neg) payload.negative_prompt = neg;
+    const loras = selectedLoras();
+    if (loras !== null) payload.loras = loras;
+
+    const resp = await fetch("/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      const msg = (data && data.error && data.error.message) || `HTTP ${resp.status}`;
+      throw new Error(msg);
+    }
+    const totalSec = (performance.now() - t0) / 1000;
+    recordTiming(false, targetSize, stepsNum, guidance, 1, totalSec);
+    const dt = formatDuration(totalSec);
+    const items = data.data || [];
+    for (const item of items) {
+      if (item.b64_json) addResult(item.b64_json, promptText, `upscale 2x | ${targetSize} | ${dt}`);
+    }
+    $("statusBar").textContent = `Upscaled to ${targetSize} in ${dt}.`;
+  } catch (err) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = `Error: ${err.message}`;
+  } finally {
+    clearInterval(timerId);
+    busy = false;
+    $("runBtn").disabled = false;
+    if (btn) btn.disabled = false;
+    setMode(mode);
+  }
 }
 
 $("studioForm").onsubmit = async (e) => {
