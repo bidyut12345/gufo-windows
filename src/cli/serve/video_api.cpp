@@ -82,11 +82,11 @@ bool ParseSizeString(std::string_view size, int* width, int* height) {
   int w = 0;
   int h = 0;
   const auto [w_end, w_ec] = std::from_chars(size.data(), size.data() + sep, w);
-  const auto [h_end, h_ec] = std::from_chars(
-      size.data() + sep + 1, size.data() + size.size(), h);
+  const auto [h_end, h_ec] =
+      std::from_chars(size.data() + sep + 1, size.data() + size.size(), h);
   if (w_ec != std::errc{} || w_end != size.data() + sep ||
-      h_ec != std::errc{} || h_end != size.data() + size.size() ||
-      w <= 0 || h <= 0) {
+      h_ec != std::errc{} || h_end != size.data() + size.size() || w <= 0 ||
+      h <= 0) {
     return false;
   }
   *width = w;
@@ -222,8 +222,7 @@ std::optional<json::Value> ParseMultipartBody(
             return false;
           }
         } else if (field.has_filename && binary_fields != nullptr &&
-                   (field_name == "first_frame" ||
-                    field_name == "last_frame" ||
+                   (field_name == "first_frame" || field_name == "last_frame" ||
                     IsReferenceMultipartField(field_name) ||
                     IsReferenceVideoMultipartField(field_name))) {
           // Keyframe/reference images keep their raw bytes out of the JSON
@@ -411,20 +410,99 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   bool lock_resolution = false;
   bool step_reuse = false;
   std::optional<bool> decode_audio;
-  float cfg_scale = 1.0F;
+  std::optional<float> cfg_scale;
+  bool vae_fp32 = false;
+  bool ref_token_upscale = true;
+  std::optional<int> ref_min_long_edge;
+  std::optional<int> ref_max_vision_tokens;
+  bool disable_teacache = false;
+  bool dense_attention = false;
+  float hf_detail_boost = 0.0F;
+  float hf_detail_start_ratio = 0.60F;
+  bool face_refine = false;
+  float face_refine_denoise = 0.35F;
+  std::optional<int> face_refine_steps;
+  std::optional<int> face_refine_size;
   bool preset_explicit = false;
   if (const json::Value* extension = body.find("gufo")) {
     if (!extension->is_object() ||
-        !HasOnlyMembers(*extension, {"preset", "seed", "frames",
-                                     "output_format", "selected_frame",
-                                     "steps", "lock_resolution",
-                                     "step_reuse", "decode_audio",
-                                     "cfg_scale", "active_blocks",
-                                     "reuse_interval"})) {
+        !HasOnlyMembers(*extension, {"preset",
+                                     "seed",
+                                     "frames",
+                                     "output_format",
+                                     "selected_frame",
+                                     "steps",
+                                     "lock_resolution",
+                                     "step_reuse",
+                                     "decode_audio",
+                                     "cfg_scale",
+                                     "active_blocks",
+                                     "reuse_interval",
+                                     "vae_fp32",
+                                     "ref_token_upscale",
+                                     "ref_min_long_edge",
+                                     "ref_max_vision_tokens",
+                                     "disable_teacache",
+                                     "dense_attention",
+                                     "hf_detail_boost",
+                                     "hf_detail_start_ratio",
+                                     "face_refine",
+                                     "face_refine_denoise",
+                                     "face_refine_steps",
+                                     "face_refine_size"})) {
       return Error(400, "Bad Request",
                    "'gufo' must contain only supported video options",
                    "invalid_strix_options");
     }
+    const auto parse_bool = [&](const std::string& key, bool* out,
+                                std::optional<HttpResponse>* err_out) {
+      if (!extension->contains(key)) {
+        return true;
+      }
+      const json::Value* val = extension->find(key);
+      if (!val->is_bool()) {
+        *err_out =
+            Error(400, "Bad Request", "'gufo." + key + "' must be a boolean",
+                  "invalid_" + key);
+        return false;
+      }
+      *out = val->as_bool();
+      return true;
+    };
+    const auto parse_bounded_int = [&](const std::string& key, int lo, int hi,
+                                       std::optional<int>* out,
+                                       std::optional<HttpResponse>* err_out) {
+      if (!extension->contains(key)) {
+        return true;
+      }
+      const auto parsed = JsonFrame(extension->find(key));
+      if (!parsed.has_value() || *parsed < lo || *parsed > hi) {
+        *err_out = Error(400, "Bad Request",
+                         "'gufo." + key + "' must be an integer between " +
+                             std::to_string(lo) + " and " + std::to_string(hi),
+                         "invalid_" + key);
+        return false;
+      }
+      *out = *parsed;
+      return true;
+    };
+    const auto parse_bounded_float = [&](const std::string& key, double lo,
+                                         double hi, float* out,
+                                         std::optional<HttpResponse>* err_out) {
+      if (!extension->contains(key)) {
+        return true;
+      }
+      const json::Value* val = extension->find(key);
+      if (!val->is_number() || !std::isfinite(val->as_double()) ||
+          val->as_double() < lo || val->as_double() > hi) {
+        *err_out = Error(400, "Bad Request",
+                         "'gufo." + key + "' must be a number in range",
+                         "invalid_" + key);
+        return false;
+      }
+      *out = static_cast<float>(val->as_double());
+      return true;
+    };
     if (extension->contains("preset")) {
       if (!extension->find("preset")->is_string()) {
         return Error(400, "Bad Request", "'gufo.preset' must be a string",
@@ -466,13 +544,23 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
     }
     if (extension->contains("steps")) {
       const auto parsed_steps = JsonFrame(extension->find("steps"));
-      if (!parsed_steps.has_value() || *parsed_steps < 3 ||
-          *parsed_steps > 1001) {
-        return Error(400, "Bad Request",
-                     "'gufo.steps' must be an integer between 3 and 1001",
-                     "invalid_steps");
+      if (service.provider_id() == "ltx-25") {
+        if (!parsed_steps.has_value() || *parsed_steps < 1 ||
+            *parsed_steps > 100) {
+          return Error(400, "Bad Request",
+                       "'gufo.steps' must be an integer between 1 and 100",
+                       "invalid_steps");
+        }
+        steps_evaluations = *parsed_steps;
+      } else {
+        if (!parsed_steps.has_value() || *parsed_steps < 3 ||
+            *parsed_steps > 1001) {
+          return Error(400, "Bad Request",
+                       "'gufo.steps' must be an integer between 3 and 1001",
+                       "invalid_steps");
+        }
+        steps_evaluations = *parsed_steps - 1;
       }
-      steps_evaluations = *parsed_steps - 1;
     }
     if (extension->contains("lock_resolution")) {
       const json::Value* lock_val = extension->find("lock_resolution");
@@ -486,8 +574,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
     if (extension->contains("step_reuse")) {
       const json::Value* reuse_val = extension->find("step_reuse");
       if (!reuse_val->is_bool()) {
-        return Error(400, "Bad Request",
-                     "'gufo.step_reuse' must be a boolean",
+        return Error(400, "Bad Request", "'gufo.step_reuse' must be a boolean",
                      "invalid_step_reuse");
       }
       step_reuse = reuse_val->as_bool();
@@ -525,11 +612,34 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
       const auto parsed_reuse = JsonFrame(extension->find("reuse_interval"));
       if (!parsed_reuse.has_value() || *parsed_reuse < 1 ||
           *parsed_reuse > 32) {
-        return Error(400, "Bad Request",
-                     "'gufo.reuse_interval' must be an integer between 1 and 32",
-                     "invalid_reuse_interval");
+        return Error(
+            400, "Bad Request",
+            "'gufo.reuse_interval' must be an integer between 1 and 32",
+            "invalid_reuse_interval");
       }
       reuse_interval = *parsed_reuse;
+    }
+    std::optional<HttpResponse> opt_err;
+    if (!parse_bool("vae_fp32", &vae_fp32, &opt_err) ||
+        !parse_bool("ref_token_upscale", &ref_token_upscale, &opt_err) ||
+        !parse_bool("disable_teacache", &disable_teacache, &opt_err) ||
+        !parse_bool("dense_attention", &dense_attention, &opt_err) ||
+        !parse_bool("face_refine", &face_refine, &opt_err) ||
+        !parse_bounded_int("ref_min_long_edge", 256, 2048, &ref_min_long_edge,
+                           &opt_err) ||
+        !parse_bounded_int("ref_max_vision_tokens", 256, 16384,
+                           &ref_max_vision_tokens, &opt_err) ||
+        !parse_bounded_int("face_refine_steps", 2, 32, &face_refine_steps,
+                           &opt_err) ||
+        !parse_bounded_int("face_refine_size", 128, 1024, &face_refine_size,
+                           &opt_err) ||
+        !parse_bounded_float("hf_detail_boost", 0.0, 2.0, &hf_detail_boost,
+                             &opt_err) ||
+        !parse_bounded_float("hf_detail_start_ratio", 0.0, 1.0,
+                             &hf_detail_start_ratio, &opt_err) ||
+        !parse_bounded_float("face_refine_denoise", 0.05, 0.95,
+                             &face_refine_denoise, &opt_err)) {
+      return *opt_err;
     }
   }
   if (preset_explicit && !model_preset.empty() && preset != model_preset) {
@@ -560,20 +670,49 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   if (decode_audio.has_value()) {
     parameters->decode_audio = *decode_audio;
   }
-  parameters->cfg_scale = cfg_scale;
+  if (cfg_scale.has_value()) {
+    parameters->cfg_scale = *cfg_scale;
+  }
+  parameters->vae_fp32 = vae_fp32;
+  parameters->ref_token_upscale = ref_token_upscale;
+  if (ref_min_long_edge.has_value()) {
+    parameters->ref_min_long_edge = *ref_min_long_edge;
+  }
+  if (ref_max_vision_tokens.has_value()) {
+    parameters->ref_max_vision_tokens = *ref_max_vision_tokens;
+  }
+  parameters->disable_teacache = disable_teacache;
+  parameters->dense_attention = dense_attention;
+  parameters->hf_detail_boost = hf_detail_boost;
+  parameters->hf_detail_start_ratio = hf_detail_start_ratio;
+  parameters->face_refine = face_refine;
+  parameters->face_refine_denoise = face_refine_denoise;
+  if (face_refine_steps.has_value()) {
+    parameters->face_refine_steps = *face_refine_steps;
+  }
+  if (face_refine_size.has_value()) {
+    parameters->face_refine_size = *face_refine_size;
+  }
   if (size_value != nullptr && output_format == "mp4" &&
-      (model == "minimax-h3" || model == "ltx-2.5" || model == "ltx-25") &&
-      (parameters->preset == "exact-512" ||
-       parameters->preset == "distilled-512" ||
-       parameters->preset == "exact-1344x768")) {
+      ((service.provider_id() == "ltx-25" &&
+        (model == "ltx-2.5" || model == "ltx-25" ||
+         model == "ltx-2.5-distilled" || model == "ltx-2.5-dev" ||
+         model == "ltx-2.5-768p") &&
+        (parameters->preset == "distilled-512" ||
+         parameters->preset == "dev-512" ||
+         parameters->preset == "fast-384" ||
+         parameters->preset == "exact-1344x768")) ||
+       (model == "minimax-h3" &&
+        (parameters->preset == "exact-512" ||
+         parameters->preset == "exact-1344x768")))) {
     int custom_w = 0;
     int custom_h = 0;
     if (!ParseSizeString(size, &custom_w, &custom_h)) {
       return Error(400, "Bad Request",
                    "'size' must be formatted as WIDTHxHEIGHT", "invalid_size");
     }
-    if (custom_w < 32 || custom_h < 32 || custom_w > 4096 ||
-        custom_h > 4096 || (custom_w % 32) != 0 || (custom_h % 32) != 0) {
+    if (custom_w < 32 || custom_h < 32 || custom_w > 4096 || custom_h > 4096 ||
+        (custom_w % 32) != 0 || (custom_h % 32) != 0) {
       return Error(
           400, "Bad Request",
           "'size' width and height must be multiples of 32 between 32 and 4096",
@@ -727,8 +866,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                    "invalid_reference_image");
     }
     if (refs_value->items().size() > 9U) {
-      return Error(400, "Bad Request",
-                   "'references' accepts at most 9 images",
+      return Error(400, "Bad Request", "'references' accepts at most 9 images",
                    "invalid_reference_image");
     }
     for (const json::Value& item : refs_value->items()) {
@@ -1122,9 +1260,10 @@ HttpResponse HandleVideoApiRequest(const HttpRequest& request,
     if (images_val == nullptr || !images_val->is_array() ||
         images_val->items().empty() || prompt_val == nullptr ||
         !prompt_val->is_string() || prompt_val->str().empty()) {
-      return Error(400, "Bad Request",
-                   "'images' (non-empty array) and 'prompt' (string) are required",
-                   "missing_required_parameter");
+      return Error(
+          400, "Bad Request",
+          "'images' (non-empty array) and 'prompt' (string) are required",
+          "missing_required_parameter");
     }
     if (images_val->items().size() > 6U) {
       return Error(400, "Bad Request", "'images' accepts at most 6 frames",
@@ -1140,16 +1279,18 @@ HttpResponse HandleVideoApiRequest(const HttpRequest& request,
       }
       try {
         core::ImageReadBudget budget;
-        std::vector<std::uint8_t> bytes = core::ReadImageUrl(item.str(), budget);
+        std::vector<std::uint8_t> bytes =
+            core::ReadImageUrl(item.str(), budget);
         const core::Image decoded = core::DecodeImage(bytes);
         if (decoded.width == 0 || decoded.height == 0) {
           throw std::invalid_argument("empty decode");
         }
         images.push_back(std::move(bytes));
       } catch (const std::exception&) {
-        return Error(400, "Bad Request",
-                     "each 'images' entry must be a decodable PNG, JPEG, or WebP image",
-                     "invalid_image");
+        return Error(
+            400, "Bad Request",
+            "each 'images' entry must be a decodable PNG, JPEG, or WebP image",
+            "invalid_image");
       }
     }
     std::size_t max_tokens = 512;
@@ -1166,11 +1307,10 @@ HttpResponse HandleVideoApiRequest(const HttpRequest& request,
     std::string analyze_error;
     if (!service.AnalyzeFrames(images, prompt_val->str(), max_tokens,
                                &output_text, &analyze_error)) {
-      HttpResponse err_resp =
-          Error(500, "Internal Server Error",
-                analyze_error.empty() ? "VLM frame analysis failed"
-                                      : analyze_error,
-                "vlm_analysis_failed");
+      HttpResponse err_resp = Error(
+          500, "Internal Server Error",
+          analyze_error.empty() ? "VLM frame analysis failed" : analyze_error,
+          "vlm_analysis_failed");
       err_resp.log_details = "error=" + analyze_error;
       return err_resp;
     }

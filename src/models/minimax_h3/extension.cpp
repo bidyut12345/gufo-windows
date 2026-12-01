@@ -92,8 +92,11 @@ std::optional<int> ResolveDuration(std::string_view seconds,
   return gufo::minimax_h3::ResolveDurationFrames(seconds, error);
 }
 
-bool ValidateParameters(const ext::VideoParameters& p, std::string* error) {
-  gufo::minimax_h3::GenerationParameters internal_p{
+namespace {
+
+gufo::minimax_h3::GenerationParameters ToInternalParameters(
+    const ext::VideoParameters& p) {
+  return {
       .preset = p.preset,
       .internal_width = p.internal_width,
       .internal_height = p.internal_height,
@@ -107,31 +110,33 @@ bool ValidateParameters(const ext::VideoParameters& p, std::string* error) {
       .decode_audio = p.decode_audio,
       .mux = p.mux,
       .cfg_scale = p.cfg_scale,
+      .vae_fp32 = p.vae_fp32,
+      .ref_token_upscale = p.ref_token_upscale,
+      .ref_min_long_edge = p.ref_min_long_edge,
+      .ref_max_vision_tokens = p.ref_max_vision_tokens,
+      .disable_teacache = p.disable_teacache,
+      .dense_attention = p.dense_attention,
+      .hf_detail_boost = p.hf_detail_boost,
+      .hf_detail_start_ratio = p.hf_detail_start_ratio,
+      .face_refine = p.face_refine,
+      .face_refine_denoise = p.face_refine_denoise,
+      .face_refine_steps = p.face_refine_steps,
+      .face_refine_size = p.face_refine_size,
       .selected_frames = p.selected_frames,
   };
-  return gufo::minimax_h3::ValidateGenerationParameters(internal_p, error);
+}
+
+}  // namespace
+
+bool ValidateParameters(const ext::VideoParameters& p, std::string* error) {
+  return gufo::minimax_h3::ValidateGenerationParameters(ToInternalParameters(p),
+                                                        error);
 }
 
 std::string ParametersJson(const ext::VideoParameters& p, std::uint64_t seed,
                            std::string_view prompt_sha256) {
-  gufo::minimax_h3::GenerationParameters internal_p{
-      .preset = p.preset,
-      .internal_width = p.internal_width,
-      .internal_height = p.internal_height,
-      .output_width = p.output_width,
-      .output_height = p.output_height,
-      .frames = p.frames,
-      .evaluations = p.evaluations,
-      .active_blocks = p.active_blocks,
-      .reuse_interval = p.reuse_interval,
-      .row_parallel_attention = p.row_parallel_attention,
-      .decode_audio = p.decode_audio,
-      .mux = p.mux,
-      .cfg_scale = p.cfg_scale,
-      .selected_frames = p.selected_frames,
-  };
-  return gufo::minimax_h3::GenerationParametersJson(internal_p, seed,
-                                                    prompt_sha256);
+  return gufo::minimax_h3::GenerationParametersJson(ToInternalParameters(p),
+                                                    seed, prompt_sha256);
 }
 
 std::string TelemetryJson(const ext::VideoTelemetry& telemetry) {

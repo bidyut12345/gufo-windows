@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
+import copy
 import ctypes
 import email.parser
 import email.policy
@@ -22,6 +23,7 @@ import queue
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,7 +40,7 @@ HTML_PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gufo Video Studio (MiniMax H3)</title>
+<title>Gufo Video Studio (DEFAULT_MODEL_LABEL_PLACEHOLDER)</title>
 <style>
 :root {
   --bg: #0f1115;
@@ -510,7 +512,7 @@ textarea { min-height: 104px; resize: vertical; }
 </head>
 <body>
 <header>
-  <div class="brand">Gufo Video Studio — MiniMax H3</div>
+  <div class="brand">Gufo Video Studio — DEFAULT_MODEL_LABEL_PLACEHOLDER</div>
   <div class="badge">
     <span class="dot" id="healthDot"></span>
     <span id="healthText">Checking server...</span>
@@ -745,6 +747,7 @@ textarea { min-height: 104px; resize: vertical; }
             <option value="30">30 steps (Balanced)</option>
             <option value="20">20 steps (Fast)</option>
             <option value="10">10 steps (Draft)</option>
+            <option value="8">8 steps (LTX-2.5 Distilled)</option>
             <option value="5">5 steps (Dev)</option>
           </select>
         </div>
@@ -780,6 +783,20 @@ textarea { min-height: 104px; resize: vertical; }
           <div>
             <label for="firstFrame">First Frame (FL2VA, optional)</label>
             <input id="firstFrame" type="file" accept="image/png,image/jpeg,image/webp">
+            <input id="firstFrameVideoUpload" type="file" accept="video/mp4,video/webm,video/quicktime,video/*" style="display:none;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+              <button class="mini-btn" id="useLastGenFrameBtn" type="button" title="Grab the last frame of the latest completed video in history">Last Frame from Generated</button>
+              <button class="mini-btn" id="uploadVideoLastFrameBtn" type="button" title="Upload any video file to extract its last frame">Last Frame from Video...</button>
+              <button class="mini-btn del" id="clearFirstFrameBtn" type="button" style="display:none;" title="Clear first frame">×</button>
+            </div>
+            <label class="swap-check" style="margin-top:6px;">
+              <input id="chainPrevLastFrame" type="checkbox">
+              <span>Chain: auto-use last frame from previous queued video</span>
+            </label>
+            <div id="firstFramePreviewWrap" style="display:none;margin-top:6px;padding:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;align-items:center;gap:8px;">
+              <img id="firstFramePreview" alt="First frame preview" style="width:64px;height:40px;object-fit:cover;border-radius:4px;border:1px solid var(--border);">
+              <span id="firstFramePreviewLabel" class="small-note" style="margin:0;"></span>
+            </div>
           </div>
           <div>
             <label for="lastFrame">Last Frame (FL2VA, optional)</label>
@@ -804,6 +821,48 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
       </div>
 
+      <details style="margin-top:10px;padding:10px 12px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text);">Ref2VA Identity, Precision &amp; Face Detailer Controls</summary>
+        <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;">
+          <label class="swap-check"><input id="vaeFp32" type="checkbox"><span>FP32 3D VAE Decoder (slow debug; BF16 default)</span></label>
+          <label class="swap-check"><input id="refTokenUpscale" type="checkbox"><span>Preserve High-Res Reference Latents (&ge;768px)</span></label>
+          <label class="swap-check"><input id="noTeacache" type="checkbox"><span>Disable TeaCache (exact Ref2VA attention)</span></label>
+          <label class="swap-check"><input id="denseAttention" type="checkbox"><span>Force Dense Attention</span></label>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <div>
+            <label for="hfDetailBoost">Late-Step HF Detail Boost (0–1.5)</label>
+            <input id="hfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0.35">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <label class="swap-check" style="margin:0 0 8px;"><input id="faceRefine" type="checkbox" checked><span>Enable 512&times;512 Face RoI Refine Pass</span></label>
+          </div>
+        </div>
+        <div class="row" style="margin-top:4px;">
+          <div>
+            <label for="faceRefineDenoise">Face Refine Denoise (0.05–0.95)</label>
+            <input id="faceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+          </div>
+          <div>
+            <label for="faceRefineSteps">Face Refine Steps (2–32)</label>
+            <input id="faceRefineSteps" type="number" min="2" max="32" step="1" value="8">
+          </div>
+        </div>
+        <details id="ref2vaGuideDetails" style="margin-top:10px;padding:8px 10px;background:var(--panel);border:1px solid var(--border);border-radius:6px;">
+          <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--muted);">Guide: What these controls do</summary>
+          <ul style="margin:6px 0 0 16px;padding:0;font-size:11px;line-height:1.45;color:var(--muted);">
+            <li><strong>FP32 3D VAE Decoder</strong>: Forces scalar FP32 VAE instead of BF16 WMMA (~10–20&times; slower on gfx1151). Leave unchecked for fast BF16 + FP32 accumulation.</li>
+            <li><strong>Preserve High-Res Reference Latents (&ge;768px)</strong>: Keeps reference images at &ge;768px latent resolution even on 480p/576p video. Useful for &ge;576p multi-ref shots; adds DiT attention time.</li>
+            <li><strong>Disable TeaCache</strong>: Turns off step-caching so every DiT step computes full attention. Improves facial/temporal consistency on fast motion, at slower speed.</li>
+            <li><strong>Force Dense Attention</strong>: Uses full dense attention instead of sparse approximations for maximum identity lock on complex multi-reference shots (more compute/VRAM).</li>
+            <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Boosts high-frequency detail in final denoising steps to sharpen eyes and lips without oversaturating the frame (0 = off, 0.25&ndash;0.45 recommended).</li>
+            <li><strong>512&times;512 Face RoI Refine Pass</strong>: Tracks each face across frames, crops/upscales to 512&times;512, runs a short conditioned pass, and blends back. Ideal for wide/full-body shots.</li>
+            <li><strong>Face Refine Denoise (0.05&ndash;0.95)</strong>: How much the Face RoI pass alters the base face. 0.25&ndash;0.35 preserves exact pose/lighting while sharpening features.</li>
+            <li><strong>Face Refine Steps (2&ndash;32)</strong>: Denoising steps per face crop during the RoI pass (6&ndash;10 is usually sufficient).</li>
+          </ul>
+        </details>
+      </details>
+
       <label>Reference Images — Characters / Location / Objects (Ref2VA, up to 9)</label>
       <input id="refPicker" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
       <div style="display:flex;gap:8px;margin-top:4px;">
@@ -819,6 +878,27 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
         <div id="loraList" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>
       </div>
+
+      <div id="genUpscaleSection" class="row" style="margin-top:12px;">
+        <div>
+          <label for="genUpscaleTarget">Post-Gen Upscale</label>
+          <select id="genUpscaleTarget">
+            <option value="none" selected>No Upscale</option>
+            <option value="720p">720p (1280&times;720)</option>
+            <option value="1080p">1080p (1920&times;1080)</option>
+            <option value="1440p">1440p (2560&times;1440)</option>
+          </select>
+        </div>
+        <div>
+          <label for="genUpscaleMode">Upscaler Model</label>
+          <select id="genUpscaleMode">
+            <option value="quality" selected>Quality AI (Real-ESRGAN)</option>
+            <option value="fast">Fast AI (ESPCN)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+          </select>
+        </div>
+      </div>
       </div>
 
       <div class="actions">
@@ -829,9 +909,13 @@ textarea { min-height: 104px; resize: vertical; }
 
   <div class="right-col">
     <section class="card" id="queueCard">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
         <h2 style="margin:0;font-size:16px;">Generation Queue (<span id="queueCount">0</span>)</h2>
-        <button class="btn secondary" id="clearQueueBtn" type="button" style="padding:6px 12px;font-size:12px;">Clear Queue</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="btn" id="startQueueBtn" type="button" style="width:auto;padding:6px 12px;font-size:12px;">Start Queue</button>
+          <button class="btn secondary" id="pauseAfterCurrentBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;">Pause After Current</button>
+          <button class="btn secondary" id="clearQueueBtn" type="button" style="padding:6px 12px;font-size:12px;">Clear Queue</button>
+        </div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
         <div class="progress-wrap" id="progressWrap" style="flex:1;margin:0;"><div class="progress-bar" id="progressBar"></div></div>
@@ -840,7 +924,7 @@ textarea { min-height: 104px; resize: vertical; }
         <button class="btn danger" id="cancelBtn" type="button" style="display:none;padding:6px 12px;font-size:12px;">Cancel</button>
       </div>
       <div class="status-bar" id="statusBar" style="margin:0 0 12px;"></div>
-      <div class="empty" id="queueEmptyState" style="padding:20px;">Queue is empty. Click "Add to Queue" to start generating.</div>
+      <div class="empty" id="queueEmptyState" style="padding:20px;">Queue is empty. Click "Add to Queue" to queue jobs, then click "Start Queue".</div>
       <div class="queue-list" id="queueList"></div>
     </section>
 
@@ -870,7 +954,7 @@ textarea { min-height: 104px; resize: vertical; }
 <div class="modal-backdrop" id="queueEditModal">
   <div class="modal-card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-      <h3 style="margin:0;font-size:16px;">Edit Queued Job</h3>
+      <h3 id="queueEditModalTitle" style="margin:0;font-size:16px;">Edit Queued Job</h3>
       <button class="mini-btn" id="closeQueueEditBtn" type="button">×</button>
     </div>
     <div id="editQUpscaleFields" style="display:none;">
@@ -910,6 +994,7 @@ textarea { min-height: 104px; resize: vertical; }
             <option value="30">30 steps (Balanced)</option>
             <option value="20">20 steps (Fast)</option>
             <option value="10">10 steps (Draft)</option>
+            <option value="8">8 steps (LTX-2.5 Distilled)</option>
             <option value="5">5 steps (Dev)</option>
           </select>
         </div>
@@ -939,6 +1024,39 @@ textarea { min-height: 104px; resize: vertical; }
       <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;">
         <label class="swap-check" style="margin:0;"><input id="editQStepReuse" type="checkbox"><span>Step reuse (~2× faster)</span></label>
         <label class="swap-check" style="margin:0;"><input id="editQMatchAspect" type="checkbox"><span>Match first/last frame aspect</span></label>
+      </div>
+      <div style="margin-top:10px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+        <div class="small-note" style="margin:0 0 6px;font-weight:600;">Ref2VA Identity, Precision &amp; Face Detailer</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;">
+          <label class="swap-check" style="margin:0;"><input id="editQVaeFp32" type="checkbox"><span>FP32 3D VAE</span></label>
+          <label class="swap-check" style="margin:0;"><input id="editQRefTokenUpscale" type="checkbox" checked><span>High-Res Refs (&ge;768px)</span></label>
+          <label class="swap-check" style="margin:0;"><input id="editQNoTeacache" type="checkbox"><span>Disable TeaCache</span></label>
+          <label class="swap-check" style="margin:0;"><input id="editQDenseAttention" type="checkbox"><span>Dense Attention</span></label>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <div>
+            <label for="editQHfDetailBoost">HF Detail Boost</label>
+            <input id="editQHfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0">
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <label class="swap-check" style="margin:0 0 8px;"><input id="editQFaceRefine" type="checkbox"><span>512×512 Face Refine</span></label>
+          </div>
+        </div>
+        <div class="row" style="margin-top:4px;">
+          <div>
+            <label for="editQFaceRefineDenoise">Face Refine Denoise</label>
+            <input id="editQFaceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+          </div>
+          <div>
+            <label for="editQFaceRefineSteps">Face Refine Steps</label>
+            <input id="editQFaceRefineSteps" type="number" min="2" max="32" step="1" value="8">
+          </div>
+        </div>
+      </div>
+      <div id="regenExtraOptions" style="display:none;margin-top:10px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+        <div id="editQAttachedFilesNote" class="small-note" style="margin:0 0 6px;"></div>
+        <label id="editQKeepFilesWrap" class="swap-check" style="margin:0 0 4px;"><input id="editQKeepFiles" type="checkbox" checked><span>Keep original attached images / references</span></label>
+        <label id="editQUseResLastFrameWrap" class="swap-check" style="margin:0;"><input id="editQUseResLastFrame" type="checkbox"><span>Use this completed video's last frame as First Frame</span></label>
       </div>
     </div>
     <div class="actions" style="margin-top:16px;">
@@ -2231,10 +2349,20 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
   dl.className = "btn";
   dl.style.cssText = "text-align:center;text-decoration:none;";
   dl.href = contentUrl;
-  dl.download = `minimax-h3-${job.id}.${job.output_format || "mp4"}`;
+  dl.download = `${job.model || $("modelName").value.trim() || "video"}-${job.id}.${job.output_format || "mp4"}`;
   dl.textContent = `Download ${String(job.output_format || "mp4").toUpperCase()}`;
   acts.appendChild(dl);
   if (resId) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "btn secondary";
+    regenBtn.textContent = "Regenerate";
+    regenBtn.onclick = () => {
+      closeVideoDetailDialog();
+      openRegenerateDialog(resId);
+    };
+    acts.appendChild(regenBtn);
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "btn danger";
@@ -2307,12 +2435,23 @@ function addVideoResult(job, promptText, preset, resId = "") {
   const dl = document.createElement("a");
   dl.className = "dl";
   dl.href = contentUrl;
-  dl.download = `minimax-h3-${job.id}.${job.output_format || "mp4"}`;
+  dl.download = `${job.model || $("modelName").value.trim() || "video"}-${job.id}.${job.output_format || "mp4"}`;
   dl.textContent = "Download";
   dl.onclick = (e) => e.stopPropagation();
   actionsWrap.appendChild(dl);
 
   if (resId) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "mini-btn";
+    regenBtn.textContent = "Regenerate";
+    regenBtn.title = "Open parameters to edit & queue a new generation (keeps this video)";
+    regenBtn.onclick = (e) => {
+      e.stopPropagation();
+      openRegenerateDialog(resId);
+    };
+    actionsWrap.appendChild(regenBtn);
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "mini-btn del";
@@ -2331,6 +2470,7 @@ function addVideoResult(job, promptText, preset, resId = "") {
 }
 
 let renderedResultIds = new Set();
+let resultsById = {};
 let queueSyncTimer = null;
 
 async function fetchTerminalLogs() {
@@ -2368,9 +2508,25 @@ async function syncQueue() {
     if (!resp.ok) return;
     const data = await resp.json();
     jobQueue = Array.isArray(data.queue) ? data.queue : [];
+    const queueActive = Boolean(data.queue_active);
+    const pauseAfterCurrent = Boolean(data.pause_after_current);
     renderQueue();
 
     const active = jobQueue.find((q) => q.status === "running" || q.status === "paused") || null;
+    const queuedCount = jobQueue.filter((q) => q.status === "queued").length;
+    const startBtn = $("startQueueBtn");
+    const pauseAfterBtn = $("pauseAfterCurrentBtn");
+    if (startBtn) {
+      startBtn.style.display = !queueActive ? "inline-block" : "none";
+      startBtn.disabled = queuedCount === 0 && !active;
+      startBtn.textContent = "Start Queue";
+    }
+    if (pauseAfterBtn) {
+      pauseAfterBtn.style.display = (queueActive || active) ? "inline-block" : "none";
+      pauseAfterBtn.textContent = pauseAfterCurrent ? "Will Pause After Current ✓" : "Pause After Current";
+      pauseAfterBtn.style.borderColor = pauseAfterCurrent ? "var(--accent)" : "";
+      pauseAfterBtn.style.color = pauseAfterCurrent ? "var(--accent)" : "";
+    }
     if (active) {
       activeQueueItemId = active.id;
       activeJobId = active.backend_job_id || active.id;
@@ -2379,7 +2535,8 @@ async function syncQueue() {
       const pct = typeof active.progress === "number" ? active.progress : 0;
       lastProgress = pct;
       $("progressBar").style.width = `${pct}%`;
-      lastStatusText = active.status_text || `${active.status} (${pct}%)`;
+      lastStatusText = (active.status_text || `${active.status} (${pct}%)`)
+        + (pauseAfterCurrent ? " · [Will pause queue after this video]" : "");
       if (active.started_at && !isPaused) {
         jobStartMs = active.started_at;
         updateTimingStatus();
@@ -2404,11 +2561,17 @@ async function syncQueue() {
           $("statusBar").className = data.last_error ? "status-bar error" : "status-bar";
           $("statusBar").textContent = data.last_message;
         }
+      } else if (!queueActive && queuedCount > 0) {
+        $("statusBar").className = "status-bar";
+        $("statusBar").textContent = `Queue paused (${queuedCount} pending). Click "Start Queue" to run.`;
       }
     }
 
     const results = Array.isArray(data.results) ? data.results : [];
     const activeResultIds = new Set(results.map((r) => r.id));
+    for (const key of Object.keys(resultsById)) {
+      if (!activeResultIds.has(key)) delete resultsById[key];
+    }
     for (const tile of Array.from($("gallery").children)) {
       const rid = tile.dataset.resultId;
       if (rid && !activeResultIds.has(rid)) {
@@ -2417,13 +2580,20 @@ async function syncQueue() {
       }
     }
     for (const res of results) {
+      resultsById[res.id] = res;
       if (!renderedResultIds.has(res.id)) {
         renderedResultIds.add(res.id);
         addVideoResult(res.job, res.prompt, res.preset, res.id);
       }
     }
+    const useLastGenBtn = $("useLastGenFrameBtn");
+    if (useLastGenBtn) {
+      const hasMp4 = results.some((r) => r.job && r.job.output_format === "mp4");
+      useLastGenBtn.disabled = !hasMp4;
+    }
     if (results.length === 0) {
       renderedResultIds.clear();
+      resultsById = {};
       $("gallery").innerHTML = "";
       $("emptyState").style.display = "block";
     }
@@ -2603,6 +2773,16 @@ function renderQueue() {
   });
 }
 
+$("startQueueBtn").onclick = async () => {
+  await fetch("/api/queue/start", { method: "POST" });
+  await syncQueue();
+};
+
+$("pauseAfterCurrentBtn").onclick = async () => {
+  await fetch("/api/queue/pause-after-current", { method: "POST" });
+  await syncQueue();
+};
+
 $("clearQueueBtn").onclick = async () => {
   await fetch("/api/queue/clear", { method: "POST" });
   await syncQueue();
@@ -2666,10 +2846,159 @@ function processQueue() {
 }
 
 let editingQueueId = null;
+let regeneratingResultId = null;
+let firstFramePreviewUrl = null;
 $("editQSize").innerHTML = $("resolution").innerHTML;
+
+function updateFirstFramePreview(file, customLabel = "") {
+  const wrap = $("firstFramePreviewWrap");
+  const img = $("firstFramePreview");
+  const lbl = $("firstFramePreviewLabel");
+  const clr = $("clearFirstFrameBtn");
+  if (firstFramePreviewUrl) {
+    URL.revokeObjectURL(firstFramePreviewUrl);
+    firstFramePreviewUrl = null;
+  }
+  if (!file) {
+    if (wrap) wrap.style.display = "none";
+    if (clr) clr.style.display = "none";
+    if (img) img.removeAttribute("src");
+    if (lbl) lbl.textContent = "";
+    return;
+  }
+  firstFramePreviewUrl = URL.createObjectURL(file);
+  if (img) img.src = firstFramePreviewUrl;
+  if (lbl) lbl.textContent = customLabel || file.name;
+  if (wrap) wrap.style.display = "flex";
+  if (clr) clr.style.display = "inline-block";
+}
+
+function setFirstFrameFile(file, label = "") {
+  const dt = new DataTransfer();
+  if (file) dt.items.add(file);
+  $("firstFrame").files = dt.files;
+  if (file && $("chainPrevLastFrame")) {
+    $("chainPrevLastFrame").checked = false;
+  }
+  updateFirstFramePreview(file, label);
+}
+
+if ($("firstFrame")) {
+  $("firstFrame").addEventListener("change", () => {
+    const f = $("firstFrame").files[0] || null;
+    if (f && $("chainPrevLastFrame")) $("chainPrevLastFrame").checked = false;
+    updateFirstFramePreview(f);
+  });
+}
+if ($("clearFirstFrameBtn")) {
+  $("clearFirstFrameBtn").onclick = () => {
+    setFirstFrameFile(null);
+  };
+}
+if ($("chainPrevLastFrame")) {
+  $("chainPrevLastFrame").addEventListener("change", () => {
+    if ($("chainPrevLastFrame").checked) {
+      const dt = new DataTransfer();
+      $("firstFrame").files = dt.files;
+      updateFirstFramePreview(null);
+    }
+  });
+}
+if ($("useLastGenFrameBtn")) {
+  $("useLastGenFrameBtn").onclick = async () => {
+    const btn = $("useLastGenFrameBtn");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Extracting...";
+    try {
+      const resp = await fetch("/api/results/last/last-frame");
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const srcId = resp.headers.get("X-Source-Result-Id") || "last";
+      const f = new File([blob], `${srcId}-last-frame.png`, { type: "image/png" });
+      setFirstFrameFile(f, `Last frame from ${srcId}`);
+      $("statusBar").className = "status-bar";
+      $("statusBar").textContent = `Loaded last frame from generated video (${srcId}) as First Frame.`;
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error: ${err.message}`;
+    } finally {
+      btn.textContent = prevText;
+      btn.disabled = !Object.values(resultsById).some((r) => r.job && r.job.output_format === "mp4");
+    }
+  };
+}
+if ($("uploadVideoLastFrameBtn") && $("firstFrameVideoUpload")) {
+  $("uploadVideoLastFrameBtn").onclick = () => {
+    $("firstFrameVideoUpload").value = "";
+    $("firstFrameVideoUpload").click();
+  };
+  $("firstFrameVideoUpload").addEventListener("change", async () => {
+    const vid = $("firstFrameVideoUpload").files[0] || null;
+    if (!vid) return;
+    const btn = $("uploadVideoLastFrameBtn");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Extracting...";
+    $("statusBar").className = "status-bar";
+    $("statusBar").textContent = `Extracting last frame from ${vid.name}...`;
+    try {
+      const form = new FormData();
+      form.append("video", vid);
+      const resp = await fetch("/api/extract-last-frame", { method: "POST", body: form });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const base = vid.name.replace(/\.[^.]+$/, "") || "video";
+      const f = new File([blob], `${base}-last-frame.png`, { type: "image/png" });
+      setFirstFrameFile(f, `Last frame from ${vid.name}`);
+      $("statusBar").className = "status-bar";
+      $("statusBar").textContent = `Extracted last frame from ${vid.name} as First Frame.`;
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Extract error: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  });
+}
+
+function populateGenModalFields(p) {
+  $("editQPrompt").value = p.prompt || "";
+  $("editQNegativePrompt").value = p.negative_prompt || "";
+  if ([...$("editQSize").options].some((o) => o.value === p.size)) {
+    $("editQSize").value = p.size;
+  }
+  $("editQSteps").value = String(p.steps || "50");
+  $("editQSeconds").value = String(p.seconds || "5");
+  $("editQSeed").value = p.seed !== null && p.seed !== undefined && p.seed !== "" ? String(p.seed) : "";
+  $("editQCfgScale").value = String(p.cfg_scale || 1.0);
+  $("editQActiveBlocks").value = String(p.active_blocks || 50);
+  $("editQModel").value = p.model || "minimax-h3";
+  $("editQStepReuse").checked = Boolean(p.step_reuse);
+  $("editQMatchAspect").checked = Boolean(p.match_aspect);
+  $("editQVaeFp32").checked = Boolean(p.vae_fp32);
+  $("editQRefTokenUpscale").checked = p.ref_token_upscale !== undefined ? Boolean(p.ref_token_upscale) : true;
+  $("editQNoTeacache").checked = Boolean(p.disable_teacache);
+  $("editQDenseAttention").checked = Boolean(p.dense_attention);
+  $("editQHfDetailBoost").value = String(p.hf_detail_boost !== undefined ? p.hf_detail_boost : 0);
+  $("editQFaceRefine").checked = Boolean(p.face_refine);
+  $("editQFaceRefineDenoise").value = String(p.face_refine_denoise !== undefined ? p.face_refine_denoise : 0.35);
+  $("editQFaceRefineSteps").value = String(p.face_refine_steps !== undefined ? p.face_refine_steps : 4);
+}
 
 function openQueueEditDialog(item) {
   editingQueueId = item.id;
+  regeneratingResultId = null;
+  $("queueEditModalTitle").textContent = "Edit Queued Job";
+  $("saveQueueEditBtn").textContent = "Save Changes";
+  $("regenExtraOptions").style.display = "none";
   const isUpscale = item.tab === "upscale";
   $("editQUpscaleFields").style.display = isUpscale ? "block" : "none";
   $("editQGenFields").style.display = isUpscale ? "none" : "block";
@@ -2677,25 +3006,51 @@ function openQueueEditDialog(item) {
     $("editQUpscaleScale").value = String(item.upscale_scale || 2);
     $("editQUpscaleMode").value = item.upscale_mode || "fast";
   } else {
-    $("editQPrompt").value = item.prompt || "";
-    $("editQNegativePrompt").value = item.negative_prompt || "";
-    if ([...$("editQSize").options].some((o) => o.value === item.size)) {
-      $("editQSize").value = item.size;
-    }
-    $("editQSteps").value = String(item.steps || "50");
-    $("editQSeconds").value = String(item.seconds || "5");
-    $("editQSeed").value = item.seed !== null && item.seed !== undefined && item.seed !== "" ? String(item.seed) : "";
-    $("editQCfgScale").value = String(item.cfg_scale || 1.0);
-    $("editQActiveBlocks").value = String(item.active_blocks || 50);
-    $("editQModel").value = item.model || "minimax-h3";
-    $("editQStepReuse").checked = Boolean(item.step_reuse);
-    $("editQMatchAspect").checked = Boolean(item.match_aspect);
+    populateGenModalFields(item);
   }
+  $("queueEditModal").style.display = "flex";
+}
+
+function openRegenerateDialog(resId) {
+  const res = resultsById[resId];
+  if (!res) return;
+  editingQueueId = null;
+  regeneratingResultId = resId;
+  $("queueEditModalTitle").textContent = "Regenerate Video (Edit Parameters)";
+  $("saveQueueEditBtn").textContent = "Add Regeneration to Queue";
+  $("editQUpscaleFields").style.display = "none";
+  $("editQGenFields").style.display = "block";
+  const job = res.job || {};
+  const fallback = {
+    prompt: res.prompt || "",
+    negative_prompt: job.negative_prompt || "",
+    size: job.size || "1024x576",
+    steps: job.steps || "50",
+    seconds: job.seconds || "5",
+    seed: job.seed !== undefined ? job.seed : "",
+    cfg_scale: job.cfg_scale || 1.0,
+    active_blocks: 50,
+    model: job.model || "minimax-h3",
+    step_reuse: Boolean(res.preset && res.preset.includes("reuse")),
+    match_aspect: false,
+  };
+  populateGenModalFields(res.params ? { ...fallback, ...res.params } : fallback);
+  const attached = Array.isArray(res.attached_files) ? res.attached_files : [];
+  $("regenExtraOptions").style.display = "block";
+  $("editQKeepFilesWrap").style.display = attached.length > 0 ? "flex" : "none";
+  $("editQKeepFiles").checked = attached.length > 0;
+  $("editQAttachedFilesNote").textContent = attached.length > 0
+    ? `Saved inputs: ${attached.map((f) => `${f.field} (${f.name})`).join(", ")}`
+    : "Keeps the completed video in Generated Videos history and queues a fresh run.";
+  const isMp4 = job.output_format === "mp4";
+  $("editQUseResLastFrameWrap").style.display = isMp4 ? "flex" : "none";
+  $("editQUseResLastFrame").checked = false;
   $("queueEditModal").style.display = "flex";
 }
 
 function closeQueueEditDialog() {
   editingQueueId = null;
+  regeneratingResultId = null;
   $("queueEditModal").style.display = "none";
 }
 
@@ -2705,7 +3060,59 @@ $("queueEditModal").onclick = (e) => {
   if (e.target === $("queueEditModal")) closeQueueEditDialog();
 };
 
+function readGenModalPayload() {
+  return {
+    prompt: $("editQPrompt").value.trim(),
+    negative_prompt: $("editQNegativePrompt").value.trim(),
+    size: $("editQSize").value,
+    steps: parseInt($("editQSteps").value, 10) || 50,
+    seconds: $("editQSeconds").value.trim() || "5",
+    seed: $("editQSeed").value.trim(),
+    cfg_scale: Math.min(20, Math.max(1, parseFloat($("editQCfgScale").value) || 1.0)),
+    active_blocks: Math.min(50, Math.max(3, parseInt($("editQActiveBlocks").value, 10) || 50)),
+    model: $("editQModel").value.trim() || "minimax-h3",
+    step_reuse: $("editQStepReuse").checked,
+    match_aspect: $("editQMatchAspect").checked,
+    vae_fp32: $("editQVaeFp32").checked,
+    ref_token_upscale: $("editQRefTokenUpscale").checked,
+    disable_teacache: $("editQNoTeacache").checked,
+    dense_attention: $("editQDenseAttention").checked,
+    hf_detail_boost: Math.min(2.0, Math.max(0.0, parseFloat($("editQHfDetailBoost").value) || 0)),
+    face_refine: $("editQFaceRefine").checked,
+    face_refine_denoise: Math.min(0.95, Math.max(0.05, parseFloat($("editQFaceRefineDenoise").value) || 0.35)),
+    face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFaceRefineSteps").value, 10) || 4)),
+  };
+}
+
 $("saveQueueEditBtn").onclick = async () => {
+  if (regeneratingResultId) {
+    const payload = readGenModalPayload();
+    if (!payload.prompt) {
+      $("editQPrompt").focus();
+      return;
+    }
+    payload.keep_files = Boolean($("editQKeepFiles") && $("editQKeepFiles").checked);
+    payload.use_last_frame = Boolean($("editQUseResLastFrame") && $("editQUseResLastFrame").checked);
+    try {
+      const resp = await fetch(`/api/results/${encodeURIComponent(regeneratingResultId)}/regenerate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      closeQueueEditDialog();
+      await syncQueue();
+      $("statusBar").className = "status-bar";
+      $("statusBar").textContent = "Queued regeneration (previous video kept in history).";
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Regenerate error: ${err.message}`;
+    }
+    return;
+  }
   if (!editingQueueId) return;
   const item = jobQueue.find((q) => q.id === editingQueueId);
   if (!item) { closeQueueEditDialog(); return; }
@@ -2714,19 +3121,7 @@ $("saveQueueEditBtn").onclick = async () => {
         upscale_scale: parseInt($("editQUpscaleScale").value, 10) || 2,
         upscale_mode: $("editQUpscaleMode").value || "fast",
       }
-    : {
-        prompt: $("editQPrompt").value.trim(),
-        negative_prompt: $("editQNegativePrompt").value.trim(),
-        size: $("editQSize").value,
-        steps: parseInt($("editQSteps").value, 10) || 50,
-        seconds: $("editQSeconds").value.trim() || "5",
-        seed: $("editQSeed").value.trim(),
-        cfg_scale: Math.min(20, Math.max(1, parseFloat($("editQCfgScale").value) || 1.0)),
-        active_blocks: Math.min(50, Math.max(3, parseInt($("editQActiveBlocks").value, 10) || 50)),
-        model: $("editQModel").value.trim() || "minimax-h3",
-        step_reuse: $("editQStepReuse").checked,
-        match_aspect: $("editQMatchAspect").checked,
-      };
+    : readGenModalPayload();
   if (item.tab !== "upscale" && !payload.prompt) {
     $("editQPrompt").focus();
     return;
@@ -2750,6 +3145,19 @@ $("saveQueueEditBtn").onclick = async () => {
 };
 
 syncQueue().then(scheduleQueueSync);
+
+(function initModelDefaults() {
+  const m = ($("modelName") ? $("modelName").value : "").trim().toLowerCase();
+  if (m.startsWith("ltx")) {
+    if ($("steps")) $("steps").value = "8";
+    if ($("seconds")) {
+      $("seconds").max = "30";
+      const lbl = document.querySelector('label[for="seconds"]');
+      if (lbl) lbl.textContent = "Duration (seconds: 1–30)";
+    }
+    if ($("cfgScale")) $("cfgScale").value = "1";
+  }
+})();
 
 $("runBtn").onclick = async () => {
   if (activeTab === "upscale") {
@@ -2791,10 +3199,13 @@ $("runBtn").onclick = async () => {
   const size = $("resolution").value;
   const steps = parseInt($("steps").value, 10);
   const isDev = size === "256x256";
-  const preset = isDev ? "dev" : (size === "1344x768" ? "exact-1344x768" : "exact");
+  const model = $("modelName").value.trim() || "minimax-h3";
+  const isLtx = model.toLowerCase().startsWith("ltx");
+  const preset = isDev
+    ? (isLtx ? "development-256" : "dev")
+    : (size === "1344x768" ? "exact-1344x768" : "exact");
   const seconds = $("seconds").value.trim() || "5";
   const seedStr = $("seed").value.trim();
-  const model = $("modelName").value.trim() || "minimax-h3";
   const firstFile = activeTab === "gen" ? ($("firstFrame").files[0] || null) : null;
   const lastFile = activeTab === "gen" ? ($("lastFrame").files[0] || null) : null;
   const editVideoFile = activeTab === "edit" ? ($("editVideo").files[0] || null) : null;
@@ -2837,12 +3248,31 @@ $("runBtn").onclick = async () => {
   const cfgScale = Math.min(20, Math.max(1, parseFloat($("cfgScale").value) || 1.0));
   const negativePrompt = $("negativePrompt").value.trim();
 
+  const vaeFp32 = $("vaeFp32") ? $("vaeFp32").checked : false;
+  const refTokenUpscale = $("refTokenUpscale") ? $("refTokenUpscale").checked : true;
+  const noTeacache = $("noTeacache") ? $("noTeacache").checked : false;
+  const denseAttention = $("denseAttention") ? $("denseAttention").checked : false;
+  const hfDetailBoost = Math.min(2.0, Math.max(0.0, parseFloat($("hfDetailBoost") ? $("hfDetailBoost").value : "0") || 0));
+  const faceRefine = $("faceRefine") ? $("faceRefine").checked : false;
+  const faceRefineDenoise = Math.min(0.95, Math.max(0.05, parseFloat($("faceRefineDenoise") ? $("faceRefineDenoise").value : "0.35") || 0.35));
+  const faceRefineSteps = Math.min(32, Math.max(2, parseInt($("faceRefineSteps") ? $("faceRefineSteps").value : "8", 10) || 8));
+
   const gufoOpts = {
     preset,
     steps,
     lock_resolution: !matchAspect,
-    step_reuse: stepReuse
+    step_reuse: stepReuse,
+    vae_fp32: vaeFp32,
+    ref_token_upscale: refTokenUpscale
   };
+  if (noTeacache) gufoOpts.disable_teacache = true;
+  if (denseAttention) gufoOpts.dense_attention = true;
+  if (hfDetailBoost > 0.0) gufoOpts.hf_detail_boost = hfDetailBoost;
+  if (faceRefine) {
+    gufoOpts.face_refine = true;
+    gufoOpts.face_refine_denoise = faceRefineDenoise;
+    gufoOpts.face_refine_steps = faceRefineSteps;
+  }
   if (cfgScale > 1.0) gufoOpts.cfg_scale = cfgScale;
   if (activeBlocks < 50 && !(stepReuse && activeBlocks === 45)) {
     gufoOpts.active_blocks = activeBlocks;
@@ -2853,6 +3283,9 @@ $("runBtn").onclick = async () => {
   if (isDev) gufoOpts.output_format = "ppm";
   if (seedStr) gufoOpts.seed = parseInt(seedStr, 10);
 
+  const chainLastFrame = Boolean(activeTab === "gen" && !firstFile && $("chainPrevLastFrame") && $("chainPrevLastFrame").checked);
+  const postUpscaleTarget = $("genUpscaleTarget") ? $("genUpscaleTarget").value : "none";
+  const postUpscaleMode = $("genUpscaleMode") ? $("genUpscaleMode").value : "quality";
   const loras = selectedLoras();
   try {
     let resp;
@@ -2867,6 +3300,11 @@ $("runBtn").onclick = async () => {
       form.append("steps", String(steps));
       form.append("step_reuse", stepReuse ? "1" : "0");
       form.append("gufo", JSON.stringify(gufoOpts));
+      if (chainLastFrame) form.append("chain_last_frame", "1");
+      if (postUpscaleTarget && postUpscaleTarget !== "none") {
+        form.append("post_upscale_target", postUpscaleTarget);
+        form.append("post_upscale_mode", postUpscaleMode);
+      }
       if (loras !== null) form.append("loras", JSON.stringify(loras));
       if (firstFile) form.append("first_frame", firstFile);
       if (lastFile) form.append("last_frame", lastFile);
@@ -2884,6 +3322,11 @@ $("runBtn").onclick = async () => {
         step_reuse: stepReuse,
         gufo: gufoOpts,
       };
+      if (chainLastFrame) payload.chain_last_frame = true;
+      if (postUpscaleTarget && postUpscaleTarget !== "none") {
+        payload.post_upscale_target = postUpscaleTarget;
+        payload.post_upscale_mode = postUpscaleMode;
+      }
       if (negativePrompt) payload.negative_prompt = negativePrompt;
       if (loras !== null) payload.loras = loras;
       resp = await fetch("/api/queue", {
@@ -4067,6 +4510,8 @@ _QUEUE_LAST_ERROR = False
 _QUEUE_SEQ = 1
 _RESULTS_SEQ = 1
 _QUEUE_WORKER_STARTED = False
+_QUEUE_ACTIVE = False
+_PAUSE_AFTER_CURRENT = False
 _TERMINAL_LOG_LOCK = threading.Lock()
 _TERMINAL_LOGS: deque[str] = deque(maxlen=500)
 
@@ -4077,6 +4522,35 @@ def _state_file_path() -> str:
     )
 
 
+def _state_db_path() -> str:
+    explicit = os.environ.get("GUFO_VIDEO_WEBUI_DB_PATH")
+    if explicit:
+        return explicit
+    state_json = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+    if state_json:
+        base, _ = os.path.splitext(state_json)
+        return f"{base}.db"
+    return os.path.join(os.path.expanduser("~"), ".cache", "gufo", "video_webui_state.db")
+
+
+def _open_state_db() -> sqlite3.Connection:
+    db_path = _state_db_path()
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS queue_items (pos INTEGER NOT NULL, id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS completed_results (pos INTEGER NOT NULL, id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+    )
+    return conn
+
+
 def _results_cache_dir() -> str:
     return os.path.join(os.path.dirname(_state_file_path()), "video_webui_results")
 
@@ -4085,60 +4559,291 @@ def _queue_files_dir() -> str:
     return os.path.join(os.path.dirname(_state_file_path()), "video_webui_queue_files")
 
 
-def _save_persistent_state_locked() -> None:
-    path = _state_file_path()
+def _results_files_dir() -> str:
+    return os.path.join(os.path.dirname(_state_file_path()), "video_webui_result_files")
+
+
+def _cleanup_result_artifacts(res: dict) -> None:
+    cp = str(res.get("cached_path", "") or "")
+    if cp and os.path.isfile(cp):
+        try:
+            os.remove(cp)
+        except OSError:
+            pass
+    res_id = str(res.get("id", "") or "")
+    if res_id:
+        rf_dir = os.path.join(_results_files_dir(), res_id)
+        if os.path.isdir(rf_dir):
+            shutil.rmtree(rf_dir, ignore_errors=True)
+
+
+def _resolve_result_mp4_path(res: dict | None, save_dir: str = "") -> str:
+    if not res:
+        return ""
+    cached_path = str(res.get("cached_path", "") or "")
+    if cached_path and os.path.isfile(cached_path):
+        return cached_path
+    job_id = str(((res.get("job") or {}).get("id", "")) or "")
+    if job_id:
+        safe_jid = re.sub(r"[^A-Za-z0-9_.-]", "_", job_id)
+        for base_dir in (_results_cache_dir(), save_dir):
+            if base_dir:
+                cand = os.path.join(base_dir, f"{safe_jid}.mp4")
+                if os.path.isfile(cand):
+                    return cand
+    return ""
+
+
+def _find_ffmpeg_binary() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    if os.name == "nt":
+        winget_link = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Microsoft",
+            "WinGet",
+            "Links",
+            "ffmpeg.exe",
+        )
+        if winget_link and os.path.isfile(winget_link):
+            return winget_link
+    return ""
+
+
+def _extract_last_frame_png(video_path: str) -> bytes:
+    if not video_path or not os.path.isfile(video_path):
+        raise FileNotFoundError("Source video file not found.")
+
+    cv2_err = ""
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        payload = {
-            "queue_seq": _QUEUE_SEQ,
-            "results_seq": _RESULTS_SEQ,
-            "last_message": _QUEUE_LAST_MESSAGE,
-            "last_error": _QUEUE_LAST_ERROR,
-            "queue": _SHARED_QUEUE,
-            "results": _SHARED_RESULTS,
+        import cv2  # type: ignore
+
+        def _read_tail_with_cv2(seek_start: int | None) -> object | None:
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                cap.release()
+                return None
+            try:
+                if seek_start is not None and seek_start > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(seek_start))
+                last_bgr = None
+                while True:
+                    ret, frame = cap.read()
+                    if not ret or frame is None:
+                        break
+                    last_bgr = frame
+                return last_bgr
+            finally:
+                cap.release()
+
+        cap_probe = cv2.VideoCapture(video_path)
+        frame_count = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if cap_probe.isOpened() else 0
+        cap_probe.release()
+
+        last_bgr = None
+        if frame_count > 12:
+            last_bgr = _read_tail_with_cv2(frame_count - 12)
+        if last_bgr is None:
+            last_bgr = _read_tail_with_cv2(None)
+        if last_bgr is not None:
+            ok, buf = cv2.imencode(".png", last_bgr)
+            if ok:
+                return bytes(buf)
+        cv2_err = "OpenCV could not decode any video frames."
+    except Exception as exc:
+        cv2_err = str(exc)
+
+    ffmpeg_bin = _find_ffmpeg_binary()
+    if ffmpeg_bin:
+        for extra in (["-sseof", "-3"], []):
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                *extra,
+                "-i",
+                video_path,
+                "-update",
+                "1",
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=30)
+            if proc.returncode == 0 and proc.stdout.startswith(b"\x89PNG"):
+                return proc.stdout
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Failed to extract last frame via ffmpeg ({stderr or cv2_err}).")
+
+    raise RuntimeError(f"Failed to extract last frame: {cv2_err or 'neither cv2 nor ffmpeg could decode video.'}")
+
+
+def _attach_first_frame_bytes_to_item(item: dict, png_bytes: bytes, filename: str = "chained_first_frame.png") -> None:
+    temp_dir = item.get("temp_dir") or ""
+    if not temp_dir:
+        os.makedirs(_queue_files_dir(), exist_ok=True)
+        temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+        os.makedirs(temp_dir, exist_ok=True)
+        item["temp_dir"] = temp_dir
+    else:
+        os.makedirs(temp_dir, exist_ok=True)
+
+    safe_fn = os.path.basename(filename) or "chained_first_frame.png"
+    dest_path = os.path.join(temp_dir, f"ff_{safe_fn}")
+    with open(dest_path, "wb") as f:
+        f.write(png_bytes)
+
+    if item.get("payload_type") != "multipart":
+        jp = dict(item.get("json_payload") or {})
+        fields: dict[str, str] = {
+            "model": str(jp.get("model", "minimax-h3") or "minimax-h3"),
+            "prompt": str(jp.get("prompt", item.get("prompt", "")) or item.get("prompt", "")),
+            "size": str(jp.get("size", item.get("size", "1024x576")) or item.get("size", "1024x576")),
+            "seconds": str(jp.get("seconds", item.get("seconds", "5")) or item.get("seconds", "5")),
+            "gufo": json.dumps(jp.get("gufo") or {}),
         }
-        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp_path, path)
+        if jp.get("negative_prompt"):
+            fields["negative_prompt"] = str(jp["negative_prompt"])
+        if "loras" in jp:
+            fields["loras"] = json.dumps(jp["loras"])
+        item["payload_type"] = "multipart"
+        item["form_fields"] = fields
+        item["json_payload"] = {}
+        item["files"] = []
+
+    kept_files = [tuple(f) for f in (item.get("files") or []) if f[0] != "first_frame"]
+    kept_files.append(("first_frame", safe_fn, dest_path))
+    item["files"] = kept_files
+
+
+def _public_result_entry(res: dict) -> dict:
+    out = {k: v for k, v in res.items() if k != "files"}
+    attached = []
+    for entry in res.get("files") or []:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+            field, name, path = str(entry[0]), str(entry[1]), str(entry[2])
+            if path and os.path.isfile(path):
+                attached.append({"field": field, "name": name})
+    out["attached_files"] = attached
+    return out
+
+
+def _save_persistent_state_locked() -> None:
+    try:
+        conn = _open_state_db()
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [
+                        ("queue_seq", str(_QUEUE_SEQ)),
+                        ("results_seq", str(_RESULTS_SEQ)),
+                        ("last_message", str(_QUEUE_LAST_MESSAGE)),
+                        ("last_error", "1" if _QUEUE_LAST_ERROR else "0"),
+                    ],
+                )
+                conn.execute("DELETE FROM queue_items")
+                conn.executemany(
+                    "INSERT INTO queue_items (pos, id, payload_json) VALUES (?, ?, ?)",
+                    [
+                        (idx, str(item.get("id") or f"q_{idx}"), json.dumps(item))
+                        for idx, item in enumerate(_SHARED_QUEUE)
+                        if isinstance(item, dict)
+                    ],
+                )
+                conn.execute("DELETE FROM completed_results")
+                conn.executemany(
+                    "INSERT INTO completed_results (pos, id, payload_json) VALUES (?, ?, ?)",
+                    [
+                        (idx, str(res.get("id") or f"res_{idx}"), json.dumps(res))
+                        for idx, res in enumerate(_SHARED_RESULTS)
+                        if isinstance(res, dict)
+                    ],
+                )
+        finally:
+            conn.close()
     except Exception:
         pass
 
 
 def _load_persistent_state() -> None:
     global _QUEUE_SEQ, _RESULTS_SEQ, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
-    path = _state_file_path()
-    if not os.path.isfile(path):
-        return
+    global _QUEUE_ACTIVE, _PAUSE_AFTER_CURRENT
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_ACTIVE = False
+        _PAUSE_AFTER_CURRENT = False
+
+    meta: dict[str, str] = {}
+    loaded_q: list[dict] = []
+    loaded_res: list[dict] = []
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        conn = _open_state_db()
+        try:
+            for k, v in conn.execute("SELECT key, value FROM meta"):
+                meta[str(k)] = str(v)
+            for (raw,) in conn.execute("SELECT payload_json FROM queue_items ORDER BY pos ASC"):
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "id" in obj:
+                        loaded_q.append(obj)
+                except Exception:
+                    pass
+            for (raw,) in conn.execute("SELECT payload_json FROM completed_results ORDER BY pos ASC"):
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "id" in obj:
+                        loaded_res.append(obj)
+                except Exception:
+                    pass
+        finally:
+            conn.close()
     except Exception:
         return
-    if not isinstance(data, dict):
-        return
+
+    migrated_from_json = False
+    if not loaded_q and not loaded_res:
+        json_path = _state_file_path()
+        if os.path.isfile(json_path):
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    meta.setdefault("queue_seq", str(data.get("queue_seq", 1) or 1))
+                    meta.setdefault("results_seq", str(data.get("results_seq", 1) or 1))
+                    meta.setdefault("last_message", str(data.get("last_message", "") or ""))
+                    meta.setdefault("last_error", "1" if data.get("last_error") else "0")
+                    if isinstance(data.get("queue"), list):
+                        loaded_q = [q for q in data["queue"] if isinstance(q, dict) and "id" in q]
+                    if isinstance(data.get("results"), list):
+                        loaded_res = [r for r in data["results"] if isinstance(r, dict) and "id" in r]
+                    migrated_from_json = bool(loaded_q or loaded_res)
+            except Exception:
+                pass
+
     with _SHARED_QUEUE_LOCK:
-        _QUEUE_SEQ = max(_QUEUE_SEQ, int(data.get("queue_seq", 1) or 1))
-        _RESULTS_SEQ = max(_RESULTS_SEQ, int(data.get("results_seq", 1) or 1))
-        _QUEUE_LAST_MESSAGE = str(data.get("last_message", "") or "")
-        _QUEUE_LAST_ERROR = bool(data.get("last_error", False))
-        loaded_q = data.get("queue")
-        if isinstance(loaded_q, list):
-            restored_q = []
-            for item in loaded_q:
-                if not isinstance(item, dict) or "id" not in item:
-                    continue
-                if item.get("status") in ("running", "paused"):
-                    item["status"] = "queued"
-                    item["progress"] = 0
-                    item["backend_job_id"] = ""
-                    item["status_text"] = "Queued (restored)"
-                item["cancelled"] = False
-                restored_q.append(item)
-            _SHARED_QUEUE[:] = restored_q
-        loaded_res = data.get("results")
-        if isinstance(loaded_res, list):
-            _SHARED_RESULTS[:] = [r for r in loaded_res if isinstance(r, dict) and "id" in r]
+        _QUEUE_SEQ = max(_QUEUE_SEQ, int(meta.get("queue_seq", "1") or 1))
+        _RESULTS_SEQ = max(_RESULTS_SEQ, int(meta.get("results_seq", "1") or 1))
+        _QUEUE_LAST_MESSAGE = str(meta.get("last_message", "") or "")
+        _QUEUE_LAST_ERROR = meta.get("last_error", "0") == "1"
+        restored_q = []
+        for item in loaded_q:
+            if item.get("status") in ("running", "paused"):
+                item["status"] = "queued"
+                item["progress"] = 0
+                item["backend_job_id"] = ""
+                item["status_text"] = "Queued (restored)"
+            item["cancelled"] = False
+            restored_q.append(item)
+        _SHARED_QUEUE[:] = restored_q
+        _SHARED_RESULTS[:] = loaded_res
+        if migrated_from_json:
+            _save_persistent_state_locked()
 
 
 def _log_line(msg: str) -> None:
@@ -4193,6 +4898,18 @@ def _public_queue_item(item: dict) -> dict:
         "cfg_scale": gufo_opts.get("cfg_scale", 1.0),
         "active_blocks": gufo_opts.get("active_blocks", 50),
         "match_aspect": not gufo_opts.get("lock_resolution", True),
+        "vae_fp32": bool(gufo_opts.get("vae_fp32", False)),
+        "ref_token_upscale": bool(gufo_opts.get("ref_token_upscale", True)),
+        "disable_teacache": bool(gufo_opts.get("disable_teacache", False)),
+        "dense_attention": bool(gufo_opts.get("dense_attention", False)),
+        "hf_detail_boost": float(gufo_opts.get("hf_detail_boost", 0.0) or 0.0),
+        "face_refine": bool(gufo_opts.get("face_refine", False)),
+        "face_refine_denoise": float(gufo_opts.get("face_refine_denoise", 0.35) or 0.35),
+        "face_refine_steps": int(gufo_opts.get("face_refine_steps", 4) or 4),
+        "chain_last_frame": bool(item.get("chain_last_frame", False)),
+        "chain_after_queue_id": str(item.get("chain_after_queue_id", "") or ""),
+        "post_upscale_target": str(item.get("post_upscale_target", "none") or "none"),
+        "post_upscale_mode": str(item.get("post_upscale_mode", "quality") or "quality"),
         "upscale_scale": item.get("upscale_scale", 2),
         "upscale_mode": item.get("upscale_mode", "fast"),
         "status": item["status"],
@@ -4202,6 +4919,183 @@ def _public_queue_item(item: dict) -> dict:
         "backend_job_id": item.get("backend_job_id", ""),
         "error": item.get("error", ""),
     }
+
+
+def _extract_item_loras(item: dict) -> object | None:
+    if item.get("payload_type") == "multipart":
+        raw = (item.get("form_fields") or {}).get("loras")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                return json.loads(raw)
+            except Exception:
+                return None
+        return None
+    jp = item.get("json_payload") or {}
+    return jp.get("loras") if "loras" in jp else None
+
+
+def _build_result_params(item: dict) -> dict:
+    pub = _public_queue_item(item)
+    params = {
+        "prompt": pub["prompt"],
+        "negative_prompt": pub["negative_prompt"],
+        "model": pub["model"],
+        "size": pub["size"],
+        "seconds": pub["seconds"],
+        "steps": pub["steps"],
+        "step_reuse": pub["step_reuse"],
+        "seed": pub["seed"],
+        "cfg_scale": pub["cfg_scale"],
+        "active_blocks": pub["active_blocks"],
+        "match_aspect": pub["match_aspect"],
+        "vae_fp32": pub["vae_fp32"],
+        "ref_token_upscale": pub["ref_token_upscale"],
+        "disable_teacache": pub["disable_teacache"],
+        "dense_attention": pub["dense_attention"],
+        "hf_detail_boost": pub["hf_detail_boost"],
+        "face_refine": pub["face_refine"],
+        "face_refine_denoise": pub["face_refine_denoise"],
+        "face_refine_steps": pub["face_refine_steps"],
+        "post_upscale_target": pub["post_upscale_target"],
+        "post_upscale_mode": pub["post_upscale_mode"],
+    }
+    loras = _extract_item_loras(item)
+    if loras is not None:
+        params["loras"] = loras
+    return params
+
+
+def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tuple[bool, str, dict]:
+    prompt = str(updates.get("prompt", defaults.get("prompt", "")) or "").strip()
+    if not prompt:
+        return False, "Prompt cannot be empty.", {}
+    neg = str(updates.get("negative_prompt", defaults.get("negative_prompt", "")) or "").strip()
+    size = str(updates.get("size", defaults.get("size", "1024x576")) or "1024x576")
+    try:
+        steps = int(updates.get("steps", defaults.get("steps", 50)) or 50)
+    except (TypeError, ValueError):
+        return False, "Steps must be a valid integer.", {}
+    steps = max(1, min(200, steps))
+    seconds = str(updates.get("seconds", defaults.get("seconds", "5")) or "5").strip()
+    model = str(updates.get("model", defaults.get("model", "minimax-h3")) or "minimax-h3").strip()
+    step_reuse = bool(updates.get("step_reuse", defaults.get("step_reuse", False)))
+    match_aspect = bool(updates.get("match_aspect", defaults.get("match_aspect", False)))
+    cfg_scale = min(20.0, max(1.0, float(updates.get("cfg_scale", defaults.get("cfg_scale", 1.0)) or 1.0)))
+    active_blocks = min(50, max(3, int(updates.get("active_blocks", defaults.get("active_blocks", 50)) or 50)))
+    seed_val = updates.get("seed", defaults.get("seed", ""))
+    seed_raw = "" if seed_val is None else str(seed_val).strip()
+
+    vae_fp32 = bool(updates.get("vae_fp32", base_gufo.get("vae_fp32", False)))
+    ref_token_upscale = bool(updates.get("ref_token_upscale", base_gufo.get("ref_token_upscale", True)))
+    disable_teacache = bool(updates.get("disable_teacache", base_gufo.get("disable_teacache", False)))
+    dense_attention = bool(updates.get("dense_attention", base_gufo.get("dense_attention", False)))
+    hf_detail_boost = min(2.0, max(0.0, float(updates.get("hf_detail_boost", base_gufo.get("hf_detail_boost", 0.0)) or 0.0)))
+    face_refine = bool(updates.get("face_refine", base_gufo.get("face_refine", False)))
+    face_refine_denoise = min(0.95, max(0.05, float(updates.get("face_refine_denoise", base_gufo.get("face_refine_denoise", 0.35)) or 0.35)))
+    face_refine_steps = min(32, max(2, int(updates.get("face_refine_steps", base_gufo.get("face_refine_steps", 4)) or 4)))
+
+    is_dev = size == "256x256"
+    is_ltx = model.lower().startswith("ltx")
+    preset = ("development-256" if is_ltx else "dev") if is_dev else ("exact-1344x768" if size == "1344x768" else "exact")
+    gufo_opts = dict(base_gufo)
+    gufo_opts["preset"] = preset
+    gufo_opts["steps"] = steps
+    gufo_opts["lock_resolution"] = not match_aspect
+    gufo_opts["step_reuse"] = step_reuse
+    gufo_opts["vae_fp32"] = vae_fp32
+    gufo_opts["ref_token_upscale"] = ref_token_upscale
+    if disable_teacache:
+        gufo_opts["disable_teacache"] = True
+    else:
+        gufo_opts.pop("disable_teacache", None)
+    if dense_attention:
+        gufo_opts["dense_attention"] = True
+    else:
+        gufo_opts.pop("dense_attention", None)
+    if hf_detail_boost > 0.0:
+        gufo_opts["hf_detail_boost"] = hf_detail_boost
+    else:
+        gufo_opts.pop("hf_detail_boost", None)
+    if face_refine:
+        gufo_opts["face_refine"] = True
+        gufo_opts["face_refine_denoise"] = face_refine_denoise
+        gufo_opts["face_refine_steps"] = face_refine_steps
+    else:
+        gufo_opts.pop("face_refine", None)
+        gufo_opts.pop("face_refine_denoise", None)
+        gufo_opts.pop("face_refine_steps", None)
+    if cfg_scale > 1.0:
+        gufo_opts["cfg_scale"] = cfg_scale
+    else:
+        gufo_opts.pop("cfg_scale", None)
+    if active_blocks < 50 and not (step_reuse and active_blocks == 45):
+        gufo_opts["active_blocks"] = active_blocks
+    else:
+        gufo_opts.pop("active_blocks", None)
+    if is_dev:
+        gufo_opts["output_format"] = "ppm"
+    else:
+        gufo_opts.pop("output_format", None)
+    if seed_raw:
+        try:
+            gufo_opts["seed"] = int(seed_raw)
+        except ValueError:
+            return False, "Seed must be a valid integer.", {}
+    else:
+        gufo_opts.pop("seed", None)
+
+    return True, "", {
+        "prompt": prompt,
+        "negative_prompt": neg,
+        "size": size,
+        "steps": steps,
+        "seconds": seconds,
+        "model": model,
+        "step_reuse": step_reuse,
+        "gufo": gufo_opts,
+    }
+
+
+def _apply_gen_params_to_item(item: dict, normalized: dict) -> None:
+    prompt = normalized["prompt"]
+    neg = normalized["negative_prompt"]
+    size = normalized["size"]
+    steps = normalized["steps"]
+    seconds = normalized["seconds"]
+    model = normalized["model"]
+    gufo_opts = normalized["gufo"]
+
+    item["prompt"] = prompt
+    item["size"] = size
+    item["steps"] = str(steps)
+    item["seconds"] = seconds
+    item["step_reuse"] = normalized["step_reuse"]
+
+    if item.get("payload_type") == "multipart":
+        fields = item.setdefault("form_fields", {})
+        fields["model"] = model
+        fields["prompt"] = prompt
+        fields["size"] = size
+        fields["seconds"] = seconds
+        fields["gufo"] = json.dumps(gufo_opts)
+        if neg:
+            fields["negative_prompt"] = neg
+        else:
+            fields.pop("negative_prompt", None)
+    else:
+        jp = item.setdefault("json_payload", {})
+        jp["model"] = model
+        jp["prompt"] = prompt
+        jp["size"] = size
+        try:
+            jp["seconds"] = float(seconds)
+        except ValueError:
+            jp["seconds"] = 5.0
+        jp["gufo"] = gufo_opts
+        if neg:
+            jp["negative_prompt"] = neg
+        else:
+            jp.pop("negative_prompt", None)
 
 
 def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
@@ -4232,75 +5126,11 @@ def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
             _save_persistent_state_locked()
             return True, ""
 
-        prompt = str(updates.get("prompt", item["prompt"]) or "").strip()
-        if not prompt:
-            return False, "Prompt cannot be empty."
-        neg = str(updates.get("negative_prompt", "") or "").strip()
-        size = str(updates.get("size", item["size"]) or item["size"])
-        steps = int(updates.get("steps", item["steps"]) or 50)
-        seconds = str(updates.get("seconds", item["seconds"]) or "5").strip()
-        model = str(updates.get("model", "minimax-h3") or "minimax-h3").strip()
-        step_reuse = bool(updates.get("step_reuse", item["step_reuse"]))
-        match_aspect = bool(updates.get("match_aspect", False))
-        cfg_scale = min(20.0, max(1.0, float(updates.get("cfg_scale", 1.0) or 1.0)))
-        active_blocks = min(50, max(3, int(updates.get("active_blocks", 50) or 50)))
-        seed_raw = str(updates.get("seed", "") or "").strip()
-
-        is_dev = size == "256x256"
-        preset = "dev" if is_dev else ("exact-1344x768" if size == "1344x768" else "exact")
-        gufo_opts = _extract_gufo_opts(item)
-        gufo_opts["preset"] = preset
-        gufo_opts["steps"] = steps
-        gufo_opts["lock_resolution"] = not match_aspect
-        gufo_opts["step_reuse"] = step_reuse
-        if cfg_scale > 1.0:
-            gufo_opts["cfg_scale"] = cfg_scale
-        else:
-            gufo_opts.pop("cfg_scale", None)
-        if active_blocks < 50 and not (step_reuse and active_blocks == 45):
-            gufo_opts["active_blocks"] = active_blocks
-        else:
-            gufo_opts.pop("active_blocks", None)
-        if is_dev:
-            gufo_opts["output_format"] = "ppm"
-        else:
-            gufo_opts.pop("output_format", None)
-        if seed_raw:
-            gufo_opts["seed"] = int(seed_raw)
-        else:
-            gufo_opts.pop("seed", None)
-
-        item["prompt"] = prompt
-        item["size"] = size
-        item["steps"] = str(steps)
-        item["seconds"] = seconds
-        item["step_reuse"] = step_reuse
-
-        if item.get("payload_type") == "multipart":
-            fields = item.setdefault("form_fields", {})
-            fields["model"] = model
-            fields["prompt"] = prompt
-            fields["size"] = size
-            fields["seconds"] = seconds
-            fields["gufo"] = json.dumps(gufo_opts)
-            if neg:
-                fields["negative_prompt"] = neg
-            else:
-                fields.pop("negative_prompt", None)
-        else:
-            jp = item.setdefault("json_payload", {})
-            jp["model"] = model
-            jp["prompt"] = prompt
-            jp["size"] = size
-            try:
-                jp["seconds"] = float(seconds)
-            except ValueError:
-                jp["seconds"] = 5.0
-            jp["gufo"] = gufo_opts
-            if neg:
-                jp["negative_prompt"] = neg
-            else:
-                jp.pop("negative_prompt", None)
+        pub = _public_queue_item(item)
+        ok, err, normalized = _normalize_gen_params(updates, _extract_gufo_opts(item), pub)
+        if not ok:
+            return False, err
+        _apply_gen_params_to_item(item, normalized)
         _save_persistent_state_locked()
         return True, ""
 
@@ -4309,10 +5139,40 @@ def _public_queue_snapshot() -> dict:
     with _SHARED_QUEUE_LOCK:
         return {
             "queue": [_public_queue_item(item) for item in _SHARED_QUEUE],
-            "results": list(_SHARED_RESULTS),
+            "results": [_public_result_entry(r) for r in _SHARED_RESULTS],
             "last_message": _QUEUE_LAST_MESSAGE,
             "last_error": _QUEUE_LAST_ERROR,
+            "queue_active": _QUEUE_ACTIVE,
+            "pause_after_current": _PAUSE_AFTER_CURRENT,
         }
+
+
+def _start_queue() -> dict:
+    global _QUEUE_ACTIVE, _PAUSE_AFTER_CURRENT, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_ACTIVE = True
+        _PAUSE_AFTER_CURRENT = False
+        _QUEUE_LAST_MESSAGE = "Queue started."
+        _QUEUE_LAST_ERROR = False
+        _QUEUE_COND.notify_all()
+    return _public_queue_snapshot()
+
+
+def _toggle_pause_after_current(enabled: bool | None = None) -> dict:
+    global _PAUSE_AFTER_CURRENT
+    with _SHARED_QUEUE_LOCK:
+        _PAUSE_AFTER_CURRENT = (not _PAUSE_AFTER_CURRENT) if enabled is None else bool(enabled)
+        _QUEUE_COND.notify_all()
+    return _public_queue_snapshot()
+
+
+def _stop_queue() -> dict:
+    global _QUEUE_ACTIVE, _PAUSE_AFTER_CURRENT
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_ACTIVE = False
+        _PAUSE_AFTER_CURRENT = False
+        _QUEUE_COND.notify_all()
+    return _public_queue_snapshot()
 
 
 def _move_queue_item(item_id: str, direction: str) -> bool:
@@ -4468,6 +5328,7 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
                         pass
                 res_entry = {
                     "id": res_id,
+                    "source_queue_id": item["id"],
                     "job": {
                         "id": sj["id"],
                         "upscale_task_id": sj["id"],
@@ -4535,6 +5396,49 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
             with _SHARED_QUEUE_LOCK:
                 item["status_text"] = "Waiting for video backend to be ready..."
             time.sleep(1.0)
+
+        if item.get("chain_last_frame"):
+            with _SHARED_QUEUE_LOCK:
+                after_qid = str(item.get("chain_after_queue_id", "") or "")
+                target_res = None
+                if after_qid:
+                    target_res = next(
+                        (r for r in reversed(_SHARED_RESULTS) if r.get("source_queue_id") == after_qid),
+                        None,
+                    )
+                    if not target_res:
+                        raise RuntimeError(
+                            f"Previous queued job ({after_qid}) did not produce a completed video for last-frame chaining."
+                        )
+                else:
+                    target_res = next(
+                        (r for r in reversed(_SHARED_RESULTS) if _resolve_result_mp4_path(r)),
+                        None,
+                    )
+                    if not target_res:
+                        raise RuntimeError("No completed video available to extract last frame from.")
+                mp4_path = _resolve_result_mp4_path(target_res)
+                if not mp4_path:
+                    raise RuntimeError(
+                        f"Completed video ({target_res.get('id', '?')}) has no local MP4 file for last-frame extraction."
+                    )
+                item["status_text"] = f"Extracting last frame from {target_res.get('id', 'previous video')}..."
+
+            png_bytes = _extract_last_frame_png(mp4_path)
+            with _SHARED_QUEUE_LOCK:
+                if item.get("cancelled"):
+                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                    _cleanup_queue_item_files(item)
+                    _QUEUE_LAST_MESSAGE = "Job cancelled."
+                    _QUEUE_LAST_ERROR = False
+                    _save_persistent_state_locked()
+                    return
+                _attach_first_frame_bytes_to_item(
+                    item,
+                    png_bytes,
+                    f"{target_res.get('id', 'prev')}_last_frame.png",
+                )
+                _log_line(f"Queue {item['id']}: attached last frame from {target_res.get('id', '?')} as first_frame")
 
         submit_url = f"{backend_url.rstrip('/')}/v1/videos"
         if item["payload_type"] == "multipart":
@@ -4635,13 +5539,78 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                         job_out["content_url"] = f"/api/results/{res_id}/content"
                     except Exception:
                         pass
+
+                post_target = str(item.get("post_upscale_target", "none") or "none").lower()
+                post_mode = str(item.get("post_upscale_mode", "quality") or "quality").lower()
+                if post_target in ("720p", "1080p", "1440p") and cached_path and os.path.isfile(cached_path):
+                    target_h = {"720p": 720, "1080p": 1080, "1440p": 1440}[post_target]
+                    with _SHARED_QUEUE_LOCK:
+                        item["status_text"] = f"Upscaling output to {post_target} ({post_mode})..."
+                    up_task_id = f"postup_{uuid.uuid4().hex[:12]}"
+                    with _UPSCALE_TASKS_LOCK:
+                        _UPSCALE_TASKS[up_task_id] = {
+                            "id": up_task_id,
+                            "status": "queued",
+                            "progress": 0,
+                            "frame": 0,
+                            "total_frames": 0,
+                            "scale": 2 if target_h <= 1080 else 3,
+                            "mode": post_mode,
+                            "backend": post_mode,
+                            "in_width": 0,
+                            "in_height": 0,
+                            "out_width": 0,
+                            "out_height": 0,
+                            "duration_sec": 0.0,
+                            "output_path": "",
+                            "output_url": "",
+                            "error": "",
+                            "cancelled": False,
+                        }
+                    _run_video_upscale_task(
+                        up_task_id,
+                        cached_path,
+                        2 if target_h <= 1080 else 3,
+                        post_mode,
+                        target_height=target_h,
+                    )
+                    with _UPSCALE_TASKS_LOCK:
+                        up_res = dict(_UPSCALE_TASKS.get(up_task_id) or {})
+                    if up_res.get("status") == "completed" and up_res.get("output_path") and os.path.isfile(up_res["output_path"]):
+                        shutil.copy2(up_res["output_path"], cached_path)
+                        if up_res.get("out_width") and up_res.get("out_height"):
+                            job_out["size"] = f"{up_res['out_width']}x{up_res['out_height']}"
+                        preset_str = f"{preset_str} / {post_target} ({post_mode})"
+                    elif up_res.get("error"):
+                        _log_line(f"Queue {item['id']}: post-gen upscale warning: {up_res['error']}")
                 res_entry = {
                     "id": res_id,
+                    "source_queue_id": item["id"],
                     "job": job_out,
                     "prompt": item["prompt"],
                     "preset": preset_str,
                     "cached_path": cached_path,
+                    "params": _build_result_params(item),
+                    "files": [],
                 }
+                if item.get("files"):
+                    rf_dir = os.path.join(_results_files_dir(), res_id)
+                    persisted_files: list[list[str]] = []
+                    for idx, file_entry in enumerate(item.get("files") or []):
+                        if not isinstance(file_entry, (list, tuple)) or len(file_entry) < 3:
+                            continue
+                        field, orig_name, src_path = str(file_entry[0]), str(file_entry[1]), str(file_entry[2])
+                        if not src_path or not os.path.isfile(src_path):
+                            continue
+                        try:
+                            os.makedirs(rf_dir, exist_ok=True)
+                            safe_name = os.path.basename(orig_name) or f"{field}.bin"
+                            dest_path = os.path.join(rf_dir, f"{idx}_{safe_name}")
+                            shutil.copy2(src_path, dest_path)
+                            persisted_files.append([field, orig_name, dest_path])
+                        except OSError:
+                            pass
+                    res_entry["files"] = persisted_files
                 with _SHARED_QUEUE_LOCK:
                     _RESULTS_SEQ += 1
                     _SHARED_RESULTS.append(res_entry)
@@ -4683,11 +5652,16 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
 
 
 def _queue_worker_loop(backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
+    global _QUEUE_ACTIVE, _PAUSE_AFTER_CURRENT, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
     while True:
         with _SHARED_QUEUE_LOCK:
             while True:
                 has_paused = any(q["status"] == "paused" for q in _SHARED_QUEUE)
-                next_item = None if has_paused else next((q for q in _SHARED_QUEUE if q["status"] == "queued"), None)
+                next_item = (
+                    next((q for q in _SHARED_QUEUE if q["status"] == "queued"), None)
+                    if (_QUEUE_ACTIVE and not has_paused)
+                    else None
+                )
                 if next_item is not None:
                     next_item["status"] = "running"
                     next_item["error"] = ""
@@ -4697,10 +5671,22 @@ def _queue_worker_loop(backend_url: str, vlm_manager: ManagedVlmServer | None) -
                     break
                 _QUEUE_COND.wait(timeout=1.0)
 
-        if next_item["tab"] == "upscale":
-            _run_upscale_queue_item(next_item, backend_url)
-        else:
-            _run_generation_queue_item(next_item, backend_url, vlm_manager)
+        try:
+            if next_item["tab"] == "upscale":
+                _run_upscale_queue_item(next_item, backend_url)
+            else:
+                _run_generation_queue_item(next_item, backend_url, vlm_manager)
+        finally:
+            with _SHARED_QUEUE_LOCK:
+                if _PAUSE_AFTER_CURRENT:
+                    _QUEUE_ACTIVE = False
+                    _PAUSE_AFTER_CURRENT = False
+                    if not _QUEUE_LAST_ERROR:
+                        _QUEUE_LAST_MESSAGE = (
+                            (_QUEUE_LAST_MESSAGE + " · " if _QUEUE_LAST_MESSAGE else "")
+                            + "Queue paused after current video completed."
+                        )
+                    _save_persistent_state_locked()
 
 
 def _ensure_queue_worker(backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
@@ -4893,7 +5879,13 @@ def _ffmpeg_has_amf(ffmpeg_exe: str) -> bool:
     return _FFMPEG_AMF_AVAILABLE
 
 
-def _run_video_upscale_task(task_id: str, src_path: str, scale: int, mode: str) -> None:
+def _run_video_upscale_task(
+    task_id: str,
+    src_path: str,
+    scale: int,
+    mode: str,
+    target_height: int = 0,
+) -> None:
     out_dir = os.path.dirname(src_path)
     out_path = os.path.join(out_dir, f"upscaled_{scale}x.mp4")
 
@@ -5012,8 +6004,12 @@ def _run_video_upscale_task(task_id: str, src_path: str, scale: int, mode: str) 
         if fps <= 0.0 or fps > 120.0:
             fps = 24.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        out_w = (in_w * scale) & ~1
-        out_h = (in_h * scale) & ~1
+        if target_height > 0 and in_h > 0:
+            out_h = int(target_height) & ~1
+            out_w = int(round(in_w * (out_h / float(in_h)))) & ~1
+        else:
+            out_w = (in_w * scale) & ~1
+            out_h = (in_h * scale) & ~1
         if in_w <= 0 or in_h <= 0 or out_w <= 0 or out_h <= 0:
             raise RuntimeError("Invalid source video dimensions.")
 
@@ -5203,8 +6199,10 @@ def make_handler(
             self.wfile.write(body)
 
         def _send_html(self) -> None:
+            model_label = "LTX-2.5" if default_model.lower().startswith("ltx") else "MiniMax H3"
             html = (
                 HTML_PAGE.replace("DEFAULT_MODEL_PLACEHOLDER", default_model)
+                .replace("DEFAULT_MODEL_LABEL_PLACEHOLDER", model_label)
                 .replace("DEFAULT_VISION_URL_PLACEHOLDER", default_vision_url)
                 .replace("DEFAULT_VISION_MODEL_PLACEHOLDER", default_vision_model)
             )
@@ -5524,6 +6522,53 @@ def make_handler(
             finally:
                 conn.close()
 
+        def _send_file_with_range(self, file_path: str) -> None:
+            size = os.path.getsize(file_path)
+            range_hdr = self.headers.get("Range", "")
+            start = 0
+            end = size - 1
+            partial = False
+            if range_hdr.startswith("bytes=") and size > 0:
+                spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
+                if "-" in spec:
+                    s_part, e_part = spec.split("-", 1)
+                    try:
+                        if s_part == "" and e_part:
+                            suffix = int(e_part)
+                            start = max(0, size - suffix)
+                        elif s_part:
+                            start = int(s_part)
+                            if e_part:
+                                end = min(size - 1, int(e_part))
+                        if start < 0 or start > end or start >= size:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.end_headers()
+                            return
+                        partial = True
+                    except ValueError:
+                        partial = False
+            length = max(0, end - start + 1) if size > 0 else 0
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD" or length == 0:
+                return
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/" or path == "/index.html":
@@ -5534,18 +6579,38 @@ def make_handler(
                 res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/content")])
                 with _SHARED_QUEUE_LOCK:
                     res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
-                cached_path = res.get("cached_path", "") if res else ""
-                if cached_path and os.path.isfile(cached_path):
-                    size = os.path.getsize(cached_path)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Content-Length", str(size))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    with open(cached_path, "rb") as f:
-                        shutil.copyfileobj(f, self.wfile)
+                    resolved = _resolve_result_mp4_path(res, save_dir)
+                if resolved:
+                    self._send_file_with_range(resolved)
                 else:
                     self._send_json(404, {"error": "Cached result video not found"})
+            elif path.startswith("/api/results/") and path.endswith("/last-frame"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/last-frame")])
+                with _SHARED_QUEUE_LOCK:
+                    if res_id == "last":
+                        res = next(
+                            (r for r in reversed(_SHARED_RESULTS) if _resolve_result_mp4_path(r, save_dir)),
+                            None,
+                        )
+                    else:
+                        res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                    resolved = _resolve_result_mp4_path(res, save_dir)
+                    resolved_id = str((res or {}).get("id") or res_id)
+                if not resolved:
+                    self._send_json(404, {"error": "No completed MP4 video found to extract last frame."})
+                    return
+                try:
+                    png_bytes = _extract_last_frame_png(resolved)
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Failed to extract last frame: {exc}"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.send_header("X-Source-Result-Id", resolved_id)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(png_bytes)
             elif path == "/api/logs":
                 with _TERMINAL_LOG_LOCK:
                     lines = list(_TERMINAL_LOGS)
@@ -5605,6 +6670,206 @@ def make_handler(
                 return
             result = _crop_reference_face_if_wide(image_bytes, filename)
             self._send_json(200, result)
+
+        def _handle_extract_last_frame(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            content_type = self.headers.get("Content-Type", "")
+            video_bytes = b""
+            filename = "upload.mp4"
+            if "multipart/form-data" in content_type.lower():
+                raw_msg = (
+                    f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+                    + body
+                )
+                msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+                if msg.is_multipart():
+                    for part in msg.iter_parts():
+                        name = part.get_param("name", header="content-disposition") or ""
+                        payload = part.get_payload(decode=True)
+                        if name in ("video", "file") and isinstance(payload, (bytes, bytearray)):
+                            video_bytes = bytes(payload)
+                            filename = part.get_filename("") or filename
+                            break
+            else:
+                video_bytes = body
+
+            if not video_bytes:
+                self._send_json(400, {"error": "Missing video upload."})
+                return
+
+            _, raw_ext = os.path.splitext(os.path.basename(filename))
+            safe_ext = raw_ext if re.match(r"^\.[A-Za-z0-9]{1,8}$", raw_ext or "") else ".mp4"
+            tmp_dir = tempfile.mkdtemp(prefix="gufo_lastframe_")
+            try:
+                tmp_vid = os.path.join(tmp_dir, f"upload{safe_ext}")
+                with open(tmp_vid, "wb") as f:
+                    f.write(video_bytes)
+                png_bytes = _extract_last_frame_png(tmp_vid)
+            except Exception as exc:
+                self._send_json(400, {"error": f"Could not extract last frame: {exc}"})
+                return
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(png_bytes)
+
+        def _handle_result_regenerate(self, res_id: str) -> None:
+            global _QUEUE_SEQ
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8") or "{}")
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+            if not isinstance(req, dict):
+                self._send_json(400, {"error": "Expected JSON object."})
+                return
+
+            with _SHARED_QUEUE_LOCK:
+                res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                if not res:
+                    self._send_json(404, {"error": "Completed result not found."})
+                    return
+                res_copy = copy.deepcopy(res)
+                mp4_path = _resolve_result_mp4_path(res, save_dir)
+
+            job = res_copy.get("job") or {}
+            saved_params = res_copy.get("params") or {}
+            base_defaults = {
+                "prompt": res_copy.get("prompt", ""),
+                "negative_prompt": job.get("negative_prompt", ""),
+                "size": job.get("size", "1024x576"),
+                "steps": job.get("steps", "50"),
+                "seconds": job.get("seconds", "5"),
+                "seed": job.get("seed", ""),
+                "cfg_scale": job.get("cfg_scale", 1.0),
+                "active_blocks": 50,
+                "model": job.get("model", "minimax-h3"),
+                "step_reuse": "reuse" in str(res_copy.get("preset", "")),
+                "match_aspect": False,
+                **saved_params,
+            }
+            base_gufo = {
+                k: base_defaults[k]
+                for k in (
+                    "vae_fp32",
+                    "ref_token_upscale",
+                    "disable_teacache",
+                    "dense_attention",
+                    "hf_detail_boost",
+                    "face_refine",
+                    "face_refine_denoise",
+                    "face_refine_steps",
+                )
+                if k in base_defaults
+            }
+            ok, err_msg, normalized = _normalize_gen_params(req, base_gufo, base_defaults)
+            if not ok:
+                self._send_json(400, {"error": err_msg})
+                return
+
+            keep_files = bool(req.get("keep_files", True))
+            use_last_frame = bool(req.get("use_last_frame", False))
+            last_frame_png = b""
+            if use_last_frame:
+                if not mp4_path:
+                    self._send_json(404, {"error": "Source video MP4 not found for last-frame extraction."})
+                    return
+                try:
+                    last_frame_png = _extract_last_frame_png(mp4_path)
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Failed to extract last frame: {exc}"})
+                    return
+
+            temp_dir = ""
+            cloned_files: list[tuple[str, str, str]] = []
+            try:
+                if keep_files:
+                    for file_entry in res_copy.get("files") or []:
+                        if not isinstance(file_entry, (list, tuple)) or len(file_entry) < 3:
+                            continue
+                        field, orig_name, src_path = str(file_entry[0]), str(file_entry[1]), str(file_entry[2])
+                        if use_last_frame and field == "first_frame":
+                            continue
+                        if not src_path or not os.path.isfile(src_path):
+                            continue
+                        if not temp_dir:
+                            os.makedirs(_queue_files_dir(), exist_ok=True)
+                            temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                            os.makedirs(temp_dir, exist_ok=True)
+                        safe_fn = os.path.basename(orig_name) or f"{field}.bin"
+                        dest = os.path.join(temp_dir, f"{len(cloned_files)}_{safe_fn}")
+                        shutil.copy2(src_path, dest)
+                        cloned_files.append((field, safe_fn, dest))
+
+                if use_last_frame and last_frame_png:
+                    if not temp_dir:
+                        os.makedirs(_queue_files_dir(), exist_ok=True)
+                        temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                        os.makedirs(temp_dir, exist_ok=True)
+                    lf_name = f"{res_id}-last-frame.png"
+                    lf_dest = os.path.join(temp_dir, f"{len(cloned_files)}_{lf_name}")
+                    with open(lf_dest, "wb") as f:
+                        f.write(last_frame_png)
+                    cloned_files.append(("first_frame", lf_name, lf_dest))
+            except Exception as exc:
+                if temp_dir and os.path.isdir(temp_dir):
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                self._send_json(500, {"error": f"Failed to prepare regeneration inputs: {exc}"})
+                return
+
+            payload_type = "multipart" if cloned_files else "json"
+            item = {
+                "id": "",
+                "tab": "gen",
+                "prompt": normalized["prompt"],
+                "size": normalized["size"],
+                "seconds": normalized["seconds"],
+                "steps": str(normalized["steps"]),
+                "step_reuse": normalized["step_reuse"],
+                "chain_last_frame": False,
+                "chain_after_queue_id": "",
+                "upscale_scale": 2,
+                "upscale_mode": "fast",
+                "upscale_source_job_id": "",
+                "upscale_source_task_id": "",
+                "upscale_file": "",
+                "payload_type": payload_type,
+                "form_fields": {},
+                "files": cloned_files,
+                "json_payload": {},
+                "temp_dir": temp_dir,
+                "status": "queued",
+                "progress": 0,
+                "status_text": f"Queued (regenerated from {res_id})",
+                "started_at": 0,
+                "backend_job_id": "",
+                "error": "",
+                "cancelled": False,
+            }
+            if "loras" in saved_params:
+                if payload_type == "multipart":
+                    item["form_fields"]["loras"] = json.dumps(saved_params["loras"])
+                else:
+                    item["json_payload"]["loras"] = saved_params["loras"]
+            _apply_gen_params_to_item(item, normalized)
+
+            with _SHARED_QUEUE_LOCK:
+                qid = f"q_{_QUEUE_SEQ}"
+                _QUEUE_SEQ += 1
+                item["id"] = qid
+                _SHARED_QUEUE.append(item)
+                _save_persistent_state_locked()
+                _QUEUE_COND.notify_all()
+            _log_line(f"Queue {qid}: regenerated from {res_id} ({normalized['size']})")
+            self._send_json(200, {"id": qid, **_public_queue_snapshot()})
 
         def _handle_upscale_post(self) -> None:
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -5776,6 +7041,10 @@ def make_handler(
                 step_reuse = fields.pop("step_reuse", "0") == "1"
                 upscale_scale = int(fields.pop("upscale_scale", "2") or 2)
                 upscale_mode = fields.pop("upscale_mode", "fast")
+                chain_last_frame = fields.pop("chain_last_frame", "0") == "1"
+                chain_after_queue_id = fields.pop("chain_after_queue_id", "").strip()
+                post_upscale_target = fields.pop("post_upscale_target", "none").strip().lower() or "none"
+                post_upscale_mode = fields.pop("post_upscale_mode", "quality").strip().lower() or "quality"
                 prompt = fields.get("prompt", "").strip()
                 size = fields.get("size", "")
                 seconds = fields.get("seconds", "5")
@@ -5792,6 +7061,10 @@ def make_handler(
                 step_reuse = bool(req.pop("step_reuse", False))
                 upscale_scale = int(req.get("upscale_scale", 2) or 2)
                 upscale_mode = str(req.get("upscale_mode", "fast") or "fast")
+                chain_last_frame = bool(req.pop("chain_last_frame", False))
+                chain_after_queue_id = str(req.pop("chain_after_queue_id", "") or "").strip()
+                post_upscale_target = str(req.pop("post_upscale_target", "none") or "none").strip().lower()
+                post_upscale_mode = str(req.pop("post_upscale_mode", "quality") or "quality").strip().lower()
                 prompt = str(req.get("prompt", "") or "").strip()
                 size = str(req.get("size", "") or "")
                 seconds = str(req.get("seconds", "5") or "5")
@@ -5805,6 +7078,11 @@ def make_handler(
                 return
 
             with _SHARED_QUEUE_LOCK:
+                if chain_last_frame and not chain_after_queue_id:
+                    for prev_q in reversed(_SHARED_QUEUE):
+                        if prev_q.get("size") != "256x256":
+                            chain_after_queue_id = str(prev_q.get("id", "") or "")
+                            break
                 qid = f"q_{_QUEUE_SEQ}"
                 _QUEUE_SEQ += 1
                 item = {
@@ -5823,6 +7101,10 @@ def make_handler(
                         )
                     ),
                     "step_reuse": step_reuse,
+                    "chain_last_frame": chain_last_frame,
+                    "chain_after_queue_id": chain_after_queue_id,
+                    "post_upscale_target": post_upscale_target if post_upscale_target in ("none", "720p", "1080p", "1440p") else "none",
+                    "post_upscale_mode": post_upscale_mode if post_upscale_mode in ("fast", "quality", "seedvr2-3b", "seedvr2-7b") else "quality",
                     "upscale_scale": upscale_scale,
                     "upscale_mode": upscale_mode,
                     "upscale_source_job_id": str(json_payload.get("upscale_source_job_id", "") or ""),
@@ -5928,10 +7210,28 @@ def make_handler(
                 self._handle_detect_characters()
             elif path == "/api/crop-face":
                 self._handle_crop_face()
+            elif path == "/api/extract-last-frame":
+                self._handle_extract_last_frame()
             elif path == "/api/upscale-video":
                 self._handle_upscale_post()
             elif path == "/api/queue":
                 self._handle_queue_post()
+            elif path == "/api/queue/start":
+                self._send_json(200, _start_queue())
+            elif path == "/api/queue/pause-after-current":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                enabled = None
+                if raw.strip():
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                        if isinstance(req, dict) and "enabled" in req:
+                            enabled = bool(req["enabled"])
+                    except Exception:
+                        pass
+                self._send_json(200, _toggle_pause_after_current(enabled))
+            elif path == "/api/queue/stop":
+                self._send_json(200, _stop_queue())
             elif path == "/api/queue/clear":
                 with _SHARED_QUEUE_LOCK:
                     kept = []
@@ -5946,15 +7246,13 @@ def make_handler(
             elif path == "/api/results/clear":
                 with _SHARED_QUEUE_LOCK:
                     for r in _SHARED_RESULTS:
-                        cp = r.get("cached_path", "")
-                        if cp and os.path.isfile(cp):
-                            try:
-                                os.remove(cp)
-                            except OSError:
-                                pass
+                        _cleanup_result_artifacts(r)
                     _SHARED_RESULTS.clear()
                     _save_persistent_state_locked()
                 self._send_json(200, _public_queue_snapshot())
+            elif path.startswith("/api/results/") and path.endswith("/regenerate"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/regenerate")])
+                self._handle_result_regenerate(res_id)
             elif path == "/api/logs/clear":
                 with _TERMINAL_LOG_LOCK:
                     _TERMINAL_LOGS.clear()
@@ -5988,12 +7286,7 @@ def make_handler(
                 with _SHARED_QUEUE_LOCK:
                     removed = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
                     if removed:
-                        cp = removed.get("cached_path", "")
-                        if cp and os.path.isfile(cp):
-                            try:
-                                os.remove(cp)
-                            except OSError:
-                                pass
+                        _cleanup_result_artifacts(removed)
                         _SHARED_RESULTS[:] = [r for r in _SHARED_RESULTS if r.get("id") != res_id]
                         _save_persistent_state_locked()
                 self._send_json(200, _public_queue_snapshot())

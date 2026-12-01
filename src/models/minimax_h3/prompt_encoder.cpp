@@ -21,7 +21,8 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
                                  KeyframePresentation* output,
                                  std::string* error) {
   if (output == nullptr || blocks.empty()) {
-    SetError(error, "MiniMax H3 multimodal presentation requires vision blocks");
+    SetError(error,
+             "MiniMax H3 multimodal presentation requires vision blocks");
     return false;
   }
   std::uint32_t vision_start = 0;
@@ -63,7 +64,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     output->rope_positions.push_back(position);
     ++position;
   };
-  for (const MultimodalBlock& block : blocks) {
+  const auto emit_block = [&](const MultimodalBlock& block) -> bool {
     if (block.grid_h < 2 || block.grid_w < 2 || block.grid_h % 2 != 0 ||
         block.grid_w % 2 != 0) {
       SetError(error, "MiniMax H3 multimodal vision grid must be even");
@@ -90,9 +91,96 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     }
     position += half_h > half_w ? half_h : half_w;
     push_marker(vision_end);
+    return true;
+  };
+  struct InlineRefMatch {
+    std::size_t pos{0};
+    std::size_t len{0};
+    std::size_t block_idx{0};
+  };
+  std::vector<InlineRefMatch> matches;
+  if (!prompt.empty()) {
+    std::vector<std::pair<std::string, std::size_t>> patterns;
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+      if (blocks[i].is_video) {
+        continue;
+      }
+      const std::string num = std::to_string(i + 1);
+      patterns.emplace_back("@Image" + num, i);
+      patterns.emplace_back("@image" + num, i);
+      patterns.emplace_back("<Picture " + num + ">", i);
+    }
+    std::size_t cursor = 0;
+    while (cursor < prompt.size()) {
+      std::size_t best_pos = std::string_view::npos;
+      std::size_t best_len = 0;
+      std::size_t best_idx = 0;
+      for (const auto& [pat, idx] : patterns) {
+        const std::size_t found = prompt.find(pat, cursor);
+        if (found != std::string_view::npos &&
+            (found < best_pos ||
+             (found == best_pos && pat.size() > best_len))) {
+          best_pos = found;
+          best_len = pat.size();
+          best_idx = idx;
+        }
+      }
+      if (best_pos == std::string_view::npos) {
+        break;
+      }
+      matches.push_back({best_pos, best_len, best_idx});
+      cursor = best_pos + best_len;
+    }
   }
-  if (!push_text(prompt.empty() ? " " : prompt, 1)) {
-    return false;
+  if (matches.empty()) {
+    for (const MultimodalBlock& block : blocks) {
+      if (!emit_block(block)) {
+        return false;
+      }
+    }
+    if (!push_text(prompt.empty() ? " " : prompt, 1)) {
+      return false;
+    }
+    return true;
+  }
+  std::vector<bool> emitted(blocks.size(), false);
+  std::vector<bool> referenced(blocks.size(), false);
+  for (const InlineRefMatch& m : matches) {
+    referenced[m.block_idx] = true;
+  }
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    if (!referenced[i]) {
+      if (!emit_block(blocks[i])) {
+        return false;
+      }
+      emitted[i] = true;
+    }
+  }
+  std::size_t text_cursor = 0;
+  for (const InlineRefMatch& m : matches) {
+    if (m.pos > text_cursor) {
+      if (!push_text(prompt.substr(text_cursor, m.pos - text_cursor), 1)) {
+        return false;
+      }
+    }
+    if (!emitted[m.block_idx]) {
+      if (!emit_block(blocks[m.block_idx])) {
+        return false;
+      }
+      emitted[m.block_idx] = true;
+    } else {
+      const std::string label =
+          "<Picture " + std::to_string(m.block_idx + 1) + ">";
+      if (!push_text(label, 1)) {
+        return false;
+      }
+    }
+    text_cursor = m.pos + m.len;
+  }
+  if (text_cursor < prompt.size()) {
+    if (!push_text(prompt.substr(text_cursor), 1)) {
+      return false;
+    }
   }
   return true;
 }
@@ -109,10 +197,11 @@ bool BuildKeyframePresentation(const Tokenizer& tokenizer,
   std::vector<MultimodalBlock> blocks;
   blocks.reserve(grids.size());
   for (std::size_t index = 0; index < grids.size(); ++index) {
-    blocks.push_back({.prefix_label = "<Picture " + std::to_string(index + 1) + ">: ",
-                      .is_video = false,
-                      .grid_h = grids[index].first,
-                      .grid_w = grids[index].second});
+    blocks.push_back(
+        {.prefix_label = "<Picture " + std::to_string(index + 1) + ">: ",
+         .is_video = false,
+         .grid_h = grids[index].first,
+         .grid_w = grids[index].second});
   }
   return BuildMultimodalPresentation(tokenizer, prompt, blocks, output, error);
 }

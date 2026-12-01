@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "src/models/minimax_h3/runtime.hpp"
 
@@ -72,6 +73,22 @@ struct DecodedReferenceVideo {
                                         std::string* error = nullptr,
                                         int max_short_edge = 0,
                                         std::int64_t max_pixels = 0);
+
+struct DecodedInputVideo {
+  int width{0};
+  int height{0};
+  int fps{0};
+  int frame_count{0};
+  std::vector<std::uint8_t> rgb24;  // frame-major RGB24
+  int audio_channels{0};
+  int audio_sample_rate{0};
+  int audio_samples{0};
+  std::vector<float> audio_pcm;  // channel-major F32
+};
+
+[[nodiscard]] bool DecodeVideoForRefinement(const std::filesystem::path& path,
+                                            DecodedInputVideo* out,
+                                            std::string* error = nullptr);
 
 [[nodiscard]] bool ProbeMediaFile(const std::filesystem::path& path,
                                   MediaProbe* probe,

@@ -12,6 +12,7 @@ struct SparseAttentionHints {
   std::uint32_t audio_end_row{0U};
   std::uint32_t video_begin_row{0U};
   std::uint32_t video_frame_rows{0U};
+  bool force_dense{false};
 };
 
 // Dense, noncausal BF16 attention, head dimension 128. Inputs are head-major;

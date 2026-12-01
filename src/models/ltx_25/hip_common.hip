@@ -127,6 +127,7 @@ bool UploadTensorBf16(const ModelInventory& inventory, std::string_view name,
       }
       return false;
     }
+    (void)hipStreamSynchronize(stream);
     return true;
   }
   if (desc->dtype == DType::kF32) {
@@ -164,15 +165,16 @@ bool UploadAndDequantLinearWeight(
     }
     return false;
   }
+  const bool effective_im = is_input_major && desc.dtype == DType::kInt8;
   const int raw_rows = static_cast<int>(desc.shape[0]);
   const int raw_cols = static_cast<int>(desc.shape[1]);
-  const int rows = is_input_major ? raw_cols : raw_rows;
-  const int cols = is_input_major ? raw_rows : raw_cols;
+  const int rows = effective_im ? raw_cols : raw_rows;
+  const int cols = effective_im ? raw_rows : raw_cols;
   if (out_rows) *out_rows = rows;
   if (out_cols) *out_cols = cols;
 
   if (desc.dtype == DType::kBf16) {
-    if (!is_input_major) {
+    if (!effective_im) {
       if (!UploadTensorBf16(inventory, desc.name, out_bf16, stream, error)) {
         return false;
       }
@@ -229,7 +231,7 @@ bool UploadAndDequantLinearWeight(
       return false;
     }
     const std::int8_t* i8_src = d_raw_i8.As<std::int8_t>();
-    if (is_input_major) {
+    if (effective_im) {
       if (!d_i8.Allocate(w_host.size(), error)) return false;
       const dim3 block(32, 8);
       const dim3 grid((raw_cols + 31) / 32, (raw_rows + 7) / 8);

@@ -265,6 +265,16 @@ bool VideoVaeEncoder::EncodeKeyframeMoments(
   return false;
 }
 
+bool VideoVaeEncoder::EncodeVideoMoments(const float*, int, int, int,
+                                         const CancellationToken*,
+                                         std::vector<float>*,
+                                         std::string* error) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 VisualVAE encoder requires a HIP-enabled build";
+  }
+  return false;
+}
+
 std::uint64_t VideoVaeEncoder::weight_bytes() const noexcept {
   return 0;
 }

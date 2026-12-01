@@ -35,6 +35,18 @@ struct GenerationParameters {
   bool decode_audio{true};
   bool mux{true};
   float cfg_scale{1.0F};
+  bool vae_fp32{false};
+  bool ref_token_upscale{true};
+  int ref_min_long_edge{768};
+  int ref_max_vision_tokens{4096};
+  bool disable_teacache{false};
+  bool dense_attention{false};
+  float hf_detail_boost{0.0F};
+  float hf_detail_start_ratio{0.60F};
+  bool face_refine{false};
+  float face_refine_denoise{0.35F};
+  int face_refine_steps{4};
+  int face_refine_size{512};
   std::vector<int> selected_frames;
 };
 
@@ -105,6 +117,10 @@ struct GenerationRequest {
   std::filesystem::path checkpoint_directory;
   bool resume_from_checkpoint{false};
   std::vector<GenerationLora> loras;
+  std::filesystem::path input_video_path;
+  std::filesystem::path decode_latents_directory;
+  std::filesystem::path face_detector_model;
+  std::filesystem::path face_embedder_model;
 };
 
 struct GenerationTelemetry {
@@ -113,6 +129,7 @@ struct GenerationTelemetry {
   double prompt_ms{0.0};
   double denoiser_ms{0.0};
   double video_vae_ms{0.0};
+  double face_refine_ms{0.0};
   double first_preview_ms{0.0};
   double audio_vae_ms{0.0};
   double media_ms{0.0};

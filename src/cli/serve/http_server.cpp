@@ -765,6 +765,7 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     }
     // Configured `--served-model-name` aliases of the root model (#957).
     for (const auto& alias : video_jobs->model_aliases()) {
+      if (alias == root_id) continue;
       json::Value model = json::Value::object();
       model["id"] = alias;
       model["object"] = "model";

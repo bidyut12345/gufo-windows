@@ -255,6 +255,20 @@ int main() {
       decoded_default.frame_count != 5) {
     Fail("DecodeReferenceVideo did not use default 768p canvas");
   }
+  gufo::minimax_h3::DecodedInputVideo refine_vid;
+  if (!gufo::minimax_h3::DecodeVideoForRefinement(ref_mp4, &refine_vid,
+                                                  &error)) {
+    Fail(error);
+  }
+  if (refine_vid.width != 640 || refine_vid.height != 360 ||
+      refine_vid.fps != 24 || refine_vid.frame_count != 6 ||
+      refine_vid.rgb24.size() != 6ULL * 640ULL * 360ULL * 3ULL ||
+      refine_vid.audio_channels != 2 || refine_vid.audio_sample_rate != 32000 ||
+      refine_vid.audio_samples <= 0 ||
+      refine_vid.audio_pcm.size() !=
+          static_cast<std::size_t>(refine_vid.audio_samples) * 2ULL) {
+    Fail("DecodeVideoForRefinement round-trip geometry or audio mismatch");
+  }
   std::filesystem::remove(ref_mp4, ignored);
 
   std::cout

@@ -75,6 +75,7 @@ struct VaeWeightCache {
   GpuBuf res_h3;
   GpuBuf res_shortcut;
   float* gn_stats{nullptr};
+  std::size_t gn_stats_cap{0};
   bool prof{std::getenv("GUFO_VAE_PROF") != nullptr};
   double im2col_ms{0.0};
   double gemm_ms{0.0};
@@ -82,14 +83,20 @@ struct VaeWeightCache {
   ~VaeWeightCache() {
     if (gn_stats) (void)hipFree(gn_stats);
   }
-  bool EnsureGnStats(std::string* error) {
-    if (gn_stats) return true;
-    const hipError_t err = hipMalloc(&gn_stats, 64 * sizeof(float));
+  bool EnsureGnStats(std::size_t floats_needed, std::string* error) {
+    if (gn_stats && gn_stats_cap >= floats_needed) return true;
+    if (gn_stats) {
+      (void)hipFree(gn_stats);
+      gn_stats = nullptr;
+      gn_stats_cap = 0;
+    }
+    const hipError_t err = hipMalloc(&gn_stats, floats_needed * sizeof(float));
     if (err != hipSuccess) {
       if (error) *error = std::string("hipMalloc gn_stats: ") + hipGetErrorString(err);
       gn_stats = nullptr;
       return false;
     }
+    gn_stats_cap = floats_needed;
     return true;
   }
 };
@@ -163,25 +170,29 @@ __global__ void Rgb24ToVaeInputKernel(const std::uint8_t* __restrict__ rgb,
 }
 
 __global__ void VaeOutputToRgb24Kernel(const __half* __restrict__ in,
-                                       std::uint8_t* __restrict__ rgb, int t,
-                                       int h, int w) {
+                                       std::uint8_t* __restrict__ rgb,
+                                       int in_t, int out_t, int h, int w) {
   const std::size_t idx =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t hw = static_cast<std::size_t>(h) * w;
-  const std::size_t total = static_cast<std::size_t>(t) * hw;
-  if (idx >= total) return;
+  const std::size_t out_total = static_cast<std::size_t>(out_t) * hw;
+  const std::size_t in_c_stride = static_cast<std::size_t>(in_t) * hw;
+  if (idx >= out_total) return;
   const std::size_t dst_i = idx * 3;
   for (int c = 0; c < 3; ++c) {
-    float v = (__half2float(in[c * total + idx]) + 1.0f) * 127.5f;
+    float v = (__half2float(in[c * in_c_stride + idx]) + 1.0f) * 127.5f;
     v = fminf(255.0f, fmaxf(0.0f, v));
     rgb[dst_i + c] = static_cast<std::uint8_t>(v + 0.5f);
   }
 }
 
 __global__ void GroupNormStatsKernel(const __half* __restrict__ x,
-                                       float* __restrict__ stats, int c,
-                                       std::size_t thw) {
-  const int g = static_cast<int>(blockIdx.x);
+                                       float* __restrict__ stats, int c, int t,
+                                       std::size_t hw) {
+  const int gt = static_cast<int>(blockIdx.x);
+  const int g = gt % 32;
+  const int ft = gt / 32;
+  if (ft >= t) return;
   const int c_per_g = c / 32;
   const std::size_t base_c = static_cast<std::size_t>(g) * c_per_g;
   const std::size_t stride = static_cast<std::size_t>(gridDim.y) * blockDim.x;
@@ -191,8 +202,8 @@ __global__ void GroupNormStatsKernel(const __half* __restrict__ x,
   float local_sum = 0.0f;
   float local_sq = 0.0f;
   for (int lc = 0; lc < c_per_g; ++lc) {
-    const __half* xc = x + (base_c + lc) * thw;
-    for (std::size_t pos = start; pos < thw; pos += stride) {
+    const __half* xc = x + ((base_c + lc) * t + ft) * hw;
+    for (std::size_t pos = start; pos < hw; pos += stride) {
       const float v = __half2float(xc[pos]);
       local_sum += v;
       local_sq += v * v;
@@ -213,8 +224,8 @@ __global__ void GroupNormStatsKernel(const __half* __restrict__ x,
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    atomicAdd(&stats[g * 2 + 0], s_sum[0]);
-    atomicAdd(&stats[g * 2 + 1], s_sq[0]);
+    atomicAdd(&stats[gt * 2 + 0], s_sum[0]);
+    atomicAdd(&stats[gt * 2 + 1], s_sq[0]);
   }
 }
 
@@ -222,14 +233,17 @@ __global__ void GroupNormApplyKernel(const __half* __restrict__ x,
                                        const float* __restrict__ stats,
                                        const __half* __restrict__ gamma,
                                        const __half* __restrict__ beta,
-                                       __half* __restrict__ y, int c,
-                                       std::size_t thw, bool silu) {
-  const int g = static_cast<int>(blockIdx.x);
+                                       __half* __restrict__ y, int c, int t,
+                                       std::size_t hw, bool silu) {
+  const int gt = static_cast<int>(blockIdx.x);
+  const int g = gt % 32;
+  const int ft = gt / 32;
+  if (ft >= t) return;
   const int c_per_g = c / 32;
   const std::size_t base_c = static_cast<std::size_t>(g) * c_per_g;
-  const float inv_n = 1.0f / static_cast<float>(static_cast<std::size_t>(c_per_g) * thw);
-  const float mean = stats[g * 2 + 0] * inv_n;
-  const float var = fmaxf(0.0f, stats[g * 2 + 1] * inv_n - mean * mean);
+  const float inv_n = 1.0f / static_cast<float>(static_cast<std::size_t>(c_per_g) * hw);
+  const float mean = stats[gt * 2 + 0] * inv_n;
+  const float var = fmaxf(0.0f, stats[gt * 2 + 1] * inv_n - mean * mean);
   const float inv_std = rsqrtf(var + 1e-6f);
 
   const std::size_t stride = static_cast<std::size_t>(gridDim.y) * blockDim.x;
@@ -240,9 +254,10 @@ __global__ void GroupNormApplyKernel(const __half* __restrict__ x,
     const std::size_t ch = base_c + lc;
     const float g_val = __half2float(gamma[ch]);
     const float b_val = __half2float(beta[ch]);
-    const __half* xc = x + ch * thw;
-    __half* yc = y + ch * thw;
-    for (std::size_t pos = start; pos < thw; pos += stride) {
+    const std::size_t ch_t_off = (ch * t + ft) * hw;
+    const __half* xc = x + ch_t_off;
+    __half* yc = y + ch_t_off;
+    for (std::size_t pos = start; pos < hw; pos += stride) {
       float v = (__half2float(xc[pos]) - mean) * inv_std;
       v = v * g_val + b_val;
       if (silu) v = v / (1.0f + expf(-v));
@@ -347,7 +362,7 @@ __global__ void DepthToSpace3dKernel(const __half* __restrict__ in,
   const int ot = static_cast<int>(r2 % t_out);
   const int oc = static_cast<int>(r2 / t_out);
 
-  const int t_full = ot + (t_in * st - t_out);
+  const int t_full = (st > 1 && ot > 0) ? (ot + 1) : ot;
   const int it = t_full / st;
   const int dt = t_full % st;
   const int ih = oh / sh;
@@ -355,7 +370,7 @@ __global__ void DepthToSpace3dKernel(const __half* __restrict__ in,
   const int iw = ow / sw;
   const int dw = ow % sw;
 
-  const int ic = ((oc * st + dt) * sh + dh) * sw + dw;
+  const int ic = (((dh * sw + dw) * st + dt) * c_out) + oc;
   const std::size_t in_idx =
       ((static_cast<std::size_t>(ic) * t_in + it) * h_in + ih) * w_in + iw;
   out[idx] = in[in_idx];
@@ -475,19 +490,21 @@ bool RunGroupNormSilu(const ModelInventory& inv, VaeWeightCache* cache,
     return false;
   if (!GetCachedVaeTensor(inv, cache, prefix + ".bias", &beta, error))
     return false;
-  if (!cache->EnsureGnStats(error)) return false;
-  const std::size_t thw = static_cast<std::size_t>(t) * h * w;
+  const std::size_t stats_floats = static_cast<std::size_t>(32) * t * 2;
+  if (!cache->EnsureGnStats(stats_floats, error)) return false;
+  const std::size_t hw = static_cast<std::size_t>(h) * w;
+  const std::size_t thw = static_cast<std::size_t>(t) * hw;
   if (!out->Alloc(static_cast<std::size_t>(c) * thw, error)) return false;
-  (void)hipMemsetAsync(cache->gn_stats, 0, 64 * sizeof(float), 0);
+  (void)hipMemsetAsync(cache->gn_stats, 0, stats_floats * sizeof(float), 0);
   const int blocks_y = static_cast<int>(
-      std::min<std::size_t>(64, std::max<std::size_t>(1, (thw + 255) / 256)));
+      std::min<std::size_t>(64, std::max<std::size_t>(1, (hw + 255) / 256)));
   std::chrono::steady_clock::time_point tg0;
   if (cache->prof) tg0 = std::chrono::steady_clock::now();
-  hipLaunchKernelGGL(GroupNormStatsKernel, dim3(32, blocks_y), dim3(256), 0, 0,
-                     in.ptr, cache->gn_stats, c, thw);
-  hipLaunchKernelGGL(GroupNormApplyKernel, dim3(32, blocks_y), dim3(256), 0, 0,
+  hipLaunchKernelGGL(GroupNormStatsKernel, dim3(32 * t, blocks_y), dim3(256), 0, 0,
+                     in.ptr, cache->gn_stats, c, t, hw);
+  hipLaunchKernelGGL(GroupNormApplyKernel, dim3(32 * t, blocks_y), dim3(256), 0, 0,
                      in.ptr, cache->gn_stats, gamma->ptr, beta->ptr, out->ptr,
-                     c, thw, silu);
+                     c, t, hw, silu);
   if (cache->prof) {
     (void)hipDeviceSynchronize();
     cache->gn_ms += std::chrono::duration<double, std::milli>(
@@ -672,7 +689,7 @@ bool VaeDecodeVideoHip(const ModelInventory& inv, rocblas_handle blas,
                      cw, 1, 1, 1, &nxt, &dummy_t, &dummy_h, &dummy_w, error))
         return false;
       const int st = up_st[b];
-      const int next_t = (st == 1) ? ct : std::min(target_t, ct * st);
+      const int next_t = (st == 1) ? ct : std::max(1, ct * st - 1);
       const int next_h = ch * 2;
       const int next_w = cw * 2;
       const std::size_t d2s_elems =
@@ -709,7 +726,7 @@ bool VaeDecodeVideoHip(const ModelInventory& inv, rocblas_handle blas,
   }
   hipLaunchKernelGGL(VaeOutputToRgb24Kernel,
                      dim3(static_cast<int>((out_pix + 255) / 256)), dim3(256),
-                     0, 0, nxt.ptr, d_rgb, out_t, target_h, target_w);
+                     0, 0, nxt.ptr, d_rgb, ct, out_t, target_h, target_w);
   rgb24_out->resize(out_pix * 3);
   (void)hipMemcpy(rgb24_out->data(), d_rgb, out_pix * 3, hipMemcpyDeviceToHost);
   (void)hipFree(d_rgb);

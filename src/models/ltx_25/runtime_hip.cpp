@@ -58,6 +58,7 @@ bool InitGaussianLatents(DeviceBuffer* buf, std::size_t elems, std::uint64_t see
     if (error != nullptr) *error = "hipMemcpyAsync failed for latent init";
     return false;
   }
+  (void)hipStreamSynchronize(stream);
   return true;
 }
 
@@ -346,9 +347,10 @@ bool GenerateTextVideo(const GenerationRequest& request,
     const std::size_t frame_bytes =
         static_cast<std::size_t>(request.parameters.output_width) *
         request.parameters.output_height * 3U;
-    for (int f = 0; f < request.parameters.frames; ++f) {
+    auto write_ppm = [&](int f) {
+      if (f < 0 || f >= request.parameters.frames) return;
       char name[32];
-      std::snprintf(name, sizeof(name), "frame_%04d.ppm", f);
+      std::snprintf(name, sizeof(name), "frame-%04d.ppm", f);
       std::ofstream ppm(request.frames_directory / name, std::ios::binary);
       ppm << "P6\n"
           << request.parameters.output_width << ' '
@@ -357,6 +359,15 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                               static_cast<std::size_t>(f) *
                                                   frame_bytes),
                 static_cast<std::streamsize>(frame_bytes));
+    };
+    if (!request.parameters.selected_frames.empty()) {
+      for (int f : request.parameters.selected_frames) {
+        write_ppm(f);
+      }
+    } else {
+      for (int f = 0; f < request.parameters.frames; ++f) {
+        write_ppm(f);
+      }
     }
   }
   if (telemetry) {

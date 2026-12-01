@@ -57,12 +57,36 @@ bool ParseInteger(std::string_view text, Integer* output) {
   return result.ec == std::errc{} && result.ptr == text.data() + text.size();
 }
 
+bool ParseFloatValue(std::string_view text, float* output) {
+  std::string buffer(text);
+  char* end = nullptr;
+  const float val = std::strtof(buffer.c_str(), &end);
+  if (end != buffer.c_str() + buffer.size() || !std::isfinite(val)) {
+    return false;
+  }
+  *output = val;
+  return true;
+}
+
 struct VideoOverrides {
   std::string preset = "exact";
   std::optional<std::string> selected_frames;
   std::string kernel = "row-parallel";
   std::optional<int> width, height, output_width, output_height;
   std::optional<int> frames, steps, blocks, reuse;
+  std::optional<float> cfg_scale;
+  bool vae_fp32 = false;
+  std::optional<bool> ref_token_upscale;
+  std::optional<int> ref_min_long_edge;
+  std::optional<int> ref_max_vision_tokens;
+  bool disable_teacache = false;
+  bool dense_attention = false;
+  std::optional<float> hf_detail_boost;
+  std::optional<float> hf_detail_start_ratio;
+  bool face_refine = false;
+  std::optional<float> face_refine_denoise;
+  std::optional<int> face_refine_steps;
+  std::optional<int> face_refine_size;
   bool no_audio = false;
   bool no_mux = false;
 };
@@ -150,6 +174,113 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
   integer_override("--reuse",
                    "Override preset denoiser reuse interval (1 = off)",
                    &overrides.reuse);
+  const auto float_override = [&](std::string_view name,
+                                  std::string_view description,
+                                  std::optional<float>* target) {
+    parser.AddCustomOption(
+        "", name, "F", description, "Denoising",
+        [target](std::string_view flag, std::string_view value,
+                 std::string* error) {
+          float parsed = 0.0F;
+          if (!ParseFloatValue(value, &parsed)) {
+            SetError(error, "Invalid float for " + std::string(flag));
+            return false;
+          }
+          *target = parsed;
+          return true;
+        });
+  };
+  float_override("--cfg", "Classifier-Free Guidance scale (default: 1.0)",
+                 &overrides.cfg_scale);
+  parser.AddOption("", "--negative-prompt", "TEXT",
+                   "Negative prompt for CFG > 1.0", "Model & Output",
+                   &request.negative_prompt);
+  parser.AddCustomOption(
+      "", "--lora", "PATH[:SCALE]",
+      "Apply a LoRA adapter merged into base DiT weights (repeatable)",
+      "Model & Output",
+      [&request](std::string_view, std::string_view value, std::string* error) {
+        const std::size_t last_colon = value.rfind(':');
+        std::filesystem::path lora_path(value);
+        float scale = 1.0F;
+        if (last_colon != std::string_view::npos && last_colon > 1U) {
+          float parsed_scale = 1.0F;
+          if (ParseFloatValue(value.substr(last_colon + 1U), &parsed_scale)) {
+            lora_path = std::filesystem::path(value.substr(0, last_colon));
+            scale = parsed_scale;
+          }
+        }
+        if (lora_path.empty()) {
+          SetError(error, "--lora requires a file path");
+          return false;
+        }
+        request.loras.push_back({.name = lora_path.stem().string(),
+                                 .path = lora_path,
+                                 .scale = scale});
+        return true;
+      });
+  parser.AddFlag("", "--vae-fp32",
+                 "Run 3D Video VAE decoder in full FP32 precision",
+                 "Ref2VA & Quality", &overrides.vae_fp32);
+  parser.AddCustomFlag(
+      "", "--ref-token-upscale",
+      "Preserve high-resolution reference latents (>= 768px long edge)",
+      "Ref2VA & Quality",
+      [&overrides](std::string_view, std::string_view, std::string*) {
+        overrides.ref_token_upscale = true;
+        return true;
+      });
+  parser.AddCustomFlag(
+      "", "--no-ref-token-upscale",
+      "Disable reference token upscaling (match output short edge)",
+      "Ref2VA & Quality",
+      [&overrides](std::string_view, std::string_view, std::string*) {
+        overrides.ref_token_upscale = false;
+        return true;
+      });
+  integer_override(
+      "--ref-min-long-edge",
+      "Minimum long edge for Ref2VA reference images (default: 768)",
+      &overrides.ref_min_long_edge);
+  integer_override("--ref-max-vision-tokens",
+                   "Total vision token budget across all Ref2VA references",
+                   &overrides.ref_max_vision_tokens);
+  parser.AddFlag("", "--no-teacache",
+                 "Disable TeaCache block skipping during denoising",
+                 "Ref2VA & Quality", &overrides.disable_teacache);
+  parser.AddFlag("", "--dense-attention",
+                 "Bypass sparse attention screening for long sequences",
+                 "Ref2VA & Quality", &overrides.dense_attention);
+  float_override("--hf-detail-boost",
+                 "High-frequency velocity boost in late steps (e.g. 0.30)",
+                 &overrides.hf_detail_boost);
+  float_override("--hf-detail-start",
+                 "Normalized step ratio where HF boost begins (default: 0.60)",
+                 &overrides.hf_detail_start_ratio);
+  parser.AddFlag("", "--face-refine",
+                 "Run 512x512 Face RoI refinement pass after decoding",
+                 "Face Refine", &overrides.face_refine);
+  float_override("--face-refine-denoise",
+                 "Denoise strength for Face RoI pass (default: 0.35)",
+                 &overrides.face_refine_denoise);
+  integer_override("--face-refine-steps",
+                   "Steps for Face RoI pass (default: 4)",
+                   &overrides.face_refine_steps);
+  integer_override("--face-refine-size",
+                   "Crop resolution for Face RoI pass (default: 512)",
+                   &overrides.face_refine_size);
+  parser.AddOption("", "--input-video", "MP4",
+                   "Refine faces in an existing MP4 without re-running DiT",
+                   "Face Refine", &request.input_video_path);
+  parser.AddOption("", "--decode-latents", "DIR",
+                   "Decode saved F32 latents directly via VideoVAE",
+                   "Diagnostics", &request.decode_latents_directory);
+  parser.AddOption("", "--face-detector-onnx", "FILE",
+                   "Path to YuNet/SCRFD face detector ONNX model",
+                   "Face Refine", &request.face_detector_model);
+  parser.AddOption("", "--face-embedder-onnx", "FILE",
+                   "Path to SFace/ArcFace face embedder ONNX model",
+                   "Face Refine", &request.face_embedder_model);
   parser.AddOption("", "--attention-kernel", "NAME",
                    "row-parallel or scalar (default: row-parallel)",
                    "Diagnostics", &overrides.kernel);
@@ -256,7 +387,7 @@ std::string PromptSha256(std::string_view prompt) {
 }
 
 const ext::VideoProvider* SelectVideoProvider(std::string_view model_root,
-                                             std::string* error = nullptr) {
+                                              std::string* error = nullptr) {
   if (!model_root.empty()) {
     if (const auto* probed = ext::ProbeVideoProvider(model_root)) {
       return probed;
@@ -378,8 +509,8 @@ std::optional<VideoCliOptions> ParseVideoOptions(
   if (!parser.Parse(args, error) || parser.IsHelpRequested()) {
     return std::nullopt;
   }
-  auto parameters = ResolveGenerationPreset(
-      options.request.model_root.string(), overrides.preset, error);
+  auto parameters = ResolveGenerationPreset(options.request.model_root.string(),
+                                            overrides.preset, error);
   if (!parameters)
     return std::nullopt;
   auto& p = *parameters;
@@ -396,6 +527,28 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     return std::nullopt;
   }
   p.row_parallel_attention = overrides.kernel == "row-parallel";
+  if (overrides.cfg_scale)
+    p.cfg_scale = *overrides.cfg_scale;
+  p.vae_fp32 = overrides.vae_fp32;
+  if (overrides.ref_token_upscale)
+    p.ref_token_upscale = *overrides.ref_token_upscale;
+  if (overrides.ref_min_long_edge)
+    p.ref_min_long_edge = *overrides.ref_min_long_edge;
+  if (overrides.ref_max_vision_tokens)
+    p.ref_max_vision_tokens = *overrides.ref_max_vision_tokens;
+  p.disable_teacache = overrides.disable_teacache;
+  p.dense_attention = overrides.dense_attention;
+  if (overrides.hf_detail_boost)
+    p.hf_detail_boost = *overrides.hf_detail_boost;
+  if (overrides.hf_detail_start_ratio)
+    p.hf_detail_start_ratio = *overrides.hf_detail_start_ratio;
+  p.face_refine = overrides.face_refine;
+  if (overrides.face_refine_denoise)
+    p.face_refine_denoise = *overrides.face_refine_denoise;
+  if (overrides.face_refine_steps)
+    p.face_refine_steps = *overrides.face_refine_steps;
+  if (overrides.face_refine_size)
+    p.face_refine_size = *overrides.face_refine_size;
   if (overrides.no_audio)
     p.decode_audio = false;
   if (overrides.no_mux)
@@ -408,6 +561,12 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     p.selected_frames = std::move(*frames);
   }
   options.request.parameters = std::move(p);
+  const bool has_standalone_input =
+      !options.request.decode_latents_directory.empty() ||
+      !options.request.input_video_path.empty();
+  if (options.request.prompt.empty() && has_standalone_input) {
+    options.request.prompt = " ";
+  }
   if (options.request.model_root.empty() || options.request.prompt.empty()) {
     SetError(error, "MiniMax H3 video requires --model and a prompt");
     return std::nullopt;
@@ -454,12 +613,12 @@ int RunVideo(std::span<const char* const> args) {
     PrintVideoHelp("gufo");
     return 2;
   }
-  if (!WriteAtomic(options->parameters_path,
-                   GenerationParametersJson(
-                       options->request.model_root.string(),
-                       options->request.parameters, options->request.seed,
-                       PromptSha256(options->request.prompt)),
-                   &error)) {
+  if (!WriteAtomic(
+          options->parameters_path,
+          GenerationParametersJson(
+              options->request.model_root.string(), options->request.parameters,
+              options->request.seed, PromptSha256(options->request.prompt)),
+          &error)) {
     std::cerr << "Error: " << error << '\n';
     return 1;
   }
@@ -506,8 +665,8 @@ int RunVideo(std::span<const char* const> args) {
     std::cerr << "Error: " << error << '\n';
     return cancellation.load(std::memory_order_relaxed) ? 130 : 1;
   }
-  const std::string report = GenerationTelemetryJson(
-      options->request.model_root.string(), telemetry);
+  const std::string report =
+      GenerationTelemetryJson(options->request.model_root.string(), telemetry);
   if (!WriteAtomic(options->telemetry_path, report, &error)) {
     std::cerr << "Error: " << error << '\n';
     return 1;

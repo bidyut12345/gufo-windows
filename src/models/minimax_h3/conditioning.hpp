@@ -54,14 +54,26 @@ struct PreparedKeyframe {
                                    int canvas_height, bool follower,
                                    PreparedKeyframe* out, std::string* error);
 
+struct ReferenceTargetSize {
+  int width{0};
+  int height{0};
+};
+
+// Computes target canvas dimensions for Ref2VA reference images while
+// preserving native aspect ratios and scaling long edges up to
+// `ref_min_long_edge` within the `ref_max_vision_tokens` multi-reference token
+// budget.
+[[nodiscard]] std::vector<ReferenceTargetSize> ComputeReferenceTargetSizes(
+    std::span<const core::Image> ref_images, bool ref_token_upscale,
+    int ref_min_long_edge, int ref_max_vision_tokens, int fallback_width,
+    int fallback_height);
+
 // VisualVAE encode, posterior sample with the dedicated fixed-seed stream
 // (fresh per keyframe), fp16 rounding, and per-channel normalization.
-[[nodiscard]] bool EncodeKeyframeLatent(const ModelInventory& inventory,
-                                        PreparedKeyframe& keyframe,
-                                        const CancellationToken* cancellation,
-                                        VideoVaeTelemetry* telemetry,
-                                        std::string* error,
-                                        VideoVaeEncoder* shared_encoder = nullptr);
+[[nodiscard]] bool EncodeKeyframeLatent(
+    const ModelInventory& inventory, PreparedKeyframe& keyframe,
+    const CancellationToken* cancellation, VideoVaeTelemetry* telemetry,
+    std::string* error, VideoVaeEncoder* shared_encoder = nullptr);
 
 // Encodes a decoded 24 fps reference video (snapped down to 17*n + 5 frames)
 // through the causal 3D VisualVAE encoder, posterior-sampled with seed 42,

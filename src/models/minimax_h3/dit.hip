@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -18,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/platform/mapped_file.hpp>
 #include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/comfy_quant.hip.hpp"
 #include "src/models/minimax_h3/dense.hip.hpp"
@@ -275,19 +275,15 @@ __device__ __forceinline__ float DitDecodeFp8E4M3(std::uint8_t bits) {
   if (exp == 15U && mant == 7U) {
     return 0.0F;
   }
-  const float mag =
-      exp == 0U ? ldexpf(static_cast<float>(mant), -9)
-                : ldexpf(static_cast<float>(8U + mant),
-                         static_cast<int>(exp) - 10);
+  const float mag = exp == 0U ? ldexpf(static_cast<float>(mant), -9)
+                              : ldexpf(static_cast<float>(8U + mant),
+                                       static_cast<int>(exp) - 10);
   return sign != 0U ? -mag : mag;
 }
 
-__global__ void DitDequantInt8ToBf16Kernel(const std::int8_t* src,
-                                           const float* scale,
-                                           std::uint16_t* dst, std::size_t n,
-                                           std::size_t cols,
-                                           std::size_t scale_count,
-                                           bool repack_qkv) {
+__global__ void DitDequantInt8ToBf16Kernel(
+    const std::int8_t* src, const float* scale, std::uint16_t* dst,
+    std::size_t n, std::size_t cols, std::size_t scale_count, bool repack_qkv) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -309,12 +305,9 @@ __global__ void DitDequantInt8ToBf16Kernel(const std::int8_t* src,
   }
 }
 
-__global__ void DitDequantFp8ToBf16Kernel(const std::uint8_t* src,
-                                          const float* scale,
-                                          std::uint16_t* dst, std::size_t n,
-                                          std::size_t cols,
-                                          std::size_t scale_count,
-                                          bool repack_qkv) {
+__global__ void DitDequantFp8ToBf16Kernel(
+    const std::uint8_t* src, const float* scale, std::uint16_t* dst,
+    std::size_t n, std::size_t cols, std::size_t scale_count, bool repack_qkv) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -393,9 +386,8 @@ bool LoadWeight(const ModelInventory& inventory,
     }
     hipError_t status = hipSetDevice(device);
     if (status == hipSuccess) {
-      status = hipMemcpyAsync(
-          static_cast<std::byte*>(upload_dst) + copied, staging,
-          chunk, hipMemcpyHostToDevice, stream);
+      status = hipMemcpyAsync(static_cast<std::byte*>(upload_dst) + copied,
+                              staging, chunk, hipMemcpyHostToDevice, stream);
     }
     if (status == hipSuccess) {
       status = hipStreamSynchronize(stream);
@@ -415,14 +407,12 @@ bool LoadWeight(const ModelInventory& inventory,
   if (quantized) {
     DeviceBuffer scale_dev;
     std::size_t scale_count = 0;
-    const std::size_t cols =
-        descriptor.shape.size() == 2
-            ? static_cast<std::size_t>(descriptor.shape[1])
-            : bytes;
-    const std::size_t rows =
-        descriptor.shape.size() == 2
-            ? static_cast<std::size_t>(descriptor.shape[0])
-            : 1U;
+    const std::size_t cols = descriptor.shape.size() == 2
+                                 ? static_cast<std::size_t>(descriptor.shape[1])
+                                 : bytes;
+    const std::size_t rows = descriptor.shape.size() == 2
+                                 ? static_cast<std::size_t>(descriptor.shape[0])
+                                 : 1U;
     if (descriptor.name.ends_with(".weight")) {
       const std::string base =
           descriptor.name.substr(0, descriptor.name.size() - 7U);
@@ -445,7 +435,8 @@ bool LoadWeight(const ModelInventory& inventory,
             std::size_t sread = 0;
             while (sread < scale_desc->payload_bytes) {
               const std::size_t r = platform::ReadFileAt(
-                  sfile, reinterpret_cast<std::byte*>(host_scale.data()) + sread,
+                  sfile,
+                  reinterpret_cast<std::byte*>(host_scale.data()) + sread,
                   scale_desc->payload_bytes - sread,
                   scale_desc->file_offset + sread);
               if (r == 0) {
@@ -466,13 +457,13 @@ bool LoadWeight(const ModelInventory& inventory,
       }
     }
     const unsigned threads = 256U;
-    const unsigned blocks = static_cast<unsigned>((bytes + threads - 1U) / threads);
+    const unsigned blocks =
+        static_cast<unsigned>((bytes + threads - 1U) / threads);
     const float* scale_ptr =
         scale_count != 0U ? scale_dev.As<float>() : nullptr;
-    const bool repack_qkv =
-        inventory.has_planar_qkv() &&
-        descriptor.name.ends_with("attn.qkv_proj.weight") && rows == 21504U &&
-        cols != 0U;
+    const bool repack_qkv = inventory.has_planar_qkv() &&
+                            descriptor.name.ends_with("attn.qkv_proj.weight") &&
+                            rows == 21504U && cols != 0U;
     if (descriptor.dtype == DType::kInt8) {
       const auto convrot_gs =
           ReadComfyConvrotGroupSize(inventory, descriptor, error);
@@ -481,10 +472,10 @@ bool LoadWeight(const ModelInventory& inventory,
         return false;
       }
       if (*convrot_gs > 0U) {
-        LaunchDequantInt8ConvrotToBf16(
-            raw_buffer.As<std::int8_t>(), scale_ptr,
-            output->storage.As<std::uint16_t>(), rows, cols, scale_count,
-            *convrot_gs, repack_qkv, stream);
+        LaunchDequantInt8ConvrotToBf16(raw_buffer.As<std::int8_t>(), scale_ptr,
+                                       output->storage.As<std::uint16_t>(),
+                                       rows, cols, scale_count, *convrot_gs,
+                                       repack_qkv, stream);
       } else {
         DitDequantInt8ToBf16Kernel<<<blocks, threads, 0, stream>>>(
             raw_buffer.As<std::int8_t>(), scale_ptr,
@@ -506,7 +497,8 @@ bool LoadWeight(const ModelInventory& inventory,
     }
     const hipError_t sync_status = hipStreamSynchronize(stream);
     if (sync_status != hipSuccess) {
-      SetError(error, HipError("dequantize MiniMax H3 DiT weight", sync_status));
+      SetError(error,
+               HipError("dequantize MiniMax H3 DiT weight", sync_status));
       output->storage.Reset();
       return false;
     }
@@ -533,7 +525,8 @@ bool LoadWeight(const ModelInventory& inventory,
     }
     const hipError_t sync_status = hipStreamSynchronize(stream);
     if (sync_status != hipSuccess) {
-      SetError(error, HipError("repack MiniMax H3 DiT QKV weight", sync_status));
+      SetError(error,
+               HipError("repack MiniMax H3 DiT QKV weight", sync_status));
       output->storage.Reset();
       return false;
     }
@@ -547,6 +540,20 @@ __device__ __forceinline__ float DitBf16ToFloat(std::uint16_t bits) {
   return __uint_as_float(static_cast<std::uint32_t>(bits) << 16U);
 }
 
+__device__ __forceinline__ std::size_t DitLoraDstIndex(std::size_t row,
+                                                       std::size_t col,
+                                                       std::size_t cols,
+                                                       bool repack_qkv) {
+  if (!repack_qkv) {
+    return row * cols + col;
+  }
+  const std::size_t qkv = row / 7168U;
+  const std::size_t rem = row % 7168U;
+  const std::size_t head = rem / 128U;
+  const std::size_t d = rem % 128U;
+  return ((head * 3U + qkv) * 128U + d) * cols + col;
+}
+
 __global__ void DitAddLoraDeltaBf16Kernel(std::uint16_t* weight,
                                           const float* delta, std::size_t n,
                                           std::size_t cols, bool repack_qkv) {
@@ -555,17 +562,45 @@ __global__ void DitAddLoraDeltaBf16Kernel(std::uint16_t* weight,
   if (i >= n) {
     return;
   }
-  std::size_t dst_i = i;
-  if (repack_qkv) {
-    const std::size_t row = i / cols;
-    const std::size_t col = i % cols;
-    const std::size_t qkv = row / 7168U;
-    const std::size_t rem = row % 7168U;
-    const std::size_t head = rem / 128U;
-    const std::size_t d = rem % 128U;
-    dst_i = ((head * 3U + qkv) * 128U + d) * cols + col;
-  }
+  const std::size_t row = i / cols;
+  const std::size_t col = i % cols;
+  const std::size_t dst_i = DitLoraDstIndex(row, col, cols, repack_qkv);
   weight[dst_i] = DitFloatToBf16(DitBf16ToFloat(weight[dst_i]) + delta[i]);
+}
+
+__global__ void DitApplyDoraBf16Kernel(std::uint16_t* weight,
+                                       const float* delta,
+                                       const float* magnitude, std::size_t rows,
+                                       std::size_t cols, float strength,
+                                       bool repack_qkv) {
+  __shared__ float scratch[256];
+  const std::size_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  float square = 0.0F;
+  for (std::size_t col = threadIdx.x; col < cols; col += blockDim.x) {
+    const std::size_t dst_i = DitLoraDstIndex(row, col, cols, repack_qkv);
+    const float w = DitBf16ToFloat(weight[dst_i]);
+    square += w * w;
+  }
+  scratch[threadIdx.x] = square;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x / 2U; s > 0U; s >>= 1U) {
+    if (threadIdx.x < s) {
+      scratch[threadIdx.x] += scratch[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  const float scale = magnitude[row] / (sqrtf(scratch[0]) + 1.19209290e-7F);
+  const std::size_t delta_base = row * cols;
+  for (std::size_t col = threadIdx.x; col < cols; col += blockDim.x) {
+    const std::size_t dst_i = DitLoraDstIndex(row, col, cols, repack_qkv);
+    const float w = DitBf16ToFloat(weight[dst_i]);
+    const float calc = (w + delta[delta_base + col]) * scale;
+    const float merged = strength == 1.0F ? calc : w + strength * (calc - w);
+    weight[dst_i] = DitFloatToBf16(merged);
+  }
 }
 
 __global__ void DitAddLokrDeltaBf16Kernel(std::uint16_t* weight,
@@ -584,18 +619,10 @@ __global__ void DitAddLokrDeltaBf16Kernel(std::uint16_t* weight,
   const int r2 = row % w2_rows;
   const int c1 = col / w2_cols;
   const int c2 = col % w2_cols;
-  const float delta =
-      scale * w1[r1 * w1_cols + c1] * w2[r2 * w2_cols + c2];
-  std::size_t dst_i = i;
-  if (repack_qkv) {
-    const std::size_t u_row = static_cast<std::size_t>(row);
-    const std::size_t u_col = static_cast<std::size_t>(col);
-    const std::size_t qkv = u_row / 7168U;
-    const std::size_t rem = u_row % 7168U;
-    const std::size_t head = rem / 128U;
-    const std::size_t d = rem % 128U;
-    dst_i = ((head * 3U + qkv) * 128U + d) * cols + u_col;
-  }
+  const float delta = scale * w1[r1 * w1_cols + c1] * w2[r2 * w2_cols + c2];
+  const std::size_t dst_i =
+      DitLoraDstIndex(static_cast<std::size_t>(row),
+                      static_cast<std::size_t>(col), cols, repack_qkv);
   weight[dst_i] = DitFloatToBf16(DitBf16ToFloat(weight[dst_i]) + delta);
 }
 
@@ -611,9 +638,7 @@ bool ApplyLokrTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
   if (count == 0U) {
     return true;
   }
-  const bool quantized =
-      desc.dtype == DType::kInt8 || desc.dtype == DType::kFloat8E4M3;
-  const bool repack_qkv = (quantized || planar_qkv) &&
+  const bool repack_qkv = planar_qkv &&
                           desc.name.ends_with("attn.qkv_proj.weight") &&
                           rows == 21504U && cols != 0U;
   const unsigned threads = 256U;
@@ -649,6 +674,81 @@ bool ApplyLokrTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
   return true;
 }
 
+bool AccumulateLoraTermDelta(const TensorDescriptor& /*desc*/,
+                             const LoraTerm& term, std::size_t rows,
+                             std::size_t cols, std::size_t count,
+                             float alpha_scale, float beta,
+                             DeviceBuffer* delta_dev, hipStream_t stream,
+                             rocblas_handle blas, std::string* error) {
+  const auto& patch = *term.patch;
+  if (patch.diff.data) {
+    const auto diff_host = LoraFloats(patch.diff, 0, count);
+    DeviceBuffer diff_dev;
+    if (!diff_dev.Allocate(count * sizeof(float), error)) {
+      return false;
+    }
+    hipError_t status =
+        hipMemcpyAsync(diff_dev.data(), diff_host.data(), count * sizeof(float),
+                       hipMemcpyHostToDevice, stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("upload MiniMax H3 LoRA diff", status));
+      return false;
+    }
+    const float diff_alpha = alpha_scale;
+    const rocblas_status bstat =
+        rocblas_saxpy(blas, static_cast<rocblas_int>(count), &diff_alpha,
+                      diff_dev.As<float>(), 1, delta_dev->As<float>(), 1);
+    if (bstat != rocblas_status_success) {
+      SetError(error, "rocBLAS MiniMax H3 LoRA diff failed: " +
+                          std::to_string(static_cast<int>(bstat)));
+      return false;
+    }
+    status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("synchronize MiniMax H3 LoRA diff", status));
+      return false;
+    }
+    return true;
+  }
+  const std::size_t up_count = rows * static_cast<std::size_t>(patch.rank);
+  const std::size_t down_count = static_cast<std::size_t>(patch.rank) * cols;
+  const auto up_host = LoraFloats(patch.up, 0, up_count);
+  const auto down_host = LoraFloats(patch.down, 0, down_count);
+  DeviceBuffer up_dev;
+  DeviceBuffer down_dev;
+  if (!up_dev.Allocate(up_count * sizeof(float), error) ||
+      !down_dev.Allocate(down_count * sizeof(float), error)) {
+    return false;
+  }
+  if (hipMemcpyAsync(up_dev.data(), up_host.data(), up_count * sizeof(float),
+                     hipMemcpyHostToDevice, stream) != hipSuccess ||
+      hipMemcpyAsync(down_dev.data(), down_host.data(),
+                     down_count * sizeof(float), hipMemcpyHostToDevice,
+                     stream) != hipSuccess) {
+    SetError(error, "failed to upload MiniMax H3 LoRA factors");
+    return false;
+  }
+  const float alpha = patch.scale * alpha_scale;
+  const rocblas_status bstat = rocblas_sgemm(
+      blas, rocblas_operation_none, rocblas_operation_none,
+      static_cast<rocblas_int>(cols), static_cast<rocblas_int>(rows),
+      static_cast<rocblas_int>(patch.rank), &alpha, down_dev.As<float>(),
+      static_cast<rocblas_int>(cols), up_dev.As<float>(),
+      static_cast<rocblas_int>(patch.rank), &beta, delta_dev->As<float>(),
+      static_cast<rocblas_int>(cols));
+  if (bstat != rocblas_status_success) {
+    SetError(error, "rocBLAS MiniMax H3 LoRA SGEMM failed: " +
+                        std::to_string(static_cast<int>(bstat)));
+    return false;
+  }
+  hipError_t status = hipStreamSynchronize(stream);
+  if (status != hipSuccess) {
+    SetError(error, HipError("synchronize MiniMax H3 LoRA factors", status));
+    return false;
+  }
+  return true;
+}
+
 bool ApplyLoraTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
                     std::span<const LoraTerm> terms, hipStream_t stream,
                     rocblas_handle blas, std::string* error, bool planar_qkv) {
@@ -661,97 +761,73 @@ bool ApplyLoraTerms(const TensorDescriptor& desc, std::uint16_t* weight_storage,
   if (count == 0U) {
     return true;
   }
+  const bool repack_qkv = planar_qkv &&
+                          desc.name.ends_with("attn.qkv_proj.weight") &&
+                          rows == 21504U && cols != 0U;
   DeviceBuffer delta_dev;
   if (!delta_dev.Allocate(count * sizeof(float), error)) {
     return false;
   }
-  hipError_t status = hipMemsetAsync(delta_dev.data(), 0, count * sizeof(float),
-                                     stream);
+  hipError_t status =
+      hipMemsetAsync(delta_dev.data(), 0, count * sizeof(float), stream);
   if (status != hipSuccess) {
     SetError(error, HipError("zero MiniMax H3 LoRA delta", status));
     return false;
   }
+  bool has_additive_delta = false;
   for (const auto& term : terms) {
     const auto& patch = *term.patch;
     if (patch.base_row != 0 || patch.rows != static_cast<int>(rows) ||
-        patch.cols != static_cast<int>(cols) || patch.magnitude.data) {
-      SetError(error, "unsupported MiniMax H3 LoRA patch layout for " +
-                          desc.name);
+        patch.cols != static_cast<int>(cols)) {
+      SetError(error,
+               "unsupported MiniMax H3 LoRA patch layout for " + desc.name);
       return false;
     }
-    if (patch.diff.data) {
-      const auto diff_host = LoraFloats(patch.diff, 0, count);
-      DeviceBuffer diff_dev;
-      if (!diff_dev.Allocate(count * sizeof(float), error)) {
+    if (patch.magnitude.data != nullptr) {
+      DeviceBuffer dora_delta;
+      DeviceBuffer mag_dev;
+      if (!dora_delta.Allocate(count * sizeof(float), error) ||
+          !mag_dev.Allocate(rows * sizeof(float), error)) {
         return false;
       }
-      status = hipMemcpyAsync(diff_dev.data(), diff_host.data(),
-                              count * sizeof(float), hipMemcpyHostToDevice,
-                              stream);
+      status =
+          hipMemsetAsync(dora_delta.data(), 0, count * sizeof(float), stream);
       if (status != hipSuccess) {
-        SetError(error, HipError("upload MiniMax H3 LoRA diff", status));
+        SetError(error, HipError("zero MiniMax H3 DoRA delta", status));
         return false;
       }
-      const rocblas_status bstat =
-          rocblas_saxpy(blas, static_cast<rocblas_int>(count), &term.strength,
-                        diff_dev.As<float>(), 1, delta_dev.As<float>(), 1);
-      if (bstat != rocblas_status_success) {
-        SetError(error, "rocBLAS MiniMax H3 LoRA diff failed: " +
-                            std::to_string(static_cast<int>(bstat)));
+      if (!AccumulateLoraTermDelta(desc, term, rows, cols, count, 1.0F, 0.0F,
+                                   &dora_delta, stream, blas, error)) {
         return false;
       }
-      // Sync before per-term host vector and DeviceBuffer leave scope.
-      status = hipStreamSynchronize(stream);
+      const auto mag_host = LoraFloats(patch.magnitude, 0, rows);
+      if (hipMemcpyAsync(mag_dev.data(), mag_host.data(), rows * sizeof(float),
+                         hipMemcpyHostToDevice, stream) != hipSuccess) {
+        SetError(error, "failed to upload MiniMax H3 DoRA magnitude");
+        return false;
+      }
+      DitApplyDoraBf16Kernel<<<static_cast<unsigned>(rows), 256U, 0, stream>>>(
+          weight_storage, dora_delta.As<float>(), mag_dev.As<float>(), rows,
+          cols, term.strength, repack_qkv);
+      status = hipGetLastError();
+      if (status == hipSuccess) {
+        status = hipStreamSynchronize(stream);
+      }
       if (status != hipSuccess) {
-        SetError(error, HipError("synchronize MiniMax H3 LoRA diff", status));
+        SetError(error, HipError("apply MiniMax H3 DoRA delta", status));
         return false;
       }
       continue;
     }
-    const std::size_t up_count = rows * static_cast<std::size_t>(patch.rank);
-    const std::size_t down_count = static_cast<std::size_t>(patch.rank) * cols;
-    const auto up_host = LoraFloats(patch.up, 0, up_count);
-    const auto down_host = LoraFloats(patch.down, 0, down_count);
-    DeviceBuffer up_dev;
-    DeviceBuffer down_dev;
-    if (!up_dev.Allocate(up_count * sizeof(float), error) ||
-        !down_dev.Allocate(down_count * sizeof(float), error)) {
+    if (!AccumulateLoraTermDelta(desc, term, rows, cols, count, term.strength,
+                                 1.0F, &delta_dev, stream, blas, error)) {
       return false;
     }
-    if (hipMemcpyAsync(up_dev.data(), up_host.data(), up_count * sizeof(float),
-                       hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipMemcpyAsync(down_dev.data(), down_host.data(),
-                       down_count * sizeof(float), hipMemcpyHostToDevice,
-                       stream) != hipSuccess) {
-      SetError(error, "failed to upload MiniMax H3 LoRA factors");
-      return false;
-    }
-    const float alpha = patch.scale * term.strength;
-    const float beta = 1.0F;
-    const rocblas_status bstat = rocblas_sgemm(
-        blas, rocblas_operation_none, rocblas_operation_none,
-        static_cast<rocblas_int>(cols), static_cast<rocblas_int>(rows),
-        static_cast<rocblas_int>(patch.rank), &alpha, down_dev.As<float>(),
-        static_cast<rocblas_int>(cols), up_dev.As<float>(),
-        static_cast<rocblas_int>(patch.rank), &beta, delta_dev.As<float>(),
-        static_cast<rocblas_int>(cols));
-    if (bstat != rocblas_status_success) {
-      SetError(error, "rocBLAS MiniMax H3 LoRA SGEMM failed: " +
-                          std::to_string(static_cast<int>(bstat)));
-      return false;
-    }
-    // Sync before per-term host vectors and DeviceBuffers leave scope.
-    status = hipStreamSynchronize(stream);
-    if (status != hipSuccess) {
-      SetError(error, HipError("synchronize MiniMax H3 LoRA factors", status));
-      return false;
-    }
+    has_additive_delta = true;
   }
-  const bool quantized = desc.dtype == DType::kInt8 ||
-                         desc.dtype == DType::kFloat8E4M3;
-  const bool repack_qkv = (quantized || planar_qkv) &&
-                          desc.name.ends_with("attn.qkv_proj.weight") &&
-                          rows == 21504U && cols != 0U;
+  if (!has_additive_delta) {
+    return true;
+  }
   const unsigned threads = 256U;
   const unsigned blocks =
       static_cast<unsigned>((count + threads - 1U) / threads);
@@ -774,7 +850,8 @@ bool ApplyBf16WeightLorasWithHandle(const TensorDescriptor& desc,
                                     rocblas_handle* shared_blas,
                                     std::string* error,
                                     bool planar_qkv = false) {
-  if (loras == nullptr || weight_storage == nullptr || desc.shape.size() != 2U ||
+  if (loras == nullptr || weight_storage == nullptr ||
+      desc.shape.size() != 2U ||
       (loras->terms.empty() && loras->lokr_terms.empty())) {
     return true;
   }
@@ -962,8 +1039,8 @@ public:
       SetError(error, "cannot set rocBLAS DiT stream");
       return false;
     }
-    rocblas_status status = Execute(weight, input, output, batch, rows,
-                                    columns, plan->solution_index);
+    rocblas_status status = Execute(weight, input, output, batch, rows, columns,
+                                    plan->solution_index);
     if (status != rocblas_status_success && plan->solution_index != 0) {
       plan->solution_index = 0;
       status = Execute(weight, input, output, batch, rows, columns,
@@ -1042,13 +1119,18 @@ struct DitBlockWorkspace::Impl {
   DeviceBuffer storage;
   DeviceBuffer rope_cos;
   DeviceBuffer rope_sin;
+  DeviceBuffer rope_cos_f32;
+  DeviceBuffer rope_sin_f32;
   DeviceBuffer silu_lookup;
   std::unique_ptr<Bf16Gemm> gemm;
   std::mutex gemm_setup_mutex;
   std::mutex rope_mutex;
   std::vector<std::uint16_t> rope_cos_host;
   std::vector<std::uint16_t> rope_sin_host;
+  std::vector<float> rope_cos_f32_host;
+  std::vector<float> rope_sin_f32_host;
   bool rope_prepared{false};
+  bool rope_f32_prepared{false};
   std::atomic_bool accounting_claimed{false};
 };
 
@@ -1080,11 +1162,15 @@ std::shared_ptr<DitBlockWorkspace> DitBlockWorkspace::Create(
   impl->layout = MakeSharedWorkspaceLayout(options.rows, error);
   const std::size_t rope_bytes =
       options.rows * kDitRopeHalf * sizeof(std::uint16_t);
+  const std::size_t rope_f32_bytes =
+      options.rows * kDitRopeHalf * sizeof(float);
   constexpr std::size_t kBf16SiluLookupBytes = (1ULL << 16U) * sizeof(float);
   if (impl->layout.bytes == 0 ||
       !impl->storage.Allocate(impl->layout.bytes, error) ||
       !impl->rope_cos.Allocate(rope_bytes, error) ||
       !impl->rope_sin.Allocate(rope_bytes, error) ||
+      !impl->rope_cos_f32.Allocate(rope_f32_bytes, error) ||
+      !impl->rope_sin_f32.Allocate(rope_f32_bytes, error) ||
       (options.rows >= 32'768 &&
        !impl->silu_lookup.Allocate(kBf16SiluLookupBytes, error))) {
     return nullptr;
@@ -1124,7 +1210,8 @@ std::uint64_t DitBlockWorkspace::bytes() const noexcept {
   return impl_ == nullptr
              ? 0
              : impl_->storage.bytes() + impl_->rope_cos.bytes() +
-                   impl_->rope_sin.bytes() + impl_->silu_lookup.bytes() +
+                   impl_->rope_sin.bytes() + impl_->rope_cos_f32.bytes() +
+                   impl_->rope_sin_f32.bytes() + impl_->silu_lookup.bytes() +
                    (impl_->gemm ? impl_->gemm->workspace_bytes() : 0);
 }
 
@@ -1156,6 +1243,8 @@ struct DitBlockSession::Impl {
   DeviceBuffer row_map;
   DeviceBuffer rope_cos;
   DeviceBuffer rope_sin;
+  DeviceBuffer rope_cos_f32;
+  DeviceBuffer rope_sin_f32;
   DeviceBuffer modulation_attention;
   DeviceBuffer qkv;
   DeviceBuffer query;
@@ -1178,6 +1267,7 @@ struct DitBlockSession::Impl {
   std::uint64_t activation_bytes{0};
   std::uint64_t gemm_plan_validations{0};
   double load_ms{0.0};
+  double lora_merge_ms{0.0};
   bool constants_prepared{false};
 
   ~Impl() {
@@ -1328,6 +1418,7 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
   impl->staging = nullptr;
   if (options.loras != nullptr &&
       (!options.loras->terms.empty() || !options.loras->lokr_terms.empty())) {
+    const auto lora_begin = Clock::now();
     rocblas_handle lora_blas = nullptr;
     bool lora_ok = true;
     for (LoadedWeight* weight : {&impl->qkv_weight, &impl->output_weight,
@@ -1346,6 +1437,7 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
     if (!lora_ok) {
       return nullptr;
     }
+    impl->lora_merge_ms = Milliseconds(lora_begin, Clock::now());
   }
   if (impl->native_projections) {
     for (LoadedWeight* weight : {&impl->qkv_weight, &impl->output_weight,
@@ -1471,6 +1563,10 @@ std::unique_ptr<DitBlockSession> DitBlockSession::Create(
                        bf16_bytes(rope_elements));
   impl->rope_sin.Alias(workspace_impl->rope_sin.data(),
                        bf16_bytes(rope_elements));
+  impl->rope_cos_f32.Alias(workspace_impl->rope_cos_f32.data(),
+                           rope_elements * sizeof(float));
+  impl->rope_sin_f32.Alias(workspace_impl->rope_sin_f32.data(),
+                           rope_elements * sizeof(float));
   if (!impl->native_projections && options.validate_gemm_plans &&
       (!allocate_private(&impl->gemm_reference,
                          bf16_bytes(std::max(fc1_elements, qkv_elements))) ||
@@ -1632,6 +1728,78 @@ bool DitBlockSession::PrepareConstants(
   return true;
 }
 
+bool DitBlockSession::PrepareConstantsF32(
+    std::span<const std::uint16_t> modulation,
+    std::span<const float> rope_cos_f32, std::span<const float> rope_sin_f32,
+    const CancellationToken* cancellation, std::string* error) {
+  if (impl_ == nullptr) {
+    SetError(error, "invalid MiniMax H3 DiT constant preparation");
+    return false;
+  }
+  const std::size_t modulation_elements =
+      impl_->modulation_rows * kDitModulationSlots * kDitHiddenSize;
+  const std::size_t rope_elements = impl_->rows * kDitRopeHalf;
+  if (modulation.size() != modulation_elements ||
+      rope_cos_f32.size() != rope_elements ||
+      rope_sin_f32.size() != rope_elements) {
+    SetError(error,
+             "MiniMax H3 DiT FP32 constant tensor size differs from session");
+    return false;
+  }
+  if (IsCancelled(cancellation)) {
+    SetError(error, "MiniMax H3 DiT constant preparation cancelled");
+    return false;
+  }
+  const auto copy = [&](void* target, const void* source, std::size_t bytes,
+                        std::string_view label) {
+    const hipError_t status = hipMemcpyAsync(
+        target, source, bytes, hipMemcpyHostToDevice, impl_->stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError(label, status));
+      return false;
+    }
+    return true;
+  };
+  if (!copy(impl_->modulation.data(), modulation.data(),
+            modulation.size_bytes(), "copy H3 DiT modulation constant")) {
+    return false;
+  }
+  DitBlockWorkspace::Impl* workspace = impl_->workspace->impl_.get();
+  if (workspace == nullptr) {
+    SetError(error, "invalid MiniMax H3 shared RoPE workspace");
+    return false;
+  }
+  std::scoped_lock rope_lock(workspace->rope_mutex);
+  if (workspace->rope_f32_prepared) {
+    if (!std::ranges::equal(workspace->rope_cos_f32_host, rope_cos_f32) ||
+        !std::ranges::equal(workspace->rope_sin_f32_host, rope_sin_f32)) {
+      SetError(error, "MiniMax H3 shared FP32 RoPE constants differ");
+      return false;
+    }
+  } else {
+    workspace->rope_cos_f32_host.assign(rope_cos_f32.begin(),
+                                        rope_cos_f32.end());
+    workspace->rope_sin_f32_host.assign(rope_sin_f32.begin(),
+                                        rope_sin_f32.end());
+    if (!copy(workspace->rope_cos_f32.data(), rope_cos_f32.data(),
+              rope_cos_f32.size_bytes(),
+              "copy H3 DiT FP32 RoPE cosine constant") ||
+        !copy(workspace->rope_sin_f32.data(), rope_sin_f32.data(),
+              rope_sin_f32.size_bytes(),
+              "copy H3 DiT FP32 RoPE sine constant")) {
+      return false;
+    }
+  }
+  const hipError_t status = hipStreamSynchronize(impl_->stream);
+  if (status != hipSuccess) {
+    SetError(error, HipError("synchronize H3 DiT FP32 constants", status));
+    return false;
+  }
+  workspace->rope_f32_prepared = true;
+  impl_->constants_prepared = true;
+  return true;
+}
+
 bool DitBlockSession::RunPrepared(const DitPreparedInput& input,
                                   const CancellationToken* cancellation,
                                   std::span<std::uint16_t> output,
@@ -1644,10 +1812,11 @@ bool DitBlockSession::RunPreparedDevice(
     const std::uint16_t* hidden_device, const std::uint32_t* row_map_device,
     std::uint16_t* output_device, void* stream, bool input_rms_prepared,
     bool output_rms_required, const CancellationToken* cancellation,
-    DitBlockTelemetry* telemetry, std::string* error,
-    std::size_t active_rows, const std::uint16_t* rope_cos_override,
+    DitBlockTelemetry* telemetry, std::string* error, std::size_t active_rows,
+    const std::uint16_t* rope_cos_override,
     const std::uint16_t* rope_sin_override,
-    const DitAttentionHints& attention_hints) {
+    const DitAttentionHints& attention_hints,
+    const float* rope_cos_f32_override, const float* rope_sin_f32_override) {
   if (hidden_device == nullptr || row_map_device == nullptr ||
       output_device == nullptr || stream == nullptr) {
     SetError(error, "invalid MiniMax H3 DiT device run arguments");
@@ -1656,7 +1825,8 @@ bool DitBlockSession::RunPreparedDevice(
   return RunInternal({}, cancellation, {}, {}, {}, {}, telemetry, error,
                      hidden_device, row_map_device, output_device, stream,
                      input_rms_prepared, output_rms_required, active_rows,
-                     rope_cos_override, rope_sin_override, attention_hints);
+                     rope_cos_override, rope_sin_override, attention_hints,
+                     rope_cos_f32_override, rope_sin_f32_override);
 }
 
 bool DitBlockSession::Run(const DitBlockInput& input,
@@ -1700,7 +1870,8 @@ bool DitBlockSession::RunInternal(
     void* external_stream, bool input_rms_prepared, bool output_rms_required,
     std::size_t active_rows, const std::uint16_t* rope_cos_override,
     const std::uint16_t* rope_sin_override,
-    const DitAttentionHints& attention_hints) {
+    const DitAttentionHints& attention_hints,
+    const float* rope_cos_f32_override, const float* rope_sin_f32_override) {
   if (impl_ == nullptr || telemetry == nullptr || !impl_->constants_prepared) {
     SetError(error, "MiniMax H3 DiT constants are not prepared");
     return false;
@@ -1748,6 +1919,7 @@ bool DitBlockSession::RunInternal(
   telemetry->gemm_workspace_bytes =
       impl_->gemm ? impl_->gemm->workspace_bytes() : 0;
   telemetry->load_ms = impl_->load_ms;
+  telemetry->lora_merge_ms = impl_->lora_merge_ms;
   telemetry->scratch_address =
       reinterpret_cast<std::uintptr_t>(impl_->qkv.data());
 
@@ -1773,12 +1945,23 @@ bool DitBlockSession::RunInternal(
   }
 
   const auto rows = static_cast<std::uint32_t>(effective_rows);
+  const bool use_f32_rope =
+      (rope_cos_f32_override != nullptr && rope_sin_f32_override != nullptr) ||
+      (rope_cos_override == nullptr && rope_sin_override == nullptr &&
+       impl_->workspace != nullptr &&
+       impl_->workspace->impl_->rope_f32_prepared);
   const std::uint16_t* rope_cos = rope_cos_override != nullptr
                                       ? rope_cos_override
                                       : impl_->rope_cos.As<std::uint16_t>();
   const std::uint16_t* rope_sin = rope_sin_override != nullptr
                                       ? rope_sin_override
                                       : impl_->rope_sin.As<std::uint16_t>();
+  const float* rope_cos_f32 = rope_cos_f32_override != nullptr
+                                  ? rope_cos_f32_override
+                                  : impl_->rope_cos_f32.As<float>();
+  const float* rope_sin_f32 = rope_sin_f32_override != nullptr
+                                  ? rope_sin_f32_override
+                                  : impl_->rope_sin_f32.As<float>();
   const hipStream_t run_stream =
       device_run ? static_cast<hipStream_t>(external_stream) : impl_->stream;
   const auto snapshot = [&](std::span<std::uint16_t> target,
@@ -1825,15 +2008,24 @@ bool DitBlockSession::RunInternal(
                     "snapshot H3 packed attention modulation"))
         return false;
     }
-    dit_ops::LaunchQkv(impl_->qkv_weight.storage.As<std::uint16_t>(),
-                       impl_->modulation_attention.As<std::uint16_t>(),
-                       impl_->query_norm.storage.As<std::uint16_t>(),
-                       impl_->key_norm.storage.As<std::uint16_t>(),
-                       rope_cos,
-                       rope_sin,
-                       impl_->query.As<std::uint16_t>(),
-                       impl_->key.As<std::uint16_t>(),
-                       impl_->value.As<std::uint16_t>(), rows, run_stream);
+    if (use_f32_rope) {
+      dit_ops::LaunchQkv(impl_->qkv_weight.storage.As<std::uint16_t>(),
+                         impl_->modulation_attention.As<std::uint16_t>(),
+                         impl_->query_norm.storage.As<std::uint16_t>(),
+                         impl_->key_norm.storage.As<std::uint16_t>(),
+                         rope_cos_f32, rope_sin_f32,
+                         impl_->query.As<std::uint16_t>(),
+                         impl_->key.As<std::uint16_t>(),
+                         impl_->value.As<std::uint16_t>(), rows, run_stream);
+    } else {
+      dit_ops::LaunchQkv(impl_->qkv_weight.storage.As<std::uint16_t>(),
+                         impl_->modulation_attention.As<std::uint16_t>(),
+                         impl_->query_norm.storage.As<std::uint16_t>(),
+                         impl_->key_norm.storage.As<std::uint16_t>(), rope_cos,
+                         rope_sin, impl_->query.As<std::uint16_t>(),
+                         impl_->key.As<std::uint16_t>(),
+                         impl_->value.As<std::uint16_t>(), rows, run_stream);
+    }
     if (!CheckLaunch("H3 fused QKV projection/norm/RoPE", error))
       return false;
   } else {
@@ -1862,16 +2054,28 @@ bool DitBlockSession::RunInternal(
                           error)) {
       return false;
     }
-    dit_ops::LaunchGroupedQkvNormRope(
-        impl_->qkv.As<std::uint16_t>(),
-        impl_->query_norm.storage.As<std::uint16_t>(),
-        impl_->key_norm.storage.As<std::uint16_t>(),
-        rope_cos,
-        rope_sin, impl_->query.As<std::uint16_t>(),
-        impl_->key.As<std::uint16_t>(), impl_->value.As<std::uint16_t>(), rows,
-        kDitAttentionHeads, kDitHeadDimension, kDitRopeHalf, kDitNormEpsilon,
-        run_stream,
-        impl_->row_parallel_attention || effective_rows > kShortAttentionRows);
+    if (use_f32_rope) {
+      dit_ops::LaunchGroupedQkvNormRope(
+          impl_->qkv.As<std::uint16_t>(),
+          impl_->query_norm.storage.As<std::uint16_t>(),
+          impl_->key_norm.storage.As<std::uint16_t>(), rope_cos_f32,
+          rope_sin_f32, impl_->query.As<std::uint16_t>(),
+          impl_->key.As<std::uint16_t>(), impl_->value.As<std::uint16_t>(),
+          rows, kDitAttentionHeads, kDitHeadDimension, kDitRopeHalf,
+          kDitNormEpsilon, run_stream,
+          impl_->row_parallel_attention ||
+              effective_rows > kShortAttentionRows);
+    } else {
+      dit_ops::LaunchGroupedQkvNormRope(
+          impl_->qkv.As<std::uint16_t>(),
+          impl_->query_norm.storage.As<std::uint16_t>(),
+          impl_->key_norm.storage.As<std::uint16_t>(), rope_cos, rope_sin,
+          impl_->query.As<std::uint16_t>(), impl_->key.As<std::uint16_t>(),
+          impl_->value.As<std::uint16_t>(), rows, kDitAttentionHeads,
+          kDitHeadDimension, kDitRopeHalf, kDitNormEpsilon, run_stream,
+          impl_->row_parallel_attention ||
+              effective_rows > kShortAttentionRows);
+    }
     if (!CheckLaunch("H3 DiT grouped QKV norm/RoPE", error)) {
       return false;
     }
@@ -1887,6 +2091,7 @@ bool DitBlockSession::RunInternal(
           static_cast<std::uint32_t>(attention_hints.video_begin_row),
       .video_frame_rows =
           static_cast<std::uint32_t>(attention_hints.video_frame_rows),
+      .force_dense = attention_hints.force_dense,
   };
   if (impl_->native_projections) {
     dit_ops::LaunchProjectionAttention(
@@ -1926,8 +2131,8 @@ bool DitBlockSession::RunInternal(
   } else if (!impl_->gemm->Run(impl_->output_weight.storage.As<std::uint16_t>(),
                                impl_->attention_heads.As<std::uint16_t>(),
                                impl_->attention_output.As<std::uint16_t>(),
-                               effective_rows, kDitHiddenSize, kDitAttentionWidth,
-                               run_stream, error)) {
+                               effective_rows, kDitHiddenSize,
+                               kDitAttentionWidth, run_stream, error)) {
     return false;
   }
   if (!snapshot(attention_output, impl_->attention_output,
@@ -1991,8 +2196,8 @@ bool DitBlockSession::RunInternal(
   } else if (!impl_->gemm->Run(impl_->fc2_weight.storage.As<std::uint16_t>(),
                                impl_->activated.As<std::uint16_t>(),
                                impl_->mlp_output.As<std::uint16_t>(),
-                               effective_rows, kDitHiddenSize, kDitFeedForwardSize,
-                               run_stream, error)) {
+                               effective_rows, kDitHiddenSize,
+                               kDitFeedForwardSize, run_stream, error)) {
     return false;
   }
   if (output_rms_required) {
@@ -2121,6 +2326,10 @@ std::uint64_t DitBlockSession::gemm_plan_validations() const noexcept {
 
 double DitBlockSession::load_ms() const noexcept {
   return impl_ == nullptr ? 0.0 : impl_->load_ms;
+}
+
+double DitBlockSession::lora_merge_ms() const noexcept {
+  return impl_ == nullptr ? 0.0 : impl_->lora_merge_ms;
 }
 
 bool ApplyBf16WeightLoras(const TensorDescriptor& descriptor,

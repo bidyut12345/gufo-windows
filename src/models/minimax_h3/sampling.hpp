@@ -82,6 +82,9 @@ struct SigmaSchedule {
 
 [[nodiscard]] std::optional<SigmaSchedule> BuildServingSchedule(
     int evaluations, std::string* error = nullptr);
+[[nodiscard]] std::optional<SigmaSchedule> BuildServingSchedule(
+    int evaluations, const GenerationGeometry& geometry,
+    std::string* error = nullptr);
 
 struct TimeRowSchedule {
   std::vector<std::uint32_t> video_rows;
@@ -258,6 +261,15 @@ struct EulerStepPlan {
 [[nodiscard]] bool HipCfgCombine(void* cond_f32, const void* uncond_f32,
                                  std::size_t elements, float cfg_scale,
                                  void* stream, std::string* error = nullptr);
+
+// Boosts spatial high-frequency components of patchified video velocity
+// [latent_frames, patch_rows, patch_cols, patch_width] in F32.
+// src_f32 and dst_f32 must be disjoint device buffers.
+[[nodiscard]] bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
+                                            int latent_frames, int patch_rows,
+                                            int patch_cols, int patch_width,
+                                            float boost, void* stream,
+                                            std::string* error = nullptr);
 
 }  // namespace gufo::minimax_h3
 

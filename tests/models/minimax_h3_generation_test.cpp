@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/platform/os_info.hpp"
+#include "src/models/minimax_h3/conditioning.hpp"
 #include "src/models/minimax_h3/generation.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/lora.hpp"
@@ -457,8 +458,7 @@ void TestCfgParameters() {
   params->cfg_scale = 3.5F;
   Check(h3::ValidateGenerationParameters(*params, &error),
         "valid cfg_scale passes validation");
-  const std::string json =
-      h3::GenerationParametersJson(*params, 42, "abc123");
+  const std::string json = h3::GenerationParametersJson(*params, 42, "abc123");
   Check(json.find("\"cfg_scale\": 3.5") != std::string::npos,
         "parameters JSON records cfg_scale");
   params->cfg_scale = 0.5F;
@@ -480,10 +480,12 @@ void WriteTinySafetensors(
   for (std::size_t idx = 0; idx < tensors.size(); ++idx) {
     const auto& [name, dtype, shape, vals] = tensors[idx];
     const std::size_t nbytes = vals.size() * sizeof(float);
-    if (idx != 0) header << ',';
+    if (idx != 0)
+      header << ',';
     header << '"' << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[";
     for (std::size_t s = 0; s < shape.size(); ++s) {
-      if (s != 0) header << ',';
+      if (s != 0)
+        header << ',';
       header << shape[s];
     }
     header << "],\"data_offsets\":[" << offset << ',' << (offset + nbytes)
@@ -535,7 +537,8 @@ void TestLoraAdalnLinearSchema() {
       });
 
   const auto base_shape = [](std::string_view name) -> std::vector<int> {
-    if (name == "blocks.0.attn.qkv_proj.weight") return {16, 8};
+    if (name == "blocks.0.attn.qkv_proj.weight")
+      return {16, 8};
     if (name == "blocks.0.adaln_proj.linear.weight" ||
         name == "final_layer.adaln_proj.linear.weight") {
       return {16, 8};
@@ -550,7 +553,8 @@ void TestLoraAdalnLinearSchema() {
   bool saw_block0 = false;
   bool saw_final = false;
   for (const auto& patch : loaded.lora->patches()) {
-    if (patch.target == "blocks.0.adaln_proj.linear.weight") saw_block0 = true;
+    if (patch.target == "blocks.0.adaln_proj.linear.weight")
+      saw_block0 = true;
     if (patch.target == "final_layer.adaln_proj.linear.weight") {
       saw_final = true;
     }
@@ -558,6 +562,60 @@ void TestLoraAdalnLinearSchema() {
   Check(saw_block0 && saw_final,
         "AdaLN LoRA keys resolve to .adaln_proj.linear.weight targets");
   std::filesystem::remove_all(root, ignored);
+}
+
+void TestRef2vaParametersAndSizes() {
+  std::string error;
+  auto params = h3::ResolveGenerationPreset("exact", &error);
+  Check(params.has_value(), "exact preset resolves for Ref2VA tests");
+  if (!params.has_value()) {
+    return;
+  }
+  params->vae_fp32 = true;
+  params->ref_token_upscale = true;
+  params->ref_min_long_edge = 768;
+  params->ref_max_vision_tokens = 4096;
+  params->hf_detail_boost = 0.35F;
+  params->hf_detail_start_ratio = 0.60F;
+  params->face_refine = true;
+  params->face_refine_denoise = 0.35F;
+  params->face_refine_steps = 8;
+  params->face_refine_size = 512;
+  Check(h3::ValidateGenerationParameters(*params, &error),
+        "valid Ref2VA and face-refine parameters pass validation");
+
+  auto bad = *params;
+  bad.hf_detail_boost = 3.0F;
+  Check(!h3::ValidateGenerationParameters(bad, &error),
+        "out-of-range hf_detail_boost rejected");
+  bad = *params;
+  bad.face_refine_denoise = 0.01F;
+  Check(!h3::ValidateGenerationParameters(bad, &error),
+        "out-of-range face_refine_denoise rejected");
+  bad = *params;
+  bad.face_refine_size = 500;
+  Check(!h3::ValidateGenerationParameters(bad, &error),
+        "unaligned face_refine_size rejected");
+
+  std::vector<gufo::core::Image> refs(2);
+  refs[0].width = 480;
+  refs[0].height = 640;  // 3:4 portrait
+  refs[1].width = 1024;
+  refs[1].height = 512;  // 2:1 sheet
+  const auto upscaled =
+      h3::ComputeReferenceTargetSizes(refs, true, 768, 4096, 1024, 576);
+  Check(upscaled.size() == 2U, "computed two reference target sizes");
+  Check(upscaled[0].width >= 256 && upscaled[0].height >= 768 &&
+            upscaled[0].height > upscaled[0].width,
+        "portrait ref keeps portrait aspect and upscales long edge >= 768");
+  Check(upscaled[1].width >= 768 && upscaled[1].width > upscaled[1].height,
+        "landscape sheet keeps landscape aspect and >= 768 long edge");
+  const auto clipped =
+      h3::ComputeReferenceTargetSizes(refs, true, 1024, 512, 1024, 576);
+  const int tok0 = (clipped[0].width / 32) * (clipped[0].height / 32);
+  const int tok1 = (clipped[1].width / 32) * (clipped[1].height / 32);
+  Check(tok0 + tok1 <= 2048,
+        "vision token budget caps oversized multi-reference grids");
 }
 
 }  // namespace
@@ -571,6 +629,7 @@ int main() {
   TestAtomicLatents();
   TestCfgParameters();
   TestLoraAdalnLinearSchema();
+  TestRef2vaParametersAndSizes();
 #if !defined(ENGINE_ENABLE_HIP)
   h3::GenerationTelemetry telemetry;
   std::string error;

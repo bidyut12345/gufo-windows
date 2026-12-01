@@ -44,6 +44,10 @@ std::optional<GenerationParameters> ResolveGenerationPreset(
     p.frames = name == "development-256" ? 65 : 121;
     p.evaluations = name == "development-256" ? 8 : 30;
     p.cfg_scale = name == "development-256" ? 1.0F : 3.0F;
+    if (name == "development-256") {
+      p.decode_audio = false;
+      p.mux = false;
+    }
     return p;
   }
   if (name == "exact-1344x768" || name == "768p" || name == "fullres") {

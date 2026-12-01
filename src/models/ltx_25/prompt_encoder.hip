@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 
+#include "src/core/platform/mapped_file.hpp"
 #include "src/models/ltx_25/comfy_quant.hip.hpp"
 #include "src/models/ltx_25/tokenizer.hpp"
 
@@ -20,21 +21,6 @@ constexpr int kFullHeadDim = 512;
 constexpr int kFullKvHeads = 1;
 constexpr int kSlidingWindow = 1024;
 constexpr float kRmsEps = 1.0e-6F;
-
-__global__ void GatherEmbedKernel(const std::uint16_t* embed_table,
-                                  const std::uint32_t* token_ids,
-                                  std::uint16_t* dst, int seq_len,
-                                  int hidden_size, float scale) {
-  const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int row = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
-  if (row >= seq_len || col >= hidden_size) return;
-  const std::uint32_t tid = token_ids[row];
-  const float val =
-      Bf16ToFloat(embed_table[static_cast<std::size_t>(tid) * hidden_size +
-                              col]) *
-      scale;
-  dst[static_cast<std::size_t>(row) * hidden_size + col] = FloatToBf16(val);
-}
 
 __global__ void RmsNormBf16Kernel(const std::uint16_t* x,
                                   const std::uint16_t* weight,
@@ -66,24 +52,27 @@ __global__ void RmsNormBf16Kernel(const std::uint16_t* x,
 
 __global__ void ApplyRopeHeadsKernel(std::uint16_t* x, int seq_len,
                                      int num_heads, int head_dim,
-                                     int rotary_dim, float theta) {
+                                     int rotary_dim, float theta,
+                                     bool proportional) {
   const int pair = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int h = static_cast<int>(blockIdx.y);
   const int pos = static_cast<int>(blockIdx.z);
-  const int half = rotary_dim / 2;
-  if (pos >= seq_len || h >= num_heads || pair >= half) return;
+  const int rot_pairs = rotary_dim / 2;
+  if (pos >= seq_len || h >= num_heads || pair >= rot_pairs) return;
 
+  const int freq_denom = proportional ? head_dim : rotary_dim;
+  const int half_stride = proportional ? (head_dim / 2) : rot_pairs;
   const float freq =
-      powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(rotary_dim));
+      powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(freq_denom));
   const float angle = static_cast<float>(pos) * freq;
   const float c = cosf(angle);
   const float s = sinf(angle);
   const std::size_t base =
       (static_cast<std::size_t>(pos) * num_heads + h) * head_dim;
   const float x0 = Bf16ToFloat(x[base + pair]);
-  const float x1 = Bf16ToFloat(x[base + pair + half]);
+  const float x1 = Bf16ToFloat(x[base + pair + half_stride]);
   x[base + pair] = FloatToBf16(x0 * c - x1 * s);
-  x[base + pair + half] = FloatToBf16(x0 * s + x1 * c);
+  x[base + pair + half_stride] = FloatToBf16(x0 * s + x1 * c);
 }
 
 __global__ void CausalAttentionKernel(const std::uint16_t* q,
@@ -105,41 +94,77 @@ __global__ void CausalAttentionKernel(const std::uint16_t* q,
   const int k_start =
       window_size > 0 ? max(0, q_pos - window_size + 1) : 0;
 
-  extern __shared__ float smem[];  // seq_len floats for probs
-  float max_score = -1.0e30F;
+  constexpr int kTile = 64;
+  constexpr int kMaxHeadDim = 512;
+  __shared__ float s_scores[kTile];
+  __shared__ float s_q[kMaxHeadDim];
+  __shared__ float s_acc[kMaxHeadDim];
+  __shared__ float s_state[3];  // m_prev, l_prev, alpha
+
+  for (int d = tid; d < head_dim; d += blockDim.x) {
+    s_q[d] = Bf16ToFloat(q[q_base + d]);
+    s_acc[d] = 0.0F;
+  }
   if (tid == 0) {
-    for (int k_pos = k_start; k_pos <= q_pos; ++k_pos) {
+    s_state[0] = -1.0e30F;
+    s_state[1] = 0.0F;
+    s_state[2] = 0.0F;
+  }
+  __syncthreads();
+
+  for (int tile_start = k_start; tile_start <= q_pos; tile_start += kTile) {
+    const int tile_end = min(q_pos + 1, tile_start + kTile);
+    const int tile_len = tile_end - tile_start;
+
+    for (int t = tid; t < tile_len; t += blockDim.x) {
+      const int k_pos = tile_start + t;
       const std::size_t k_base =
           (static_cast<std::size_t>(k_pos) * num_kv_heads + kv_h) * head_dim;
       float dot = 0.0F;
       for (int d = 0; d < head_dim; ++d) {
-        dot += Bf16ToFloat(q[q_base + d]) * Bf16ToFloat(k[k_base + d]);
+        dot += s_q[d] * Bf16ToFloat(k[k_base + d]);
       }
-      const float sc = dot * scale;
-      smem[k_pos] = sc;
-      if (sc > max_score) max_score = sc;
+      s_scores[t] = dot * scale;
     }
-    float sum_exp = 0.0F;
-    for (int k_pos = k_start; k_pos <= q_pos; ++k_pos) {
-      const float p = expf(smem[k_pos] - max_score);
-      smem[k_pos] = p;
-      sum_exp += p;
-    }
-    const float inv_sum = sum_exp > 0.0F ? 1.0F / sum_exp : 0.0F;
-    for (int k_pos = k_start; k_pos <= q_pos; ++k_pos) {
-      smem[k_pos] *= inv_sum;
-    }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  for (int d = tid; d < head_dim; d += blockDim.x) {
-    float acc = 0.0F;
-    for (int k_pos = k_start; k_pos <= q_pos; ++k_pos) {
-      const std::size_t v_base =
-          (static_cast<std::size_t>(k_pos) * num_kv_heads + kv_h) * head_dim;
-      acc += smem[k_pos] * Bf16ToFloat(v[v_base + d]);
+    if (tid == 0) {
+      float m_tile = -1.0e30F;
+      for (int t = 0; t < tile_len; ++t) {
+        if (s_scores[t] > m_tile) m_tile = s_scores[t];
+      }
+      const float m_prev = s_state[0];
+      const float m_new = fmaxf(m_prev, m_tile);
+      const float alpha = m_prev > -1.0e20F ? expf(m_prev - m_new) : 0.0F;
+      float l_tile = 0.0F;
+      for (int t = 0; t < tile_len; ++t) {
+        const float p = expf(s_scores[t] - m_new);
+        s_scores[t] = p;
+        l_tile += p;
+      }
+      s_state[0] = m_new;
+      s_state[1] = s_state[1] * alpha + l_tile;
+      s_state[2] = alpha;
     }
-    out[q_base + d] = FloatToBf16(acc);
+    __syncthreads();
+
+    const float alpha = s_state[2];
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+      float acc = s_acc[d] * alpha;
+      for (int t = 0; t < tile_len; ++t) {
+        const int k_pos = tile_start + t;
+        const std::size_t v_base =
+            (static_cast<std::size_t>(k_pos) * num_kv_heads + kv_h) * head_dim;
+        acc += s_scores[t] * Bf16ToFloat(v[v_base + d]);
+      }
+      s_acc[d] = acc;
+    }
+    __syncthreads();
+  }
+
+  const float inv_l = s_state[1] > 0.0F ? 1.0F / s_state[1] : 0.0F;
+  for (int d = tid; d < head_dim; d += blockDim.x) {
+    out[q_base + d] = FloatToBf16(s_acc[d] * inv_l);
   }
 }
 
@@ -226,13 +251,7 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
     if (error != nullptr) *error = "missing model.embed_tokens.weight";
     return false;
   }
-  DeviceBuffer d_embed_table;
-  if (!UploadTensorBf16(inventory, embed_desc->name, &d_embed_table, stream,
-                        error)) {
-    return false;
-  }
 
-  DeviceBuffer d_token_ids;
   DeviceBuffer d_hidden;
   DeviceBuffer d_normed;
   DeviceBuffer d_packed_hidden;
@@ -241,26 +260,76 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
   const std::size_t packed_bytes = static_cast<std::size_t>(seq_len) *
                                    (kNumLayers + 1) * kHiddenSize *
                                    sizeof(std::uint16_t);
-  if (!d_token_ids.Allocate(token_ids.size() * sizeof(std::uint32_t), error) ||
-      !d_hidden.Allocate(hidden_bytes, error) ||
+  if (!d_hidden.Allocate(hidden_bytes, error) ||
       !d_normed.Allocate(hidden_bytes, error) ||
       !d_packed_hidden.Allocate(packed_bytes, error)) {
     return false;
   }
-  if (hipMemcpyAsync(d_token_ids.ptr, token_ids.data(),
-                     token_ids.size() * sizeof(std::uint32_t),
-                     hipMemcpyHostToDevice, stream) != hipSuccess) {
-    if (error != nullptr) *error = "hipMemcpyAsync failed for token_ids";
-    return false;
-  }
 
   const float embed_scale = std::sqrt(static_cast<float>(kHiddenSize));
-  hipLaunchKernelGGL(
-      GatherEmbedKernel,
-      dim3((kHiddenSize + 31) / 32, (seq_len + 7) / 8), dim3(32, 8), 0,
-      stream, d_embed_table.As<std::uint16_t>(), d_token_ids.As<std::uint32_t>(),
-      d_hidden.As<std::uint16_t>(), seq_len, kHiddenSize, embed_scale);
-  d_embed_table.Reset();
+  {
+    const auto shard_path = inventory.model_root() / embed_desc->shard;
+    std::string open_err;
+    platform::PlatformFile file = platform::OpenReadFile(shard_path, &open_err);
+    if (!platform::FileValid(file)) {
+      if (error != nullptr) {
+        *error = "cannot open shard " + shard_path.string() + ": " + open_err;
+      }
+      return false;
+    }
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(kHiddenSize) * sizeof(std::uint16_t);
+    std::vector<std::uint16_t> host_embed(
+        static_cast<std::size_t>(seq_len) * kHiddenSize);
+    const std::uint64_t vocab_rows =
+        embed_desc->shape.empty() ? 0ULL : embed_desc->shape[0];
+    for (int row = 0; row < seq_len; ++row) {
+      const std::uint64_t tid = token_ids[row];
+      if (tid >= vocab_rows) {
+        platform::CloseFile(file);
+        if (error != nullptr) {
+          *error = "token id out of range for model.embed_tokens.weight";
+        }
+        return false;
+      }
+      std::uint16_t* dst_row =
+          host_embed.data() + static_cast<std::size_t>(row) * kHiddenSize;
+      const std::uint64_t off =
+          embed_desc->file_offset + tid * static_cast<std::uint64_t>(row_bytes);
+      std::size_t done = 0;
+      while (done < row_bytes) {
+        const std::size_t r = platform::ReadFileAt(
+            file, reinterpret_cast<std::byte*>(dst_row) + done,
+            row_bytes - done, off + done);
+        if (r == 0) break;
+        done += r;
+      }
+      if (done != row_bytes) {
+        platform::CloseFile(file);
+        if (error != nullptr) {
+          *error = "short read gathering model.embed_tokens.weight row";
+        }
+        return false;
+      }
+      for (int c = 0; c < kHiddenSize; ++c) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(dst_row[c]) << 16U;
+        float val = 0.0F;
+        std::memcpy(&val, &bits, 4);
+        val *= embed_scale;
+        std::uint32_t obits = 0;
+        std::memcpy(&obits, &val, 4);
+        obits += 0x7FFFU + ((obits >> 16U) & 1U);
+        dst_row[c] = static_cast<std::uint16_t>(obits >> 16U);
+      }
+    }
+    platform::CloseFile(file);
+    if (hipMemcpyAsync(d_hidden.ptr, host_embed.data(), hidden_bytes,
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+      if (error != nullptr) *error = "hipMemcpyAsync failed for token embeds";
+      return false;
+    }
+    (void)hipStreamSynchronize(stream);
+  }
 
   hipLaunchKernelGGL(
       PackLayerHiddenPerTokenRmsKernel, dim3(seq_len), dim3(256), 0, stream,
@@ -386,21 +455,25 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
                        0, stream, d_k.As<std::uint16_t>(),
                        w_k_norm.As<std::uint16_t>(), d_k.As<std::uint16_t>(),
                        seq_len * kv_heads, head_dim, kRmsEps);
+    if (is_full) {
+      hipLaunchKernelGGL(RmsNormBf16Kernel, dim3(seq_len * kv_heads), dim3(256),
+                         0, stream, d_v.As<std::uint16_t>(), nullptr,
+                         d_v.As<std::uint16_t>(), seq_len * kv_heads, head_dim,
+                         kRmsEps);
+    }
 
     const int half_rot = rotary_dim / 2;
     hipLaunchKernelGGL(ApplyRopeHeadsKernel,
                        dim3((half_rot + 63) / 64, kNumHeads, seq_len), dim3(64),
                        0, stream, d_q.As<std::uint16_t>(), seq_len, kNumHeads,
-                       head_dim, rotary_dim, rope_theta);
+                       head_dim, rotary_dim, rope_theta, is_full);
     hipLaunchKernelGGL(ApplyRopeHeadsKernel,
                        dim3((half_rot + 63) / 64, kv_heads, seq_len), dim3(64),
                        0, stream, d_k.As<std::uint16_t>(), seq_len, kv_heads,
-                       head_dim, rotary_dim, rope_theta);
+                       head_dim, rotary_dim, rope_theta, is_full);
 
     hipLaunchKernelGGL(CausalAttentionKernel, dim3(seq_len, kNumHeads),
-                       dim3(256),
-                       static_cast<std::size_t>(seq_len) * sizeof(float),
-                       stream, d_q.As<std::uint16_t>(),
+                       dim3(128), 0, stream, d_q.As<std::uint16_t>(),
                        d_k.As<std::uint16_t>(), d_v.As<std::uint16_t>(),
                        d_attn_out.As<std::uint16_t>(), seq_len, kNumHeads,
                        kv_heads, head_dim, window);
@@ -494,11 +567,38 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
         0, stream, d_hidden.As<std::uint16_t>(), d_hidden.As<std::uint16_t>(),
         d_mlp_out.As<std::uint16_t>(), hidden_elems, layer_scalar);
 
+    if (layer == kNumLayers - 1 && inventory.FindTensor("model.norm.weight")) {
+      DeviceBuffer w_final_norm;
+      if (!UploadTensorBf16(inventory, "model.norm.weight", &w_final_norm,
+                            stream, error)) {
+        return false;
+      }
+      hipLaunchKernelGGL(RmsNormBf16Kernel, dim3(seq_len), dim3(256), 0, stream,
+                         d_hidden.As<std::uint16_t>(),
+                         w_final_norm.As<std::uint16_t>(),
+                         d_hidden.As<std::uint16_t>(), seq_len, kHiddenSize,
+                         kRmsEps);
+      (void)hipStreamSynchronize(stream);
+    }
+
     hipLaunchKernelGGL(
         PackLayerHiddenPerTokenRmsKernel, dim3(seq_len), dim3(256), 0, stream,
         d_hidden.As<std::uint16_t>(), d_packed_hidden.As<std::uint16_t>(),
         seq_len, layer + 1, kNumLayers + 1, kHiddenSize, kRmsEps);
+    (void)hipStreamSynchronize(stream);
   }
+
+  // Free layer scratch buffers before allocating final projection buffers.
+  d_q.Reset();
+  d_k.Reset();
+  d_v.Reset();
+  d_attn_out.Reset();
+  d_proj_out.Reset();
+  d_gate.Reset();
+  d_up.Reset();
+  d_mlp_out.Reset();
+  d_hidden.Reset();
+  d_normed.Reset();
 
   // Project packed [seq_len, 49 * 3840] -> video [seq_len, 4096] & audio [seq_len, 2048]
   const auto* v_proj_desc = inventory.FindTensor(
@@ -511,41 +611,46 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
     }
     return false;
   }
-  DeviceBuffer w_v_proj, b_v_proj, w_a_proj, b_a_proj;
-  int vp_r = 0, vp_c = 0, ap_r = 0, ap_c = 0;
-  if (!UploadAndDequantLinearWeight(inventory, *v_proj_desc, false, nullptr,
-                                    nullptr, &w_v_proj, &vp_r, &vp_c, stream,
-                                    error) ||
-      !UploadTensorBf16(inventory,
-                        "text_embedding_projection.video_aggregate_embed.bias",
-                        &b_v_proj, stream, error) ||
-      !UploadAndDequantLinearWeight(inventory, *a_proj_desc, false, nullptr,
-                                        nullptr, &w_a_proj, &ap_r, &ap_c, stream,
-                                        error) ||
-      !UploadTensorBf16(inventory,
-                        "text_embedding_projection.audio_aggregate_embed.bias",
-                        &b_a_proj, stream, error)) {
-    return false;
+  {
+    DeviceBuffer w_v_proj, b_v_proj;
+    int vp_r = 0, vp_c = 0;
+    if (!UploadAndDequantLinearWeight(inventory, *v_proj_desc, false, nullptr,
+                                      nullptr, &w_v_proj, &vp_r, &vp_c, stream,
+                                      error) ||
+        !UploadTensorBf16(
+            inventory, "text_embedding_projection.video_aggregate_embed.bias",
+            &b_v_proj, stream, error) ||
+        !out->video_context.Allocate(
+            static_cast<std::size_t>(seq_len) * vp_r * sizeof(std::uint16_t),
+            error) ||
+        !LinearBf16(handle, d_packed_hidden.As<std::uint16_t>(),
+                    w_v_proj.As<std::uint16_t>(), b_v_proj.As<std::uint16_t>(),
+                    out->video_context.As<std::uint16_t>(), seq_len, vp_r,
+                    vp_c, stream, error)) {
+      return false;
+    }
+    (void)hipStreamSynchronize(stream);
   }
-  if (!out->video_context.Allocate(
-          static_cast<std::size_t>(seq_len) * vp_r * sizeof(std::uint16_t),
-          error) ||
-      !out->audio_context.Allocate(
-          static_cast<std::size_t>(seq_len) * ap_r * sizeof(std::uint16_t),
-          error)) {
-    return false;
+  {
+    DeviceBuffer w_a_proj, b_a_proj;
+    int ap_r = 0, ap_c = 0;
+    if (!UploadAndDequantLinearWeight(inventory, *a_proj_desc, false, nullptr,
+                                      nullptr, &w_a_proj, &ap_r, &ap_c, stream,
+                                      error) ||
+        !UploadTensorBf16(
+            inventory, "text_embedding_projection.audio_aggregate_embed.bias",
+            &b_a_proj, stream, error) ||
+        !out->audio_context.Allocate(
+            static_cast<std::size_t>(seq_len) * ap_r * sizeof(std::uint16_t),
+            error) ||
+        !LinearBf16(handle, d_packed_hidden.As<std::uint16_t>(),
+                    w_a_proj.As<std::uint16_t>(), b_a_proj.As<std::uint16_t>(),
+                    out->audio_context.As<std::uint16_t>(), seq_len, ap_r,
+                    ap_c, stream, error)) {
+      return false;
+    }
+    (void)hipStreamSynchronize(stream);
   }
-  if (!LinearBf16(handle, d_packed_hidden.As<std::uint16_t>(),
-                  w_v_proj.As<std::uint16_t>(), b_v_proj.As<std::uint16_t>(),
-                  out->video_context.As<std::uint16_t>(), seq_len, vp_r, vp_c,
-                  stream, error) ||
-      !LinearBf16(handle, d_packed_hidden.As<std::uint16_t>(),
-                  w_a_proj.As<std::uint16_t>(), b_a_proj.As<std::uint16_t>(),
-                  out->audio_context.As<std::uint16_t>(), seq_len, ap_r, ap_c,
-                  stream, error)) {
-    return false;
-  }
-  (void)hipStreamSynchronize(stream);
   return true;
 }
 

@@ -88,6 +88,102 @@ bool PrepareKeyframe(const core::Image& decoded, int canvas_width,
   return true;
 }
 
+std::vector<ReferenceTargetSize> ComputeReferenceTargetSizes(
+    std::span<const core::Image> ref_images, bool ref_token_upscale,
+    int ref_min_long_edge, int ref_max_vision_tokens, int fallback_width,
+    int fallback_height) {
+  auto snap_dim = [](double value) {
+    return std::max(kH3CanvasMultiple,
+                    static_cast<int>(std::llround(
+                        std::nearbyint(value / kH3CanvasMultiple))) *
+                        kH3CanvasMultiple);
+  };
+  auto snap_aspect_locked = [&](double target_w_f, double target_h_f,
+                                double aspect) -> ReferenceTargetSize {
+    int tw = 0;
+    int th = 0;
+    if (aspect >= 1.0) {
+      tw = snap_dim(target_w_f);
+      th = snap_dim(static_cast<double>(tw) / aspect);
+    } else {
+      th = snap_dim(target_h_f);
+      tw = snap_dim(static_cast<double>(th) * aspect);
+    }
+    while (static_cast<std::int64_t>(tw) * th <
+           image_processor::kVisionMinimumPixels) {
+      if (aspect >= 1.0) {
+        tw += kH3CanvasMultiple;
+        th = std::max(kH3CanvasMultiple,
+                      snap_dim(static_cast<double>(tw) / aspect));
+      } else {
+        th += kH3CanvasMultiple;
+        tw = std::max(kH3CanvasMultiple,
+                      snap_dim(static_cast<double>(th) * aspect));
+      }
+    }
+    return {tw, th};
+  };
+  const double max_total_tokens = static_cast<double>(
+      ref_token_upscale ? std::max(2048, ref_max_vision_tokens) : 2048);
+  std::vector<ReferenceTargetSize> target_sizes;
+  target_sizes.reserve(ref_images.size());
+  double total_vision_tokens = 0.0;
+  for (const core::Image& ref : ref_images) {
+    const double w =
+        static_cast<double>(std::max<std::uint32_t>(1U, ref.width));
+    const double h =
+        static_cast<double>(std::max<std::uint32_t>(1U, ref.height));
+    const double aspect = w / h;
+    double target_w_f = w;
+    double target_h_f = h;
+    if (ref_token_upscale) {
+      const double long_edge = std::max(w, h);
+      const double min_long = static_cast<double>(ref_min_long_edge);
+      const double max_long = std::max(min_long, 1280.0);
+      const double desired_long = std::clamp(long_edge, min_long, max_long);
+      const double scale = desired_long / long_edge;
+      target_w_f = w * scale;
+      target_h_f = h * scale;
+      if (std::min(target_w_f, target_h_f) > 1024.0) {
+        const double cap = 1024.0 / std::min(target_w_f, target_h_f);
+        target_w_f *= cap;
+        target_h_f *= cap;
+      }
+    } else {
+      constexpr double kMaxReferenceShortEdge = 768.0;
+      const double short_edge = std::min(w, h);
+      const double desired_short = std::min(
+          kMaxReferenceShortEdge,
+          static_cast<double>(std::min(fallback_width, fallback_height)));
+      const double target_short =
+          std::min(kMaxReferenceShortEdge, std::max(short_edge, desired_short));
+      const double scale = target_short / short_edge;
+      target_w_f = w * scale;
+      target_h_f = h * scale;
+    }
+    const ReferenceTargetSize snapped =
+        snap_aspect_locked(target_w_f, target_h_f, aspect);
+    total_vision_tokens +=
+        static_cast<double>(snapped.width / kH3CanvasMultiple) *
+        static_cast<double>(snapped.height / kH3CanvasMultiple);
+    target_sizes.push_back(snapped);
+  }
+  if (total_vision_tokens > max_total_tokens) {
+    const double budget_scale =
+        std::sqrt(max_total_tokens / total_vision_tokens);
+    for (std::size_t i = 0; i < ref_images.size(); ++i) {
+      const double aspect = static_cast<double>(std::max<std::uint32_t>(
+                                1U, ref_images[i].width)) /
+                            static_cast<double>(std::max<std::uint32_t>(
+                                1U, ref_images[i].height));
+      target_sizes[i] =
+          snap_aspect_locked(target_sizes[i].width * budget_scale,
+                             target_sizes[i].height * budget_scale, aspect);
+    }
+  }
+  return target_sizes;
+}
+
 bool ReadKeyframeNormalization(const ModelInventory& inventory,
                                KeyframeLatentNormalization* mean,
                                KeyframeLatentNormalization* deviation,
@@ -97,10 +193,10 @@ bool ReadKeyframeNormalization(const ModelInventory& inventory,
     return false;
   }
   try {
-    const json::Value config = json::ParseFile(
-        inventory.model_root() / inventory.variant_dir() /
-            "video_vae/config.json",
-        1U << 20U);
+    const json::Value config =
+        json::ParseFile(inventory.model_root() / inventory.variant_dir() /
+                            "video_vae/config.json",
+                        1U << 20U);
     const json::Value* mean_value = config.Find("latents_mean");
     const json::Value* deviation_value = config.Find("latents_std");
     if (mean_value == nullptr || deviation_value == nullptr ||
@@ -203,12 +299,14 @@ bool EncodeKeyframeLatent(const ModelInventory& inventory,
   return true;
 }
 
-bool EncodeVideoReferenceLatent(
-    const ModelInventory& inventory, std::span<const std::uint8_t> rgb24,
-    int num_frames, int width, int height,
-    const CancellationToken* cancellation, VideoVaeTelemetry* telemetry,
-    std::vector<float>* latent, int* out_latent_frames, std::string* error,
-    VideoVaeEncoder* shared_encoder) {
+bool EncodeVideoReferenceLatent(const ModelInventory& inventory,
+                                std::span<const std::uint8_t> rgb24,
+                                int num_frames, int width, int height,
+                                const CancellationToken* cancellation,
+                                VideoVaeTelemetry* telemetry,
+                                std::vector<float>* latent,
+                                int* out_latent_frames, std::string* error,
+                                VideoVaeEncoder* shared_encoder) {
   if (latent == nullptr || out_latent_frames == nullptr || num_frames < 5 ||
       width % kH3VideoVaeSpatialRatio != 0 ||
       height % kH3VideoVaeSpatialRatio != 0 ||

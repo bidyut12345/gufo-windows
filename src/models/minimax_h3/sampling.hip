@@ -90,16 +90,63 @@ __global__ void CfgCombineKernel(float* cond, const float* uncond,
   cond[index] = u + cfg_scale * (c - u);
 }
 
+__global__ void BoostHighFreqVelocityKernel(const float* src, float* dst,
+                                            int latent_frames, int patch_rows,
+                                            int patch_cols, int patch_width,
+                                            float boost) {
+  const std::size_t total = static_cast<std::size_t>(latent_frames) *
+                            patch_rows * patch_cols * patch_width;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>(idx % patch_width);
+  const std::size_t patch_idx = idx / patch_width;
+  const int pc = static_cast<int>(patch_idx % patch_cols);
+  const std::size_t row_idx = patch_idx / patch_cols;
+  const int pr = static_cast<int>(row_idx % patch_rows);
+  const int f = static_cast<int>(row_idx / patch_rows);
+
+  const std::size_t frame_stride =
+      static_cast<std::size_t>(patch_rows) * patch_cols * patch_width;
+  const std::size_t row_stride =
+      static_cast<std::size_t>(patch_cols) * patch_width;
+  const std::size_t frame_base = static_cast<std::size_t>(f) * frame_stride;
+
+  const float center = src[idx];
+  float low = 0.0F;
+  constexpr float kWeights[3] = {1.0F, 2.0F, 1.0F};
+  for (int dr = -1; dr <= 1; ++dr) {
+    const int rr =
+        pr + dr < 0 ? 0 : (pr + dr >= patch_rows ? patch_rows - 1 : pr + dr);
+    const float wr = kWeights[dr + 1];
+    for (int dc = -1; dc <= 1; ++dc) {
+      const int cc =
+          pc + dc < 0 ? 0 : (pc + dc >= patch_cols ? patch_cols - 1 : pc + dc);
+      const float wc = kWeights[dc + 1];
+      const std::size_t nidx = frame_base +
+                               static_cast<std::size_t>(rr) * row_stride +
+                               static_cast<std::size_t>(cc) * patch_width + c;
+      low += (wr * wc) * src[nidx];
+    }
+  }
+  low *= (1.0F / 16.0F);
+  const float high = center - low;
+  const float max_delta = 0.5F * fmaxf(1.0F, fabsf(low));
+  const float clamped_high = fmaxf(-max_delta, fminf(max_delta, high));
+  dst[idx] = center + boost * clamped_high;
+}
+
 }  // namespace
 
 bool HipEulerUpdate(void* sample_f32, std::size_t sample_elements,
                     std::size_t sample_offset, const void* last_f32,
                     const void* previous_f32, std::size_t velocity_elements,
-                    float sigma_from_timestep, float ratio,
-                    float extrapolation, void* stream, std::string* error) {
-  if (sample_f32 == nullptr || last_f32 == nullptr ||
-      previous_f32 == nullptr || velocity_elements == 0 ||
-      sample_offset > sample_elements ||
+                    float sigma_from_timestep, float ratio, float extrapolation,
+                    void* stream, std::string* error) {
+  if (sample_f32 == nullptr || last_f32 == nullptr || previous_f32 == nullptr ||
+      velocity_elements == 0 || sample_offset > sample_elements ||
       velocity_elements > sample_elements - sample_offset ||
       velocity_elements >
           static_cast<std::size_t>(std::numeric_limits<unsigned int>::max()) *
@@ -121,9 +168,8 @@ bool HipEulerUpdate(void* sample_f32, std::size_t sample_elements,
                      static_cast<hipStream_t>(stream),
                      static_cast<float*>(sample_f32), sample_offset,
                      static_cast<const float*>(last_f32),
-                     static_cast<const float*>(previous_f32),
-                     velocity_elements, sigma_from_timestep, ratio,
-                     extrapolation);
+                     static_cast<const float*>(previous_f32), velocity_elements,
+                     sigma_from_timestep, ratio, extrapolation);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 Euler kernel launch: ") +
@@ -149,14 +195,49 @@ bool HipCfgCombine(void* cond_f32, const void* uncond_f32, std::size_t elements,
   constexpr unsigned int kThreads = 256;
   const unsigned int blocks =
       static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
-  hipLaunchKernelGGL(CfgCombineKernel, dim3(blocks), dim3(kThreads), 0,
-                     static_cast<hipStream_t>(stream),
-                     static_cast<float*>(cond_f32),
-                     static_cast<const float*>(uncond_f32), elements,
-                     cfg_scale);
+  hipLaunchKernelGGL(
+      CfgCombineKernel, dim3(blocks), dim3(kThreads), 0,
+      static_cast<hipStream_t>(stream), static_cast<float*>(cond_f32),
+      static_cast<const float*>(uncond_f32), elements, cfg_scale);
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 CFG kernel launch: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
+bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
+                              int latent_frames, int patch_rows, int patch_cols,
+                              int patch_width, float boost, void* stream,
+                              std::string* error) {
+  if (src_f32 == nullptr || dst_f32 == nullptr || src_f32 == dst_f32 ||
+      latent_frames < 1 || patch_rows < 1 || patch_cols < 1 ||
+      patch_width < 1 || !std::isfinite(boost) || boost < 0.0F ||
+      boost > 2.0F) {
+    SetError(error, "invalid MiniMax H3 HIP HF velocity boost");
+    return false;
+  }
+  if (boost == 0.0F) {
+    return true;
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  const std::size_t elements = static_cast<std::size_t>(latent_frames) *
+                               patch_rows * patch_cols * patch_width;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(BoostHighFreqVelocityKernel, dim3(blocks), dim3(kThreads),
+                     0, static_cast<hipStream_t>(stream),
+                     static_cast<const float*>(src_f32),
+                     static_cast<float*>(dst_f32), latent_frames, patch_rows,
+                     patch_cols, patch_width, boost);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 HF boost kernel launch: ") +
                         hipGetErrorString(status));
     return false;
   }

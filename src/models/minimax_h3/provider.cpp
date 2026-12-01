@@ -54,6 +54,20 @@ public:
                 .decode_audio = request.parameters.decode_audio,
                 .mux = request.parameters.mux,
                 .cfg_scale = request.parameters.cfg_scale,
+                .vae_fp32 = request.parameters.vae_fp32,
+                .ref_token_upscale = request.parameters.ref_token_upscale,
+                .ref_min_long_edge = request.parameters.ref_min_long_edge,
+                .ref_max_vision_tokens =
+                    request.parameters.ref_max_vision_tokens,
+                .disable_teacache = request.parameters.disable_teacache,
+                .dense_attention = request.parameters.dense_attention,
+                .hf_detail_boost = request.parameters.hf_detail_boost,
+                .hf_detail_start_ratio =
+                    request.parameters.hf_detail_start_ratio,
+                .face_refine = request.parameters.face_refine,
+                .face_refine_denoise = request.parameters.face_refine_denoise,
+                .face_refine_steps = request.parameters.face_refine_steps,
+                .face_refine_size = request.parameters.face_refine_size,
                 .selected_frames = request.parameters.selected_frames,
             },
         .first_frame_path = request.first_frame_path,
@@ -63,6 +77,10 @@ public:
         .lock_canvas_to_preset = request.lock_canvas_to_preset,
         .checkpoint_directory = request.checkpoint_directory,
         .resume_from_checkpoint = request.resume_from_checkpoint,
+        .input_video_path = request.input_video_path,
+        .decode_latents_directory = request.decode_latents_directory,
+        .face_detector_model = request.face_detector_model,
+        .face_embedder_model = request.face_embedder_model,
     };
     req.loras.reserve(request.loras.size());
     for (const auto& lora : request.loras) {

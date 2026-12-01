@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""Unit tests for manual queue start, pause-after-current, history preservation, and byte-range video serving in tools/windows/video-webui.py."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import email.parser
+import email.policy
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_WEBUI_PATH = os.path.join(_REPO_ROOT, "tools", "windows", "video-webui.py")
+
+
+def _load_webui():
+    spec = importlib.util.spec_from_file_location("video_webui_queue_test_mod", _WEBUI_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class VideoWebuiQueueControlTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self.tmpdir.name, "video_webui_state.json")
+        self.prev_env = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+        os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.state_path
+        self.webui = _load_webui()
+        self.webui._QUEUE_WORKER_STARTED = False
+        self.webui._QUEUE_ACTIVE = False
+        self.webui._PAUSE_AFTER_CURRENT = False
+        with self.webui._SHARED_QUEUE_LOCK:
+            self.webui._SHARED_QUEUE.clear()
+            self.webui._SHARED_RESULTS.clear()
+
+    def tearDown(self) -> None:
+        if self.prev_env is None:
+            os.environ.pop("GUFO_VIDEO_WEBUI_STATE_PATH", None)
+        else:
+            os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.prev_env
+        self.tmpdir.cleanup()
+
+    def test_manual_start_and_history_preserved(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "saved_vid.mp4")
+        with open(mp4_path, "wb") as f:
+            f.write(b"0123456789ABCDEF")
+        state = {
+            "queue_seq": 3,
+            "results_seq": 2,
+            "last_message": "Done",
+            "last_error": False,
+            "queue": [
+                {
+                    "id": "q_1",
+                    "tab": "gen",
+                    "prompt": "Keep user queued job",
+                    "size": "1024x576",
+                    "seconds": "5",
+                    "steps": "20",
+                    "step_reuse": False,
+                    "status": "running",  # simulates restart while active
+                }
+            ],
+            "results": [
+                {
+                    "id": "res_1",
+                    "prompt": "Existing rendered history video",
+                    "preset": "1024x576 / 20 steps",
+                    "cached_path": mp4_path,
+                    "job": {"id": "job_hist_1", "output_format": "mp4"},
+                }
+            ],
+        }
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+        self.webui._load_persistent_state()
+        snap = self.webui._public_queue_snapshot()
+        self.assertFalse(snap["queue_active"])
+        self.assertFalse(snap["pause_after_current"])
+        self.assertEqual(len(snap["results"]), 1)
+        self.assertEqual(snap["results"][0]["id"], "res_1")
+        self.assertEqual(len(snap["queue"]), 1)
+        self.assertEqual(snap["queue"][0]["status"], "queued")
+
+        # Mark worker already started so test server doesn't run external jobs yet
+        self.webui._QUEUE_WORKER_STARTED = True
+        handler_cls = self.webui.make_handler("http://127.0.0.1:19999", "minimax-h3", save_dir=self.tmpdir.name)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/queue") as resp:
+                api_snap = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(api_snap["queue_active"])
+            self.assertEqual(len(api_snap["results"]), 1)
+
+            # Byte-range request on /api/results/<id>/content returns 206 Partial Content
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/results/res_1/content",
+                headers={"Range": "bytes=2-7"},
+            )
+            with urllib.request.urlopen(req) as rresp:
+                self.assertEqual(rresp.status, 206)
+                self.assertEqual(rresp.headers.get("Content-Range"), "bytes 2-7/16")
+                self.assertEqual(rresp.read(), b"234567")
+
+            # Toggle pause-after-current & start queue endpoints
+            p_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/queue/pause-after-current",
+                data=b'{"enabled":true}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(p_req) as presp:
+                p_snap = json.loads(presp.read().decode("utf-8"))
+            self.assertTrue(p_snap["pause_after_current"])
+
+            s_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/queue/start", data=b"", method="POST")
+            with urllib.request.urlopen(s_req) as sresp:
+                s_snap = json.loads(sresp.read().decode("utf-8"))
+            self.assertTrue(s_snap["queue_active"])
+            self.assertFalse(s_snap["pause_after_current"])
+
+            stop_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/queue/stop", data=b"", method="POST")
+            with urllib.request.urlopen(stop_req) as stresp:
+                st_snap = json.loads(stresp.read().decode("utf-8"))
+            self.assertFalse(st_snap["queue_active"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_pause_after_current_stops_before_second_item(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        ran: list[str] = []
+        orig_runner = self.webui._run_generation_queue_item
+
+        def fake_runner(item, backend_url, vlm_manager):
+            ran.append(item["id"])
+            started.set()
+            release.wait(timeout=5.0)
+            with self.webui._SHARED_QUEUE_LOCK:
+                self.webui._SHARED_QUEUE[:] = [
+                    q for q in self.webui._SHARED_QUEUE if q["id"] != item["id"]
+                ]
+                self.webui._QUEUE_LAST_MESSAGE = "Done item 1"
+                self.webui._QUEUE_LAST_ERROR = False
+
+        self.webui._run_generation_queue_item = fake_runner
+        try:
+            with self.webui._SHARED_QUEUE_LOCK:
+                self.webui._SHARED_QUEUE.extend([
+                    {"id": "q_1", "tab": "gen", "status": "queued", "prompt": "A", "size": "512x512", "seconds": "5", "steps": "20", "step_reuse": False},
+                    {"id": "q_2", "tab": "gen", "status": "queued", "prompt": "B", "size": "512x512", "seconds": "5", "steps": "20", "step_reuse": False},
+                ])
+            self.webui._QUEUE_WORKER_STARTED = True
+            t = threading.Thread(
+                target=self.webui._queue_worker_loop,
+                args=("http://127.0.0.1:19999", None),
+                daemon=True,
+            )
+            t.start()
+
+            self.assertFalse(started.wait(timeout=0.3))
+            self.webui._start_queue()
+            self.assertTrue(started.wait(timeout=2.0))
+            self.webui._toggle_pause_after_current(True)
+            release.set()
+
+            import time
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                snap = self.webui._public_queue_snapshot()
+                if not snap["queue_active"] and len(snap["queue"]) == 1:
+                    break
+                time.sleep(0.05)
+
+            snap = self.webui._public_queue_snapshot()
+            self.assertEqual(ran, ["q_1"])
+            self.assertFalse(snap["queue_active"])
+            self.assertFalse(snap["pause_after_current"])
+            self.assertEqual([q["id"] for q in snap["queue"]], ["q_2"])
+            self.assertEqual(snap["queue"][0]["status"], "queued")
+            self.assertIn("Queue paused after current video completed", snap["last_message"])
+        finally:
+            self.webui._run_generation_queue_item = orig_runner
+
+
+def _write_test_video_distinct_last_frame(out_path: str) -> None:
+    """Create a small 5-frame video where frames 0..3 are red and frame 4 (last) is bright green."""
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+
+        w, h = 64, 64
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(out_path, fourcc, 5.0, (w, h))
+        if writer.isOpened():
+            try:
+                red = np.full((h, w, 3), (0, 0, 220), dtype=np.uint8)
+                green = np.full((h, w, 3), (0, 240, 0), dtype=np.uint8)
+                for _ in range(4):
+                    writer.write(red)
+                writer.write(green)
+            finally:
+                writer.release()
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return
+    except Exception:
+        pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin and os.name == "nt":
+        cand = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "ffmpeg.exe")
+        if os.path.isfile(cand):
+            ffmpeg_bin = cand
+    if not ffmpeg_bin:
+        raise unittest.SkipTest("Neither OpenCV VideoWriter nor ffmpeg available to build test MP4")
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=#dc0000:s=64x64:r=5:d=0.8",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=#00f000:s=64x64:r=5:d=0.2",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        out_path,
+    ]
+    subprocess.run(cmd, check=True, timeout=30)
+
+
+def _decode_png_center_bgr(png_bytes: bytes) -> tuple[int, int, int]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    arr = np.frombuffer(png_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    assert img is not None, "Failed to decode PNG bytes"
+    h, w, _ = img.shape
+    b, g, r = img[h // 2, w // 2]
+    return int(b), int(g), int(r)
+
+
+class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self.tmpdir.name, "video_webui_state.json")
+        self.prev_env = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+        os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.state_path
+        self.webui = _load_webui()
+        self.webui._QUEUE_WORKER_STARTED = True
+        self.webui._QUEUE_ACTIVE = False
+        self.webui._PAUSE_AFTER_CURRENT = False
+        with self.webui._SHARED_QUEUE_LOCK:
+            self.webui._QUEUE_SEQ = 1
+            self.webui._RESULTS_SEQ = 1
+            self.webui._SHARED_QUEUE.clear()
+            self.webui._SHARED_RESULTS.clear()
+
+    def tearDown(self) -> None:
+        self.webui._stop_queue()
+        if self.prev_env is None:
+            os.environ.pop("GUFO_VIDEO_WEBUI_STATE_PATH", None)
+        else:
+            os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.prev_env
+        self.tmpdir.cleanup()
+
+    def test_extract_last_frame_upload_and_result_endpoints(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "clip.mp4")
+        _write_test_video_distinct_last_frame(mp4_path)
+        with open(mp4_path, "rb") as f:
+            mp4_bytes = f.read()
+
+        with self.webui._SHARED_QUEUE_LOCK:
+            self.webui._SHARED_RESULTS.append({
+                "id": "res_1",
+                "prompt": "Generated clip",
+                "preset": "1024x576 / 20 steps",
+                "cached_path": mp4_path,
+                "job": {"id": "job_1", "output_format": "mp4", "size": "1024x576", "seconds": "5"},
+            })
+            self.webui._save_persistent_state_locked()
+
+        handler_cls = self.webui.make_handler("http://127.0.0.1:19999", "minimax-h3", save_dir=self.tmpdir.name)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1) HTML contains new controls
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r:
+                html = r.read().decode("utf-8")
+            for needle in (
+                "useLastGenFrameBtn",
+                "uploadVideoLastFrameBtn",
+                "firstFrameVideoUpload",
+                "chainPrevLastFrame",
+                "regenExtraOptions",
+                "editQUseResLastFrame",
+                "openRegenerateDialog",
+            ):
+                self.assertIn(needle, html)
+
+            # 2) GET /api/results/last/last-frame and /api/results/res_1/last-frame
+            for url in (
+                f"http://127.0.0.1:{port}/api/results/last/last-frame",
+                f"http://127.0.0.1:{port}/api/results/res_1/last-frame",
+            ):
+                with urllib.request.urlopen(url) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(resp.headers.get("X-Source-Result-Id"), "res_1")
+                    png_bytes = resp.read()
+                b, g, r = _decode_png_center_bgr(png_bytes)
+                self.assertGreater(g, 180, f"Expected green last frame, got BGR=({b},{g},{r})")
+                self.assertLess(r, 60)
+                self.assertLess(b, 60)
+
+            # 3) POST /api/extract-last-frame via multipart upload
+            boundary = "----GufoTestBoundary777"
+            body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="video"; filename="sample.mp4"\r\n'
+                "Content-Type: video/mp4\r\n\r\n"
+            ).encode("utf-8") + mp4_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/extract-last-frame",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                up_png = resp.read()
+            b, g, r = _decode_png_center_bgr(up_png)
+            self.assertGreater(g, 180)
+            self.assertLess(r, 60)
+
+            # 4) Missing result -> 404, empty extract -> 400
+            with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/results/does_not_exist/last-frame")
+            self.assertEqual(ctx404.exception.code, 404)
+
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/extract-last-frame",
+                data=b"",
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx400:
+                urllib.request.urlopen(bad_req)
+            self.assertEqual(ctx400.exception.code, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_regenerate_preserves_history_params_and_clones_inputs(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "hist.mp4")
+        _write_test_video_distinct_last_frame(mp4_path)
+
+        res_files_dir = os.path.join(self.webui._results_files_dir(), "res_1")
+        os.makedirs(res_files_dir, exist_ok=True)
+        ref_path = os.path.join(res_files_dir, "0_char1.png")
+        with open(ref_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nFAKE_REF_IMAGE")
+
+        with self.webui._SHARED_QUEUE_LOCK:
+            self.webui._RESULTS_SEQ = 2
+            self.webui._SHARED_RESULTS.append({
+                "id": "res_1",
+                "prompt": "Two people talking in living room",
+                "preset": "1024x576 / 25 steps",
+                "cached_path": mp4_path,
+                "files": [["reference_0", "char1.png", ref_path]],
+                "params": {
+                    "prompt": "Two people talking in living room",
+                    "negative_prompt": "blurry",
+                    "model": "minimax-h3",
+                    "size": "1024x576",
+                    "seconds": "10",
+                    "steps": "25",
+                    "step_reuse": False,
+                    "seed": 42,
+                    "cfg_scale": 4.5,
+                    "active_blocks": 50,
+                    "match_aspect": False,
+                    "vae_fp32": True,
+                    "ref_token_upscale": True,
+                    "disable_teacache": True,
+                    "dense_attention": False,
+                    "hf_detail_boost": 0.4,
+                    "face_refine": True,
+                    "face_refine_denoise": 0.35,
+                    "face_refine_steps": 8,
+                },
+                "job": {
+                    "id": "job_hist_1",
+                    "output_format": "mp4",
+                    "size": "1024x576",
+                    "seconds": "10",
+                    "steps": "25",
+                    "seed": 42,
+                    "cfg_scale": 4.5,
+                    "model": "minimax-h3",
+                },
+            })
+            self.webui._save_persistent_state_locked()
+
+        handler_cls = self.webui.make_handler("http://127.0.0.1:19999", "minimax-h3", save_dir=self.tmpdir.name)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Snapshot hides raw local path in 'files' and exposes sanitized 'attached_files'
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/queue") as r:
+                snap = json.loads(r.read().decode("utf-8"))
+            self.assertNotIn("files", snap["results"][0])
+            self.assertEqual(snap["results"][0]["attached_files"], [{"field": "reference_0", "name": "char1.png"}])
+
+            regen_payload = {
+                "prompt": "Two people smiling in close-up",
+                "negative_prompt": "blurry, deformed",
+                "size": "1024x576",
+                "steps": 30,
+                "seconds": "12",
+                "seed": "99",
+                "cfg_scale": 5.0,
+                "active_blocks": 50,
+                "model": "minimax-h3",
+                "step_reuse": False,
+                "match_aspect": False,
+                "vae_fp32": True,
+                "ref_token_upscale": True,
+                "disable_teacache": True,
+                "dense_attention": True,
+                "hf_detail_boost": 0.75,
+                "face_refine": True,
+                "face_refine_denoise": 0.4,
+                "face_refine_steps": 10,
+                "keep_files": True,
+                "use_last_frame": True,
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/results/res_1/regenerate",
+                data=json.dumps(regen_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                out = json.loads(resp.read().decode("utf-8"))
+
+            # Old result remains untouched in history
+            self.assertEqual(len(out["results"]), 1)
+            self.assertEqual(out["results"][0]["id"], "res_1")
+            self.assertEqual(out["results"][0]["prompt"], "Two people talking in living room")
+            # Queue did NOT auto-start
+            self.assertFalse(out["queue_active"])
+            # New queue item received all edited parameters
+            self.assertEqual(len(out["queue"]), 1)
+            q = out["queue"][0]
+            self.assertEqual(q["prompt"], "Two people smiling in close-up")
+            self.assertEqual(q["seed"], 99)
+            self.assertEqual(q["cfg_scale"], 5.0)
+            self.assertTrue(q["vae_fp32"])
+            self.assertTrue(q["dense_attention"])
+            self.assertAlmostEqual(q["hf_detail_boost"], 0.75, places=3)
+            self.assertTrue(q["face_refine"])
+            self.assertAlmostEqual(q["face_refine_denoise"], 0.4, places=3)
+            self.assertEqual(q["face_refine_steps"], 10)
+
+            with self.webui._SHARED_QUEUE_LOCK:
+                raw_q = self.webui._SHARED_QUEUE[0]
+            fields_attached = {f[0]: f for f in raw_q["files"]}
+            self.assertIn("reference_0", fields_attached)
+            self.assertIn("first_frame", fields_attached)
+            with open(fields_attached["reference_0"][2], "rb") as rf:
+                self.assertEqual(rf.read(), b"\x89PNG\r\n\x1a\nFAKE_REF_IMAGE")
+            with open(fields_attached["first_frame"][2], "rb") as ff:
+                b, g, r = _decode_png_center_bgr(ff.read())
+            self.assertGreater(g, 180)
+            self.assertLess(r, 60)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_queued_last_frame_chaining_end_to_end(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "backend_shot1.mp4")
+        _write_test_video_distinct_last_frame(mp4_path)
+        with open(mp4_path, "rb") as f:
+            mp4_bytes = f.read()
+
+        recorded_submissions: list[dict] = []
+
+        class MockVideoBackend(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/ready":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/v1/videos/") and self.path.endswith("/content"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                if self.path.startswith("/v1/videos/"):
+                    jid = self.path[len("/v1/videos/"):]
+                    payload = json.dumps({
+                        "id": jid,
+                        "status": "completed",
+                        "progress": 100,
+                        "output_format": "mp4",
+                        "size": "1024x576",
+                        "seconds": "5",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path != "/v1/videos":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                ctype = self.headers.get("Content-Type", "")
+                idx = len(recorded_submissions) + 1
+                sub_info: dict = {"content_type": ctype, "fields": {}, "files": {}}
+                if "multipart/form-data" in ctype.lower():
+                    raw_msg = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + raw
+                    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+                    for part in msg.iter_parts():
+                        name = part.get_param("name", header="content-disposition") or ""
+                        fn = part.get_filename("")
+                        payload = part.get_payload(decode=True) or b""
+                        if fn:
+                            sub_info["files"][name] = (fn, bytes(payload))
+                        else:
+                            sub_info["fields"][name] = bytes(payload).decode("utf-8", errors="replace")
+                else:
+                    sub_info["json"] = json.loads(raw.decode("utf-8"))
+                recorded_submissions.append(sub_info)
+
+                out = json.dumps({"id": f"job_mock_{idx}", "status": "queued"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), MockVideoBackend)
+        bport = backend.server_address[1]
+        bt = threading.Thread(target=backend.serve_forever, daemon=True)
+        bt.start()
+
+        backend_url = f"http://127.0.0.1:{bport}"
+        handler_cls = self.webui.make_handler(backend_url, "minimax-h3", save_dir=self.tmpdir.name)
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        uport = ui_srv.server_address[1]
+        ut = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+        ut.start()
+
+        # Start queue worker loop against mock backend
+        worker = threading.Thread(
+            target=self.webui._queue_worker_loop,
+            args=(backend_url, None),
+            daemon=True,
+        )
+        worker.start()
+
+        try:
+            job1 = {
+                "tab": "gen",
+                "model": "minimax-h3",
+                "prompt": "Shot 1 wide angle",
+                "size": "1024x576",
+                "seconds": 5,
+                "steps": 20,
+                "step_reuse": False,
+                "gufo": {"preset": "exact", "steps": 20, "vae_fp32": True},
+            }
+            job2 = {
+                "tab": "gen",
+                "model": "minimax-h3",
+                "prompt": "Shot 2 seamless continuation",
+                "size": "1024x576",
+                "seconds": 5,
+                "steps": 20,
+                "step_reuse": False,
+                "chain_last_frame": True,
+                "gufo": {"preset": "exact", "steps": 20, "vae_fp32": True},
+            }
+            for payload in (job1, job2):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{uport}/api/queue",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+
+            snap = self.webui._public_queue_snapshot()
+            self.assertEqual(len(snap["queue"]), 2)
+            self.assertTrue(snap["queue"][1]["chain_last_frame"])
+            self.assertEqual(snap["queue"][1]["chain_after_queue_id"], snap["queue"][0]["id"])
+
+            # Start queue and wait for both jobs to finish
+            sreq = urllib.request.Request(f"http://127.0.0.1:{uport}/api/queue/start", data=b"", method="POST")
+            urllib.request.urlopen(sreq).close()
+
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                cur = self.webui._public_queue_snapshot()
+                if len(cur["results"]) == 2 and len(cur["queue"]) == 0:
+                    break
+                time.sleep(0.1)
+
+            final_snap = self.webui._public_queue_snapshot()
+            self.assertEqual(len(final_snap["queue"]), 0, f"Queue did not drain: {final_snap}")
+            self.assertEqual(len(final_snap["results"]), 2)
+            self.assertEqual(len(recorded_submissions), 2)
+
+            # Shot 1 stayed JSON; Shot 2 converted to multipart with first_frame from Shot 1's last frame
+            self.assertIn("json", recorded_submissions[0])
+            self.assertIn("first_frame", recorded_submissions[1]["files"])
+            ff_name, ff_bytes = recorded_submissions[1]["files"]["first_frame"]
+            self.assertTrue(ff_name.endswith(".png"))
+            b, g, r = _decode_png_center_bgr(ff_bytes)
+            self.assertGreater(g, 180, f"Chained first_frame should be green last frame, got BGR=({b},{g},{r})")
+            self.assertLess(r, 60)
+
+            # Result 2 saved the chained first_frame in its attached_files & preserved prompt params for regenerate
+            res2 = final_snap["results"][1]
+            self.assertEqual(res2["params"]["prompt"], "Shot 2 seamless continuation")
+            self.assertTrue(any(f["field"] == "first_frame" for f in res2["attached_files"]))
+        finally:
+            self.webui._stop_queue()
+            ui_srv.shutdown()
+            ui_srv.server_close()
+            backend.shutdown()
+            backend.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

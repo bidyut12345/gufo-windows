@@ -101,6 +101,7 @@ struct DitBlockTelemetry {
   std::uint64_t gemm_workspace_bytes{0};
   std::uint64_t dispatches{0};
   double load_ms{0.0};
+  double lora_merge_ms{0.0};
   double gpu_ms{0.0};
   std::uintptr_t scratch_address{0};
   std::string attention_backend;
@@ -113,6 +114,7 @@ struct DitAttentionHints {
   std::size_t audio_end_row{0U};
   std::size_t video_begin_row{0U};
   std::size_t video_frame_rows{0U};
+  bool force_dense{false};
 };
 
 class DitBlockSession {
@@ -137,6 +139,10 @@ public:
                                       std::span<const std::uint16_t> rope_sin,
                                       const CancellationToken* cancellation,
                                       std::string* error = nullptr);
+  [[nodiscard]] bool PrepareConstantsF32(
+      std::span<const std::uint16_t> modulation,
+      std::span<const float> rope_cos_f32, std::span<const float> rope_sin_f32,
+      const CancellationToken* cancellation, std::string* error = nullptr);
 
   [[nodiscard]] bool RunPrepared(const DitPreparedInput& input,
                                  const CancellationToken* cancellation,
@@ -155,7 +161,9 @@ public:
       std::size_t active_rows = 0,
       const std::uint16_t* rope_cos_override = nullptr,
       const std::uint16_t* rope_sin_override = nullptr,
-      const DitAttentionHints& attention_hints = {});
+      const DitAttentionHints& attention_hints = {},
+      const float* rope_cos_f32_override = nullptr,
+      const float* rope_sin_f32_override = nullptr);
 
   [[nodiscard]] bool Run(const DitBlockInput& input,
                          const CancellationToken* cancellation,
@@ -170,6 +178,7 @@ public:
   [[nodiscard]] std::uint64_t activation_bytes() const noexcept;
   [[nodiscard]] std::uint64_t gemm_plan_validations() const noexcept;
   [[nodiscard]] double load_ms() const noexcept;
+  [[nodiscard]] double lora_merge_ms() const noexcept;
 
 private:
   struct Impl;
@@ -187,14 +196,17 @@ private:
       std::size_t active_rows = 0,
       const std::uint16_t* rope_cos_override = nullptr,
       const std::uint16_t* rope_sin_override = nullptr,
-      const DitAttentionHints& attention_hints = {});
+      const DitAttentionHints& attention_hints = {},
+      const float* rope_cos_f32_override = nullptr,
+      const float* rope_sin_f32_override = nullptr);
   std::unique_ptr<Impl> impl_;
 };
 
-[[nodiscard]] bool ApplyBf16WeightLoras(
-    const TensorDescriptor& descriptor, std::uint16_t* device_weight,
-    const DitLoras* loras, void* hip_stream, std::string* error = nullptr,
-    bool planar_qkv = false);
+[[nodiscard]] bool ApplyBf16WeightLoras(const TensorDescriptor& descriptor,
+                                        std::uint16_t* device_weight,
+                                        const DitLoras* loras, void* hip_stream,
+                                        std::string* error = nullptr,
+                                        bool planar_qkv = false);
 
 }  // namespace gufo::minimax_h3
 

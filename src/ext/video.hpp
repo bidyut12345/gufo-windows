@@ -27,6 +27,18 @@ struct VideoParameters {
   bool decode_audio{true};
   bool mux{true};
   float cfg_scale{1.0f};
+  bool vae_fp32{false};
+  bool ref_token_upscale{true};
+  int ref_min_long_edge{768};
+  int ref_max_vision_tokens{4096};
+  bool disable_teacache{false};
+  bool dense_attention{false};
+  float hf_detail_boost{0.0f};
+  float hf_detail_start_ratio{0.60f};
+  bool face_refine{false};
+  float face_refine_denoise{0.35f};
+  int face_refine_steps{8};
+  int face_refine_size{512};
   std::vector<int> selected_frames;
 };
 
@@ -71,6 +83,15 @@ struct VideoRequest {
   bool resume_from_checkpoint{false};
   /// Optional LoRA adapters to merge into matching DiT weights for this run.
   std::vector<VideoLora> loras;
+  /// Optional existing MP4 input for post-render face refinement without
+  /// re-running primary denoising.
+  std::filesystem::path input_video_path;
+  /// Optional directory holding saved F32 latents (`video_final.f32`,
+  /// `audio_final.f32`, `manifest.json`) for direct VAE re-decoding.
+  std::filesystem::path decode_latents_directory;
+  /// Optional ONNX models for `--face-refine` detection and embedding match.
+  std::filesystem::path face_detector_model;
+  std::filesystem::path face_embedder_model;
 };
 
 struct VideoTelemetry {

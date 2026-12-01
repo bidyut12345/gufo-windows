@@ -215,7 +215,8 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
                           DecodedReferenceVideo* out, std::string* error,
                           int max_short_edge, std::int64_t max_pixels) {
   if (path.empty() || max_frames < 5 || out == nullptr) {
-    return SetError(error, "invalid MiniMax H3 reference video decode arguments");
+    return SetError(error,
+                    "invalid MiniMax H3 reference video decode arguments");
   }
   *out = {};
   const std::string path_text = path.string();
@@ -248,9 +249,8 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
   }
   constexpr std::int64_t kMinVisionPixels = 65536;
   const int effective_short_edge =
-      max_short_edge > 0
-          ? std::clamp(max_short_edge, 256, kH3CanvasShortEdge)
-          : kH3CanvasShortEdge;
+      max_short_edge > 0 ? std::clamp(max_short_edge, 256, kH3CanvasShortEdge)
+                         : kH3CanvasShortEdge;
   const std::int64_t effective_pixel_budget =
       max_pixels > 0
           ? std::clamp(max_pixels, kMinVisionPixels, kH3CanvasPixelBudget)
@@ -284,8 +284,8 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
       "rgb24",
       raw_path.string(),
   };
-  const bool ran = gufo::platform::RunCapture(
-      gufo::platform::FfmpegProgram(), ffmpeg_args, &ffmpeg_out, error);
+  const bool ran = gufo::platform::RunCapture(gufo::platform::FfmpegProgram(),
+                                              ffmpeg_args, &ffmpeg_out, error);
   if (!ran) {
     std::filesystem::remove(raw_path, fs_err);
     return false;
@@ -319,6 +319,166 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
     }
   }
   std::filesystem::remove(raw_path, fs_err);
+  return true;
+}
+
+bool DecodeVideoForRefinement(const std::filesystem::path& path,
+                              DecodedInputVideo* out, std::string* error) {
+  if (path.empty() || out == nullptr) {
+    return SetError(error, "invalid MiniMax H3 input video decode arguments");
+  }
+  *out = {};
+  const std::string path_text = path.string();
+  std::string vprobe_out;
+  std::vector<std::string> vprobe_args = {
+      "ffprobe",
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=width,height,r_frame_rate",
+      "-of",
+      "default=noprint_wrappers=1",
+      path_text,
+  };
+  if (!gufo::platform::RunCapture(gufo::platform::FfprobeProgram(), vprobe_args,
+                                  &vprobe_out, error)) {
+    return false;
+  }
+  const KeyValues vkv = ParseKeyValues(vprobe_out);
+  const std::string* w_str = FindValue(vkv, "width");
+  const std::string* h_str = FindValue(vkv, "height");
+  const std::string* rate_str = FindValue(vkv, "r_frame_rate");
+  int width = 0;
+  int height = 0;
+  double rate = 0.0;
+  if (w_str == nullptr || h_str == nullptr || !ParseInteger(*w_str, &width) ||
+      !ParseInteger(*h_str, &height) || width < 32 || height < 32) {
+    return SetError(error,
+                    "FFprobe could not determine input video dimensions");
+  }
+  if (rate_str != nullptr && ParseRate(*rate_str, &rate) && rate >= 1.0 &&
+      rate <= 120.0) {
+    out->fps = static_cast<int>(std::llround(rate));
+  } else {
+    out->fps = kH3FramesPerSecond;
+  }
+  out->width = width;
+  out->height = height;
+
+  std::error_code fs_err;
+  const std::string id = std::to_string(std::hash<std::string>{}(path_text));
+  const std::filesystem::path raw_vid =
+      std::filesystem::temp_directory_path(fs_err) /
+      ("gufo-refine-vid-" + id + ".rgb24");
+  std::string ffmpeg_out;
+  std::vector<std::string> vid_args = {
+      "ffmpeg",   "-y",       "-v",    "error",          "-i", path_text, "-f",
+      "rawvideo", "-pix_fmt", "rgb24", raw_vid.string(),
+  };
+  if (!gufo::platform::RunCapture(gufo::platform::FfmpegProgram(), vid_args,
+                                  &ffmpeg_out, error)) {
+    std::filesystem::remove(raw_vid, fs_err);
+    return false;
+  }
+  const std::uintmax_t raw_size = std::filesystem::file_size(raw_vid, fs_err);
+  const std::size_t frame_bytes = static_cast<std::size_t>(width) * height * 3U;
+  if (fs_err || raw_size == 0 || raw_size % frame_bytes != 0) {
+    std::filesystem::remove(raw_vid, fs_err);
+    return SetError(error,
+                    "FFmpeg input video decode returned truncated frames");
+  }
+  out->frame_count = static_cast<int>(raw_size / frame_bytes);
+  out->rgb24.resize(static_cast<std::size_t>(raw_size));
+  {
+    std::ifstream in(raw_vid, std::ios::binary);
+    in.read(reinterpret_cast<char*>(out->rgb24.data()),
+            static_cast<std::streamsize>(raw_size));
+    if (!in) {
+      std::filesystem::remove(raw_vid, fs_err);
+      return SetError(error, "cannot read decoded input video frames");
+    }
+  }
+  std::filesystem::remove(raw_vid, fs_err);
+
+  // Optional audio extraction (falls back to silent stereo if missing).
+  std::string aprobe_out;
+  std::vector<std::string> aprobe_args = {
+      "ffprobe",
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "stream=channels,sample_rate",
+      "-of",
+      "default=noprint_wrappers=1",
+      path_text,
+  };
+  int audio_channels = 0;
+  int audio_rate = 0;
+  if (gufo::platform::RunCapture(gufo::platform::FfprobeProgram(), aprobe_args,
+                                 &aprobe_out)) {
+    const KeyValues akv = ParseKeyValues(aprobe_out);
+    const std::string* ch_s = FindValue(akv, "channels");
+    const std::string* sr_s = FindValue(akv, "sample_rate");
+    if (ch_s != nullptr) {
+      ParseInteger(*ch_s, &audio_channels);
+    }
+    if (sr_s != nullptr) {
+      ParseInteger(*sr_s, &audio_rate);
+    }
+  }
+  if (audio_channels > 0 && audio_rate > 0) {
+    const std::filesystem::path raw_aud =
+        std::filesystem::temp_directory_path(fs_err) /
+        ("gufo-refine-aud-" + id + ".f32");
+    std::vector<std::string> aud_args = {
+        "ffmpeg", "-y", "-v",    "error",   "-i",        path_text,
+        "-vn",    "-f", "f32le", "-acodec", "pcm_f32le", raw_aud.string(),
+    };
+    if (gufo::platform::RunCapture(gufo::platform::FfmpegProgram(), aud_args,
+                                   &ffmpeg_out)) {
+      const std::uintmax_t aud_bytes =
+          std::filesystem::file_size(raw_aud, fs_err);
+      const std::size_t sample_stride =
+          static_cast<std::size_t>(audio_channels) * sizeof(float);
+      if (!fs_err && aud_bytes > 0 && aud_bytes % sample_stride == 0) {
+        const std::size_t samples =
+            static_cast<std::size_t>(aud_bytes / sample_stride);
+        std::vector<float> interleaved(
+            samples * static_cast<std::size_t>(audio_channels));
+        std::ifstream in(raw_aud, std::ios::binary);
+        in.read(reinterpret_cast<char*>(interleaved.data()),
+                static_cast<std::streamsize>(aud_bytes));
+        if (in) {
+          out->audio_channels = audio_channels;
+          out->audio_sample_rate = audio_rate;
+          out->audio_samples = static_cast<int>(samples);
+          out->audio_pcm.resize(interleaved.size());
+          for (std::size_t s = 0; s < samples; ++s) {
+            for (int c = 0; c < audio_channels; ++c) {
+              out->audio_pcm[static_cast<std::size_t>(c) * samples + s] =
+                  interleaved[s * static_cast<std::size_t>(audio_channels) +
+                              static_cast<std::size_t>(c)];
+            }
+          }
+        }
+      }
+    }
+    std::filesystem::remove(raw_aud, fs_err);
+  }
+  if (out->audio_samples <= 0) {
+    constexpr int kSilentSampleRate = 44100;
+    constexpr int kSilentChannels = 2;
+    out->audio_channels = kSilentChannels;
+    out->audio_sample_rate = kSilentSampleRate;
+    out->audio_samples = static_cast<int>(std::llround(
+        static_cast<double>(out->frame_count) / out->fps * kSilentSampleRate));
+    out->audio_pcm.assign(
+        static_cast<std::size_t>(out->audio_samples) * kSilentChannels, 0.0F);
+  }
   return true;
 }
 

@@ -177,15 +177,26 @@ __launch_bounds__(256) __global__
   }
 }
 
+__device__ __forceinline__ float LoadRopeTrig(const std::uint16_t* ptr,
+                                              std::size_t idx) {
+  return Bf16ToFloat(ptr[idx]);
+}
+
+__device__ __forceinline__ float LoadRopeTrig(const float* ptr,
+                                              std::size_t idx) {
+  return ptr[idx];
+}
+
 // Project the checkpoint's interleaved [head][Q,K,V][128] rows, then
 // consume each BF16-rounded head in LDS. This retains the four-FMA norm
 // sum and direct paired RoPE expressions, without a global QKV tensor.
+template<typename RopeT>
 __launch_bounds__(256) __global__
     void QkvProjection(const std::uint16_t* w, const std::uint16_t* x,
                        std::uint16_t* q, std::uint16_t* key,
                        std::uint16_t* value, const std::uint16_t* qw,
-                       const std::uint16_t* kw, const std::uint16_t* cosine,
-                       const std::uint16_t* sine, int n, int m, int k) {
+                       const std::uint16_t* kw, const RopeT* cosine,
+                       const RopeT* sine, int n, int m, int k) {
   constexpr int BM = 256, BN = 128, WM = 4, WN = 2;
   constexpr int RS = BM / 16, TS = BN / 16, WRS = RS / WM, WTS = TS / WN;
   int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, sl = lane % 16,
@@ -282,8 +293,8 @@ __launch_bounds__(256) __global__
               float v = Bf16ToFloat(tile[tr][d]) * inverse * Bf16ToFloat(nw[d]);
               float pair = Bf16ToFloat(tile[tr][d + 48]) * inverse *
                            Bf16ToFloat(nw[d + 48]);
-              float c = Bf16ToFloat(cosine[std::size_t(row) * 48 + d]),
-                    s = Bf16ToFloat(sine[std::size_t(row) * 48 + d]);
+              float c = LoadRopeTrig(cosine, std::size_t(row) * 48 + d),
+                    s = LoadRopeTrig(sine, std::size_t(row) * 48 + d);
               out[output] = FloatToBf16(fmaf(v, c, -__fmul_rn(pair, s)));
               out[output + 48] = FloatToBf16(fmaf(pair, c, __fmul_rn(v, s)));
             } else if (d >= 96)
@@ -452,11 +463,25 @@ void LaunchQkv(const std::uint16_t* packed_weight,
                const std::uint16_t* rope_sin, std::uint16_t* query,
                std::uint16_t* key, std::uint16_t* packed_value,
                std::uint32_t rows, hipStream_t stream) {
-  QkvProjection<<<dim3((rows + 127) / 128, kDitAttentionWidth * 3 / 256), 256,
-                  0, stream>>>(packed_weight, packed_input, query, key,
-                               packed_value, query_weight, key_weight, rope_cos,
-                               rope_sin, rows, kDitAttentionWidth * 3,
-                               kDitHiddenSize);
+  QkvProjection<std::uint16_t>
+      <<<dim3((rows + 127) / 128, kDitAttentionWidth * 3 / 256), 256, 0,
+         stream>>>(packed_weight, packed_input, query, key, packed_value,
+                   query_weight, key_weight, rope_cos, rope_sin, rows,
+                   kDitAttentionWidth * 3, kDitHiddenSize);
+}
+
+void LaunchQkv(const std::uint16_t* packed_weight,
+               const std::uint16_t* packed_input,
+               const std::uint16_t* query_weight,
+               const std::uint16_t* key_weight, const float* rope_cos,
+               const float* rope_sin, std::uint16_t* query, std::uint16_t* key,
+               std::uint16_t* packed_value, std::uint32_t rows,
+               hipStream_t stream) {
+  QkvProjection<float>
+      <<<dim3((rows + 127) / 128, kDitAttentionWidth * 3 / 256), 256, 0,
+         stream>>>(packed_weight, packed_input, query, key, packed_value,
+                   query_weight, key_weight, rope_cos, rope_sin, rows,
+                   kDitAttentionWidth * 3, kDitHiddenSize);
 }
 
 void LaunchFfnUp(const std::uint16_t* packed_weight,

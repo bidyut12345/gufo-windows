@@ -56,9 +56,10 @@ goto collect_args
 if not defined MODEL_CHOICE (
   echo.
   echo Select MiniMax H3 Ref2VA model:
-  echo   [1] Sulphur-3 Ref2VA INT8 ^(default^)
+  echo   [1] Sulphur-3 Ref2VA INT8 ^(default, auto-select in 5s^)
   echo   [2] Original MiniMax H3 Ref2VA FP8/INT8
-  set /p "MODEL_CHOICE=Enter choice [1/2, default=1]: "
+  choice /c 12 /n /t 5 /d 1 /cs /m "Enter choice [1/2, default=1]: "
+  if errorlevel 2 (set "MODEL_CHOICE=2") else (set "MODEL_CHOICE=1")
 )
 
 if "%MODEL_CHOICE%"=="" set "MODEL_CHOICE=1"

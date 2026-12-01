@@ -126,6 +126,16 @@ bool MatchesOutputContract(std::string_view provider_id,
     const std::string expected_size =
         std::to_string(parameters.output_width) + "x" +
         std::to_string(parameters.output_height);
+    if (provider_id == "ltx-25") {
+      const bool valid_ltx_preset =
+          parameters.preset == "distilled-512" ||
+          parameters.preset == "dev-512" ||
+          parameters.preset == "exact-1344x768" ||
+          parameters.preset == "fast-384";
+      return valid_ltx_preset && request.size == expected_size &&
+             parameters.output_width >= 64 && parameters.output_height >= 64 &&
+             parameters.mux && parameters.selected_frames.empty();
+    }
     const bool custom_exact =
         request.size == expected_size && parameters.output_width >= 32 &&
         parameters.output_height >= 32 &&
@@ -916,7 +926,8 @@ struct VideoJobService::Impl {
           } else {
             snapshot.status = VideoJobStatus::kFailed;
             snapshot.error_code = "generation_failed";
-            snapshot.error_message = "video generation failed";
+            snapshot.error_message =
+                error.empty() ? "video generation failed" : error;
             WipeString(&job->request.prompt);
           }
           std::string persist_error;
@@ -1047,7 +1058,7 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
       !MatchesOutputContract(impl_->provider_id, request)) {
     return {.result = VideoJobResult::kInvalid,
             .job = std::nullopt,
-            .error = "invalid MiniMax H3 video job request"};
+            .error = "invalid video job request"};
   }
 
   auto job = std::make_shared<Impl::Job>();

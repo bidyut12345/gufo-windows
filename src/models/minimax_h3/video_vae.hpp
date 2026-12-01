@@ -24,6 +24,7 @@ inline constexpr int kH3VideoVaeFrameStride = 17;
 
 struct VideoVaeOptions {
   GenerationGeometry geometry;
+  bool fp32{false};
 };
 
 struct VideoFrames {

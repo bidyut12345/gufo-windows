@@ -40,6 +40,13 @@ void LaunchQkv(const std::uint16_t* packed_weight,
                const std::uint16_t* rope_sin, std::uint16_t* query,
                std::uint16_t* key, std::uint16_t* packed_value,
                std::uint32_t rows, hipStream_t stream);
+void LaunchQkv(const std::uint16_t* packed_weight,
+               const std::uint16_t* packed_input,
+               const std::uint16_t* query_weight,
+               const std::uint16_t* key_weight, const float* rope_cos,
+               const float* rope_sin, std::uint16_t* query, std::uint16_t* key,
+               std::uint16_t* packed_value, std::uint32_t rows,
+               hipStream_t stream);
 // Both inputs are packed. The projections round to BF16 before SwiGLU;
 // the output is already packed for LaunchFfnDown.
 void LaunchFfnUp(const std::uint16_t* packed_weight,

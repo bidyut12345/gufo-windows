@@ -1,9 +1,11 @@
 #include "src/models/ltx_25/vae.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <gufo/ext/platform/process.hpp>
 
 #include "src/core/image.hpp"
 #include "src/models/ltx_25/comfy_quant.hip.hpp"
@@ -27,8 +29,19 @@ __global__ void UnnormLatentsKernel(const std::uint16_t* in,
   const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int tok = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
   if (tok >= tokens || c >= channels) return;
-  const std::size_t idx = static_cast<std::size_t>(tok) * channels + c;
-  out[idx] = Bf16ToFloat(in[idx]) * Bf16ToFloat(std_dev[c]) + Bf16ToFloat(mean[c]);
+  const std::size_t in_idx = static_cast<std::size_t>(tok) * channels + c;
+  const std::size_t out_idx = static_cast<std::size_t>(c) * tokens + tok;
+  out[out_idx] =
+      Bf16ToFloat(in[in_idx]) * Bf16ToFloat(std_dev[c]) + Bf16ToFloat(mean[c]);
+}
+
+__global__ void AddInPlaceF32Kernel(float* dst, const float* src,
+                                    std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    dst[i] += src[i];
+  }
 }
 
 __global__ void PixelNorm3DKernel(float* x, int n_spatial, int channels) {
@@ -77,8 +90,8 @@ __global__ void CausalConv3dKernel(const float* in, const std::uint16_t* weight,
   float acc = bias != nullptr ? Bf16ToFloat(bias[co]) : 0.0F;
   for (int ci = 0; ci < c_in; ++ci) {
     for (int kt = 0; kt < 3; ++kt) {
-      // Causal padding along time: replicate frame 0 for negative indices
-      const int it = max(0, t - (2 - kt));
+      // Non-causal symmetric replicate padding along time (causal_decoder=false).
+      const int it = min(t_dim - 1, max(0, t + kt - 1));
       for (int kh = 0; kh < 3; ++kh) {
         const int ih = h + kh - 1;
         if (ih < 0 || ih >= h_dim) continue;
@@ -108,14 +121,16 @@ __global__ void DepthToSpace3DKernel(const float* in, float* out, int c_out,
   const int ow = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int oh = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
   const int ct = static_cast<int>(blockIdx.z);
-  const int t_out = t_in * st;
+  const int t_drop = st > 1 ? (st - 1) : 0;
+  const int t_out = t_in * st - t_drop;
   const int h_out = h_in * sh;
   const int w_out = w_in * sw;
   if (ow >= w_out || oh >= h_out || ct >= c_out * t_out) return;
   const int co = ct / t_out;
   const int ot = ct % t_out;
-  const int it = ot / st;
-  const int rt = ot % st;
+  const int ot_full = ot + t_drop;
+  const int it = ot_full / st;
+  const int rt = ot_full % st;
   const int ih = oh / sh;
   const int rh = oh % sh;
   const int iw = ow / sw;
@@ -144,7 +159,7 @@ __global__ void Unpatchify4x4ToRgbUint8Kernel(const float* in,
   const std::size_t dst_base =
       ((static_cast<std::size_t>(f) * out_h + oh) * out_w + ow) * 3U;
   for (int c = 0; c < 3; ++c) {
-    const int ci = (c * 4 + rh) * 4 + rw;
+    const int ci = (c * 4 + rw) * 4 + rh;
     const std::size_t src_idx =
         ((static_cast<std::size_t>(ci) * frames + f) * h_lat4 + ih) * w_lat4 +
         iw;
@@ -162,13 +177,16 @@ bool RunCausalConv3d(const ModelInventory& inv, const std::string& pfx,
     return false;
   }
   if (inv.FindTensor(pfx + "conv.bias")) {
-    (void)UploadTensorBf16(inv, pfx + "conv.bias", &b_buf, stream, error);
+    if (!UploadTensorBf16(inv, pfx + "conv.bias", &b_buf, stream, error)) {
+      return false;
+    }
   }
   const dim3 block(16, 16);
   const dim3 grid((w + 15) / 16, (h + 15) / 16, c_out * t);
   hipLaunchKernelGGL(CausalConv3dKernel, grid, block, 0, stream, in,
                      w_buf.As<std::uint16_t>(), b_buf.As<std::uint16_t>(), out,
                      c_in, c_out, t, h, w);
+  (void)hipStreamSynchronize(stream);
   return true;
 }
 
@@ -187,9 +205,45 @@ bool DecodeVideoLatents(const ModelInventory& inventory,
                         &d_std, stream, error)) {
     return false;
   }
-  const std::size_t max_vox =
-      static_cast<std::size_t>(out_frames) * (out_height / 4) * (out_width / 4) *
-      1024ULL;
+  // Decoder blocks from video_vae.config.json & video_vae.header.json:
+  // 0: res_x(2) @ 1024, 1: compress_all(2)   -> 1024->512 (t*2-1, h*2, w*2)
+  // 2: res_x(2) @ 512,  3: compress_all(2)   -> 512->512  (t*2-1, h*2, w*2)
+  // 4: res_x(4) @ 512,  5: compress_time(2)  -> 512->256  (t*2-1)
+  // 6: res_x(6) @ 256,  7: compress_space(2) -> 256->128  (h*2, w*2)
+  // 8: res_x(4) @ 128
+  struct BlockSpec {
+    bool is_res;
+    int count;
+    int ch_out;
+    int st, sh, sw;
+  };
+  const BlockSpec specs[] = {
+      {true, 2, 1024, 1, 1, 1},  {false, 1, 512, 2, 2, 2},
+      {true, 2, 512, 1, 1, 1},   {false, 1, 512, 2, 2, 2},
+      {true, 4, 512, 1, 1, 1},   {false, 1, 256, 2, 1, 1},
+      {true, 6, 256, 1, 1, 1},   {false, 1, 128, 1, 2, 2},
+      {true, 4, 128, 1, 1, 1},
+  };
+  std::size_t max_vox = static_cast<std::size_t>(1024) * t_lat * h_lat * w_lat;
+  {
+    int sim_t = t_lat, sim_h = h_lat, sim_w = w_lat, sim_ch = 1024;
+    for (int b = 0; b < 9; ++b) {
+      const auto& sp = specs[b];
+      max_vox = std::max(
+          max_vox, static_cast<std::size_t>(sim_ch) * sim_t * sim_h * sim_w);
+      if (!sp.is_res) {
+        const int c_conv = sp.ch_out * sp.st * sp.sh * sp.sw;
+        max_vox = std::max(
+            max_vox, static_cast<std::size_t>(c_conv) * sim_t * sim_h * sim_w);
+        sim_t = sp.st > 1 ? (sim_t * sp.st - (sp.st - 1)) : sim_t;
+        sim_h *= sp.sh;
+        sim_w *= sp.sw;
+        sim_ch = sp.ch_out;
+        max_vox = std::max(
+            max_vox, static_cast<std::size_t>(sim_ch) * sim_t * sim_h * sim_w);
+      }
+    }
+  }
   if (!d_x.Allocate(max_vox * sizeof(float), error) ||
       !d_tmp.Allocate(max_vox * sizeof(float), error) ||
       !d_res.Allocate(max_vox * sizeof(float), error)) {
@@ -209,25 +263,6 @@ bool DecodeVideoLatents(const ModelInventory& inventory,
   }
   ch = 1024;
 
-  // Decoder blocks from video_vae.config.json:
-  // 0: res_x(4) @ 1024, 1: compress_space(2) -> 1024->512 (h*2, w*2),
-  // 2: res_x(6) @ 512,  3: compress_time(2)  -> 512->512  (t*2),
-  // 4: res_x(4) @ 512,  5: compress_all(1)   -> 512->256  (t*2, h*2, w*2),
-  // 6: res_x(2) @ 256,  7: compress_all(2)   -> 256->128  (t*2, h*2, w*2),
-  // 8: res_x(2) @ 128
-  struct BlockSpec {
-    bool is_res;
-    int count;
-    int ch_out;
-    int st, sh, sw;
-  };
-  const BlockSpec specs[] = {
-      {true, 4, 1024, 1, 1, 1},  {false, 1, 512, 1, 2, 2},
-      {true, 6, 512, 1, 1, 1},   {false, 1, 512, 2, 1, 1},
-      {true, 4, 512, 1, 1, 1},   {false, 1, 256, 2, 2, 2},
-      {true, 2, 256, 1, 1, 1},   {false, 1, 128, 2, 2, 2},
-      {true, 2, 128, 1, 1, 1},
-  };
   for (int b = 0; b < 9; ++b) {
     const auto& sp = specs[b];
     const std::string bp = "decoder.up_blocks." + std::to_string(b) + ".";
@@ -256,13 +291,10 @@ bool DecodeVideoLatents(const ModelInventory& inventory,
                              d_x.As<float>(), ch, ch, t, h, w, stream, error)) {
           return false;
         }
-        // Residual add (using d_res)
-        std::vector<float> hx(n), hr(n);
-        (void)hipStreamSynchronize(stream);
-        (void)hipMemcpy(hx.data(), d_x.ptr, n * 4U, hipMemcpyDeviceToHost);
-        (void)hipMemcpy(hr.data(), d_res.ptr, n * 4U, hipMemcpyDeviceToHost);
-        for (std::size_t i = 0; i < n; ++i) hx[i] += hr[i];
-        (void)hipMemcpy(d_x.ptr, hx.data(), n * 4U, hipMemcpyHostToDevice);
+        hipLaunchKernelGGL(AddInPlaceF32Kernel,
+                           dim3(static_cast<unsigned>((n + 255U) / 256U)),
+                           dim3(256), 0, stream, d_x.As<float>(),
+                           d_res.As<float>(), n);
       }
     } else {
       const int c_conv = sp.ch_out * sp.st * sp.sh * sp.sw;
@@ -271,7 +303,9 @@ bool DecodeVideoLatents(const ModelInventory& inventory,
                            error)) {
         return false;
       }
-      const int nt = t * sp.st, nh = h * sp.sh, nw = w * sp.sw;
+      const int nt = sp.st > 1 ? (t * sp.st - (sp.st - 1)) : t;
+      const int nh = h * sp.sh;
+      const int nw = w * sp.sw;
       const dim3 block(16, 16);
       const dim3 grid((nw + 15) / 16, (nh + 15) / 16, sp.ch_out * nt);
       hipLaunchKernelGGL(DepthToSpace3DKernel, grid, block, 0, stream,
@@ -373,18 +407,107 @@ bool MuxFramesAndAudioToMp4(const std::vector<std::uint8_t>& rgb_frames,
   if (output_path.has_parent_path()) {
     std::filesystem::create_directories(output_path.parent_path(), ec);
   }
+  auto supports_yuv420p = [](const AVCodec* codec) -> bool {
+    if (codec == nullptr) return false;
+    if ((codec->capabilities & AV_CODEC_CAP_HARDWARE) != 0) return false;
+    const void* raw_fmts = nullptr;
+    int num_fmts = 0;
+#if LIBAVCODEC_VERSION_MAJOR >= 61
+    if (avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT,
+                                     0, &raw_fmts, &num_fmts) >= 0 &&
+        raw_fmts != nullptr) {
+      const auto* fmts = static_cast<const AVPixelFormat*>(raw_fmts);
+      for (int i = 0; i < num_fmts; ++i) {
+        if (fmts[i] == AV_PIX_FMT_YUV420P) return true;
+      }
+      return false;
+    }
+#else
+    if (codec->pix_fmts != nullptr) {
+      for (const AVPixelFormat* p = codec->pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_YUV420P) return true;
+      }
+      return false;
+    }
+#endif
+    return true;
+  };
+  const AVCodec* vcodec = avcodec_find_encoder_by_name("libx264");
+  if (!supports_yuv420p(vcodec)) {
+    vcodec = avcodec_find_encoder_by_name("libopenh264");
+  }
+  if (!supports_yuv420p(vcodec)) {
+    const AVCodec* cand = avcodec_find_encoder(AV_CODEC_ID_H264);
+    vcodec = supports_yuv420p(cand) ? cand : nullptr;
+  }
+  if (vcodec == nullptr) {
+    // vcpkg FFmpeg builds without software H.264 (or only h264_d3d12va);
+    // invoke ffmpeg CLI for H.264 browser playback before falling back to MPEG-4.
+    static std::atomic_uint64_t raw_nonce{0};
+    const std::filesystem::path raw_path =
+        output_path.string() + ".rgb24-" +
+        std::to_string(raw_nonce.fetch_add(1, std::memory_order_relaxed));
+    {
+      std::ofstream raw_out(raw_path, std::ios::binary | std::ios::trunc);
+      const std::size_t expected_bytes =
+          static_cast<std::size_t>(frames) * width * height * 3U;
+      if (rgb_frames.size() >= expected_bytes) {
+        raw_out.write(reinterpret_cast<const char*>(rgb_frames.data()),
+                      static_cast<std::streamsize>(expected_bytes));
+      }
+      if (!raw_out) {
+        std::filesystem::remove(raw_path, ec);
+        if (error != nullptr) *error = "failed writing raw RGB frames for mux";
+        return false;
+      }
+    }
+    std::string ffmpeg_out;
+    std::string ffmpeg_err;
+    const std::vector<std::string> args = {
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        std::to_string(width) + "x" + std::to_string(height),
+        "-r",
+        std::to_string(fps),
+        "-i",
+        raw_path.string(),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        output_path.string(),
+    };
+    const bool cli_ok = gufo::platform::RunCapture(
+        gufo::platform::FfmpegProgram(), args, &ffmpeg_out, &ffmpeg_err);
+    std::filesystem::remove(raw_path, ec);
+    const std::uintmax_t out_size =
+        std::filesystem::file_size(output_path, ec);
+    if (cli_ok && !ec && out_size > 0) {
+      return true;
+    }
+    vcodec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    if (vcodec == nullptr) {
+      if (error != nullptr) {
+        *error = ffmpeg_err.empty() ? "no H.264/MPEG4 video encoder available"
+                                    : ffmpeg_err;
+      }
+      return false;
+    }
+  }
   AVFormatContext* fmt = nullptr;
   if (avformat_alloc_output_context2(&fmt, nullptr, "mp4",
                                      output_path.string().c_str()) < 0 ||
       fmt == nullptr) {
     if (error != nullptr) *error = "avformat_alloc_output_context2 failed";
-    return false;
-  }
-  const AVCodec* vcodec = avcodec_find_encoder(AV_CODEC_ID_H264);
-  if (vcodec == nullptr) vcodec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
-  if (vcodec == nullptr) {
-    avformat_free_context(fmt);
-    if (error != nullptr) *error = "no video encoder available in FFmpeg";
     return false;
   }
   AVStream* vst = avformat_new_stream(fmt, vcodec);

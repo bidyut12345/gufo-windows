@@ -133,17 +133,15 @@ std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
                                                        std::string* error) {
   if (total_frames < 5 || total_frames > kH3MaximumTotalFrames ||
       (total_frames - 5) % 17 != 0) {
-    SetError(error,
-             "MiniMax H3 total frame count must be 17n+5 in 5.." +
-                 std::to_string(kH3MaximumTotalFrames));
+    SetError(error, "MiniMax H3 total frame count must be 17n+5 in 5.." +
+                        std::to_string(kH3MaximumTotalFrames));
     return std::nullopt;
   }
   if (total_frames <= kH3MaximumFrames) {
     return std::vector<int>{total_frames};
   }
   const int max_step = kH3MaximumFrames - 1;
-  const int segment_count =
-      (total_frames - 1 + max_step - 1) / max_step;
+  const int segment_count = (total_frames - 1 + max_step - 1) / max_step;
   const int raw_frames_needed = total_frames + (segment_count - 1);
   const int min_sum_n = (raw_frames_needed - 5 * segment_count + 16) / 17;
   const int base_n = min_sum_n / segment_count;
@@ -154,7 +152,8 @@ std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
     const int n = base_n + (i < extra_n ? 1 : 0);
     const int frames = n * 17 + 5;
     if (frames < 5 || frames > kH3MaximumFrames) {
-      SetError(error, "MiniMax H3 segment plan exceeds per-segment frame limit");
+      SetError(error,
+               "MiniMax H3 segment plan exceeds per-segment frame limit");
       return std::nullopt;
     }
     segments.push_back(frames);
@@ -266,8 +265,11 @@ std::optional<GenerationGeometry> ResolveGenerationGeometry(
   return geometry;
 }
 
-std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
-                                                  std::string* error) {
+namespace {
+
+std::optional<SigmaSchedule> BuildServingScheduleWithShift(int evaluations,
+                                                           float video_shift,
+                                                           std::string* error) {
   if (evaluations < 2 || evaluations > kH3MaximumEvaluations) {
     SetError(error,
              "MiniMax H3 evaluation count must be in the range [2, 1000]");
@@ -293,13 +295,37 @@ std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
             ? std::fma(step, static_cast<float>(index), 1.0F)
             : std::fma(-step, static_cast<float>(evaluations - index), 0.0F);
     schedule.video[static_cast<std::size_t>(index)] =
-        ShiftSigma(base, kVideoSigmaShift);
+        ShiftSigma(base, video_shift);
     schedule.audio[static_cast<std::size_t>(index)] =
         ShiftSigma(base, kAudioSigmaShift);
   }
   schedule.video.back() = 0.0F;
   schedule.audio.back() = 0.0F;
   return schedule;
+}
+
+}  // namespace
+
+std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
+                                                  std::string* error) {
+  return BuildServingScheduleWithShift(evaluations, kVideoSigmaShift, error);
+}
+
+std::optional<SigmaSchedule> BuildServingSchedule(
+    int evaluations, const GenerationGeometry& geometry, std::string* error) {
+  constexpr double kReferenceVideoTokens = 32.0 * 18.0 * 30.0;  // 1024x576@5s
+  const double video_tokens =
+      static_cast<double>(std::max(1, geometry.temporal.video_latent_frames)) *
+      static_cast<double>(std::max(1, geometry.latent_height / 2)) *
+      static_cast<double>(std::max(1, geometry.latent_width / 2));
+  float shift = kVideoSigmaShift;
+  if (video_tokens > kReferenceVideoTokens) {
+    const double ratio = video_tokens / kReferenceVideoTokens;
+    shift = std::clamp(
+        kVideoSigmaShift + static_cast<float>(2.0 * std::log2(ratio)),
+        kVideoSigmaShift, 16.0F);
+  }
+  return BuildServingScheduleWithShift(evaluations, shift, error);
 }
 
 std::optional<TimeRowSchedule> BuildTimeRowSchedule(
@@ -517,9 +543,8 @@ std::optional<PackedLayout> BuildReferenceLayout(
           }
           if (cond.latent_frames > 1) {
             cond_time +=
-                kFrameRescale *
-                kFramesPerToken[static_cast<std::size_t>(f) %
-                                kFramesPerToken.size()];
+                kFrameRescale * kFramesPerToken[static_cast<std::size_t>(f) %
+                                                kFramesPerToken.size()];
           }
         }
       }
@@ -565,9 +590,8 @@ std::optional<PackedLayout> BuildReferenceLayout(
 double VideoConditionRotarySpan(int latent_frames) noexcept {
   double span = 0.0;
   for (int index = 0; index < latent_frames; ++index) {
-    span += kFrameRescale *
-            kFramesPerToken[static_cast<std::size_t>(index) %
-                            kFramesPerToken.size()];
+    span += kFrameRescale * kFramesPerToken[static_cast<std::size_t>(index) %
+                                            kFramesPerToken.size()];
   }
   return span;
 }
@@ -589,8 +613,7 @@ std::optional<PackedLayout> BuildKeyframeLayout(
   std::vector<ConditionBlock> blocks;
   blocks.reserve(anchor_temporal.size());
   for (const double temporal : anchor_temporal) {
-    blocks.push_back(
-        {geometry.latent_height, geometry.latent_width, temporal});
+    blocks.push_back({geometry.latent_height, geometry.latent_width, temporal});
   }
   return BuildReferenceLayout(text_rows, geometry, blocks,
                               static_cast<double>(text_rows), error);
@@ -1137,6 +1160,23 @@ bool HipCfgCombine(void* cond_f32, const void* uncond_f32, std::size_t elements,
   (void)stream;
   SetError(error,
            "MiniMax H3 GPU-state CFG combine requires ENGINE_ENABLE_HIP");
+  return false;
+}
+
+bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
+                              int latent_frames, int patch_rows, int patch_cols,
+                              int patch_width, float boost, void* stream,
+                              std::string* error) {
+  (void)src_f32;
+  (void)dst_f32;
+  (void)latent_frames;
+  (void)patch_rows;
+  (void)patch_cols;
+  (void)patch_width;
+  (void)boost;
+  (void)stream;
+  SetError(error,
+           "MiniMax H3 GPU-state HF velocity boost requires ENGINE_ENABLE_HIP");
   return false;
 }
 #endif

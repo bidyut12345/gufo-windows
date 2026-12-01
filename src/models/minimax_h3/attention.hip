@@ -361,15 +361,20 @@ struct SparseAttentionScratch {
   std::size_t active_counts_bytes{0};
 
   ~SparseAttentionScratch() {
-    if (q_pool != nullptr) (void)hipFree(q_pool);
-    if (k_pool != nullptr) (void)hipFree(k_pool);
-    if (active_tiles != nullptr) (void)hipFree(active_tiles);
-    if (active_counts != nullptr) (void)hipFree(active_counts);
+    if (q_pool != nullptr)
+      (void)hipFree(q_pool);
+    if (k_pool != nullptr)
+      (void)hipFree(k_pool);
+    if (active_tiles != nullptr)
+      (void)hipFree(active_tiles);
+    if (active_counts != nullptr)
+      (void)hipFree(active_counts);
   }
 
   template<typename T>
   static bool Ensure(T** ptr, std::size_t* cap, std::size_t need) {
-    if (*cap >= need) return true;
+    if (*cap >= need)
+      return true;
     if (*ptr != nullptr) {
       (void)hipFree(*ptr);
       *ptr = nullptr;
@@ -388,7 +393,7 @@ struct SparseAttentionScratch {
     const std::size_t q_blocks = (rows + 127U) / 128U;
     const std::size_t k_blocks = (rows + 31U) / 32U;
     return Ensure(&q_pool, &q_pool_bytes,
-                  heads * q_blocks * 128U * sizeof(std::uint16_t)) &&
+                  heads * k_blocks * 128U * sizeof(std::uint16_t)) &&
            Ensure(&k_pool, &k_pool_bytes,
                   heads * k_blocks * 128U * sizeof(std::uint16_t)) &&
            Ensure(&active_tiles, &active_tiles_bytes,
@@ -414,7 +419,8 @@ __global__ void PoolHeadRowsKernel(const std::uint16_t* input,
   const std::uint32_t d = threadIdx.x;  // 0..127
   const std::uint32_t blk = blockIdx.x;
   const std::uint32_t head = blockIdx.y;
-  if (blk >= num_blocks || d >= 128U) return;
+  if (blk >= num_blocks || d >= 128U)
+    return;
   const std::uint32_t row_start = blk * BlockRows;
   const std::uint32_t row_end =
       row_start + BlockRows < rows ? row_start + BlockRows : rows;
@@ -442,16 +448,25 @@ __global__ void BuildSparseTileListKernel(
   const std::uint32_t qb = blockIdx.x;
   const std::uint32_t head = blockIdx.y;
   const std::uint32_t tid = threadIdx.x;  // 0..127
-  if (qb >= q_blocks) return;
+  if (qb >= q_blocks)
+    return;
 
-  __shared__ float shared_q[128];
+  __shared__ float shared_q[4][128];
   __shared__ float tile_scores[kMaxSparseKBlocks];
   __shared__ float reduce_max[128];
 
-  const std::uint16_t* q_ptr =
-      q_pool + (static_cast<std::size_t>(head) * q_blocks + qb) * 128U;
+  const std::uint32_t sub_base = qb * 4U;
+  const std::uint32_t sub_count =
+      sub_base < k_blocks
+          ? (k_blocks - sub_base < 4U ? k_blocks - sub_base : 4U)
+          : 0U;
   // log2(e) / sqrt(128) = 0.12751743082459868F
-  shared_q[tid] = Bf16ToF32(q_ptr[tid]) * 0.12751743082459868F;
+  for (std::uint32_t s = 0U; s < sub_count; ++s) {
+    const std::uint16_t* q_ptr =
+        q_pool +
+        (static_cast<std::size_t>(head) * k_blocks + sub_base + s) * 128U;
+    shared_q[s][tid] = Bf16ToF32(q_ptr[tid]) * 0.12751743082459868F;
+  }
   __syncthreads();
 
   const std::uint16_t* k_head =
@@ -459,15 +474,19 @@ __global__ void BuildSparseTileListKernel(
   float local_max = -INFINITY;
   for (std::uint32_t kb = tid; kb < k_blocks; kb += 128U) {
     const std::uint16_t* k_ptr = k_head + static_cast<std::size_t>(kb) * 128U;
-    float dot = 0.0F;
+    float best_dot = -INFINITY;
+    for (std::uint32_t s = 0U; s < sub_count; ++s) {
+      float dot = 0.0F;
 #pragma unroll 8
-    for (std::uint32_t d = 0; d < 128U; ++d) {
-      dot = fmaf(shared_q[d], Bf16ToF32(k_ptr[d]), dot);
+      for (std::uint32_t d = 0; d < 128U; ++d) {
+        dot = fmaf(shared_q[s][d], Bf16ToF32(k_ptr[d]), dot);
+      }
+      best_dot = fmaxf(best_dot, dot);
     }
     if (kb < kMaxSparseKBlocks) {
-      tile_scores[kb] = dot;
+      tile_scores[kb] = best_dot;
     }
-    local_max = fmaxf(local_max, dot);
+    local_max = fmaxf(local_max, best_dot);
   }
   reduce_max[tid] = local_max;
   __syncthreads();
@@ -487,13 +506,12 @@ __global__ void BuildSparseTileListKernel(
     for (std::uint32_t kb = 0U; kb < k_blocks; ++kb) {
       // Keep protected multimodal + image-reference prefix tiles, all audio
       // target tiles, last tile, +/-24 local tiles (+/-768 tokens), and
-      // frame-0 / periodic video anchors so background and singing stay coherent.
-      const bool in_audio =
-          audio_end_tile > audio_begin_tile && kb >= audio_begin_tile &&
-          kb < audio_end_tile;
-      const bool in_local =
-          static_cast<std::int32_t>(kb) >= center_kb - 24 &&
-          static_cast<std::int32_t>(kb) <= center_kb + 24;
+      // frame-0 / periodic video anchors so background and singing stay
+      // coherent.
+      const bool in_audio = audio_end_tile > audio_begin_tile &&
+                            kb >= audio_begin_tile && kb < audio_end_tile;
+      const bool in_local = static_cast<std::int32_t>(kb) >= center_kb - 24 &&
+                            static_cast<std::int32_t>(kb) <= center_kb + 24;
       bool video_anchor = false;
       if (video_frame_rows > 0U) {
         const std::uint32_t tile_start = kb * 32U;
@@ -504,13 +522,14 @@ __global__ void BuildSparseTileListKernel(
           const std::uint32_t rel_end = tile_end - video_begin_row;
           const std::uint32_t f_start = rel_start / video_frame_rows;
           const std::uint32_t f_end = rel_end / video_frame_rows;
-          video_anchor = (f_start % 12U == 0U) || (f_end % 12U == 0U);
+          video_anchor = (f_start % 4U == 0U) || (f_end % 4U == 0U);
         }
       }
-      const bool protected_tile =
-          kb < protected_prefix_tiles || in_audio || kb + 1U >= k_blocks ||
-          in_local || video_anchor;
-      const bool high_score = kb >= kMaxSparseKBlocks || tile_scores[kb] >= cutoff;
+      const bool protected_tile = kb < protected_prefix_tiles || in_audio ||
+                                  kb + 1U >= k_blocks || in_local ||
+                                  video_anchor;
+      const bool high_score =
+          kb >= kMaxSparseKBlocks || tile_scores[kb] >= cutoff;
       if (protected_tile || high_score) {
         out_list[count++] = static_cast<std::uint16_t>(kb);
       }
@@ -673,7 +692,7 @@ void DispatchLongAttention(const std::uint16_t* query, const std::uint16_t* key,
                            const SparseAttentionHints& hints) {
   const std::uint32_t q_blocks = (rows + 127U) / 128U;
   const std::uint32_t k_blocks = (rows + 31U) / 32U;
-  if (rows >= 8192U && k_blocks <= kMaxSparseKBlocks &&
+  if (!hints.force_dense && rows >= 8192U && k_blocks <= kMaxSparseKBlocks &&
       GetSparseScratch().Prepare(rows, heads)) {
     const std::uint32_t protected_prefix_tiles =
         std::min(k_blocks, std::max<std::uint32_t>(
@@ -687,18 +706,20 @@ void DispatchLongAttention(const std::uint16_t* query, const std::uint16_t* key,
             ? std::min(k_blocks, (hints.audio_end_row + 31U) / 32U)
             : 0U;
     SparseAttentionScratch& s = GetSparseScratch();
-    PoolHeadRowsKernel<128U><<<dim3(q_blocks, heads), 128, 0, stream>>>(
-        query, s.q_pool, rows, q_blocks);
+    PoolHeadRowsKernel<32U><<<dim3(k_blocks, heads), 128, 0, stream>>>(
+        query, s.q_pool, rows, k_blocks);
     PoolHeadRowsKernel<32U><<<dim3(k_blocks, heads), 128, 0, stream>>>(
         key, s.k_pool, rows, k_blocks);
-    // Keep tiles within 7.0 log2 units (~0.8% weight) of peak coarse score.
+    // Keep tiles within 9.0 log2 units (~0.2% weight) of peak 32-row coarse
+    // score.
     BuildSparseTileListKernel<<<dim3(q_blocks, heads), 128, 0, stream>>>(
         s.q_pool, s.k_pool, s.active_tiles, s.active_counts, q_blocks, k_blocks,
         protected_prefix_tiles, audio_begin_tile, audio_end_tile,
-        hints.video_begin_row, hints.video_frame_rows, 7.0F);
-    WmmaAttentionSparse<PackedOutput><<<dim3(q_blocks, heads), 256, 0, stream>>>(
-        query, key, packed_values, output, s.active_tiles, s.active_counts,
-        rows, heads, q_blocks, k_blocks);
+        hints.video_begin_row, hints.video_frame_rows, 9.0F);
+    WmmaAttentionSparse<PackedOutput>
+        <<<dim3(q_blocks, heads), 256, 0, stream>>>(
+            query, key, packed_values, output, s.active_tiles, s.active_counts,
+            rows, heads, q_blocks, k_blocks);
     return;
   }
   WmmaAttention<PackedOutput><<<dim3(q_blocks, heads), 256, 0, stream>>>(
@@ -728,10 +749,9 @@ void LaunchWmmaAttention(const std::uint16_t* query, const std::uint16_t* key,
                          std::uint16_t* packed_values, std::uint32_t rows,
                          std::uint32_t heads, hipStream_t stream,
                          std::uint32_t protected_prefix_rows) {
-  LaunchWmmaAttention(query, key, value, output, packed_values, rows, heads,
-                      stream,
-                      SparseAttentionHints{.protected_prefix_rows =
-                                               protected_prefix_rows});
+  LaunchWmmaAttention(
+      query, key, value, output, packed_values, rows, heads, stream,
+      SparseAttentionHints{.protected_prefix_rows = protected_prefix_rows});
 }
 
 void LaunchProjectionAttention(const std::uint16_t* query,

@@ -133,8 +133,8 @@ __global__ void Patchify3dKernel(const __half* __restrict__ z_noise,
   const int ph = (tok / wp) % hp;
   const int pt = tok / (hp * wp);
 
-  const int c = feat / 4;
-  const int sub = feat % 4;
+  const int sub = feat / 33;
+  const int c = feat % 33;
   const int dy = sub / 2;
   const int dx = sub % 2;
 
@@ -170,7 +170,7 @@ __global__ void UnpatchifyAndEulerKernel(const __half* __restrict__ tokens,
   const int t = static_cast<int>(rem / (static_cast<std::size_t>(h_lat) * w_lat));
 
   const int tok = (t * hp + (y / 2)) * wp + (x / 2);
-  const int feat = c * 4 + (y % 2) * 2 + (x % 2);
+  const int feat = ((y % 2) * 2 + (x % 2)) * 16 + c;
   const float v_pred =
       __half2float(tokens[static_cast<std::size_t>(tok) * 64 + feat]);
   const float x_t = __half2float(z_noise[idx]);
@@ -195,44 +195,41 @@ __global__ void SiluInPlaceKernel(__half* __restrict__ x, std::size_t n) {
 }
 
 __global__ void AdaLayerNormKernel(const __half* __restrict__ x,
+                                   const __half* __restrict__ norm_weight,
                                    const __half* __restrict__ shift,
                                    const __half* __restrict__ scale,
-                                   const __half* __restrict__ base_shift,
-                                   const __half* __restrict__ base_scale,
-                                   __half* __restrict__ y, int n_tok, int dim) {
+                                   const __half* __restrict__ emb,
+                                   int layer_idx, __half* __restrict__ y,
+                                   int n_tok, int dim) {
   const int tok = blockIdx.x;
   if (tok >= n_tok) return;
   const __half* xr = x + static_cast<std::size_t>(tok) * dim;
   __half* yr = y + static_cast<std::size_t>(tok) * dim;
 
-  __shared__ float s_sum[256];
   __shared__ float s_sq[256];
-  float l_sum = 0.0f;
   float l_sq = 0.0f;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
     const float v = __half2float(xr[i]);
-    l_sum += v;
     l_sq += v * v;
   }
-  s_sum[threadIdx.x] = l_sum;
   s_sq[threadIdx.x] = l_sq;
   __syncthreads();
   for (int s = blockDim.x / 2; s > 0; s >>= 1) {
     if (threadIdx.x < s) {
-      s_sum[threadIdx.x] += s_sum[threadIdx.x + s];
       s_sq[threadIdx.x] += s_sq[threadIdx.x + s];
     }
     __syncthreads();
   }
-  const float mean = s_sum[0] / static_cast<float>(dim);
-  const float var = fmaxf(0.0f, s_sq[0] / static_cast<float>(dim) - mean * mean);
-  const float inv = rsqrtf(var + 1e-6f);
+  const float inv = rsqrtf(s_sq[0] / static_cast<float>(dim) + 1e-5f);
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    const float norm = (__half2float(xr[i]) - mean) * inv;
-    const float sc =
-        1.0f + __half2float(scale[i]) + (base_scale ? __half2float(base_scale[i]) : 0.0f);
-    const float sh =
-        __half2float(shift[i]) + (base_shift ? __half2float(base_shift[i]) : 0.0f);
+    float norm = __half2float(xr[i]) * inv;
+    if (norm_weight) norm *= __half2float(norm_weight[i]);
+    const float base_sh =
+        emb ? __half2float(emb[i * 6 + layer_idx * 3 + 0]) : 0.0f;
+    const float base_sc =
+        emb ? __half2float(emb[i * 6 + layer_idx * 3 + 1]) : 0.0f;
+    const float sc = __half2float(scale[i]) + base_sc;
+    const float sh = __half2float(shift[i]) + base_sh;
     yr[i] = __float2half(norm * sc + sh);
   }
 }
@@ -260,6 +257,36 @@ __global__ void RmsNormHeadsKernel(__half* __restrict__ qkv,
   if (tid < head_dim) {
     ptr[tid] = __float2half(v * inv * __half2float(w[tid]));
   }
+}
+
+__global__ void ApplyRope3dHeadsKernel(__half* __restrict__ qkv, int n_tok,
+                                       int dim, int hp, int wp, int qkv_offset,
+                                       int head_dim) {
+  const int tok = blockIdx.x;
+  const int head = blockIdx.y;
+  const int p = threadIdx.x;
+  const int num_heads = dim / head_dim;
+  if (tok >= n_tok || head >= num_heads || p >= 63 || (2 * p + 1) >= head_dim) {
+    return;
+  }
+  const int pw = tok % wp;
+  const int ph = (tok / wp) % hp;
+  const int pt = tok / (hp * wp);
+  const int axis = p / 21;
+  const int j = p % 21;
+  const float pos = (axis == 0)   ? static_cast<float>(pt)
+                    : (axis == 1) ? static_cast<float>(ph)
+                                  : static_cast<float>(pw);
+  const float angle =
+      pos * powf(10000.0f, -2.0f * static_cast<float>(j) / 42.0f);
+  const float c = cosf(angle);
+  const float s = sinf(angle);
+  __half* ptr = qkv + static_cast<std::size_t>(tok) * (3 * dim) + qkv_offset +
+                head * head_dim;
+  const float x0 = __half2float(ptr[2 * p]);
+  const float x1 = __half2float(ptr[2 * p + 1]);
+  ptr[2 * p] = __float2half(x0 * c - x1 * s);
+  ptr[2 * p + 1] = __float2half(x0 * s + x1 * c);
 }
 
 __global__ void RowSoftmaxKernel(__half* __restrict__ s, int num_rows,
@@ -375,14 +402,15 @@ __global__ void GeluInPlaceKernel(__half* __restrict__ x, std::size_t n) {
 __global__ void GatedResidualKernel(__half* __restrict__ x,
                                     const __half* __restrict__ delta,
                                     const __half* __restrict__ gate,
-                                    const __half* __restrict__ base_gate,
-                                    int n_tok, int dim) {
+                                    const __half* __restrict__ emb,
+                                    int layer_idx, int n_tok, int dim) {
   const std::size_t idx =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= static_cast<std::size_t>(n_tok) * dim) return;
   const int c = static_cast<int>(idx % dim);
-  const float g =
-      __half2float(gate[c]) + (base_gate ? __half2float(base_gate[c]) : 0.0f);
+  const float base_g =
+      emb ? __half2float(emb[c * 6 + layer_idx * 3 + 2]) : 0.0f;
+  const float g = __half2float(gate[c]) + base_g;
   x[idx] = __float2half(__half2float(x[idx]) + g * __half2float(delta[idx]));
 }
 
@@ -394,8 +422,11 @@ bool LoadGgufFp16(const ModelInventory& inv, const std::string& name,
     if (error) *error = "missing GGUF tensor: " + name;
     return false;
   }
-  const std::uint8_t* src =
-      static_cast<const std::uint8_t*>(inv.gguf()->GetData()) + t->offset;
+  if (!t->data) {
+    if (error) *error = "null GGUF tensor data: " + name;
+    return false;
+  }
+  const std::uint8_t* src = static_cast<const std::uint8_t*>(t->data);
   if (t->type == core::GgmlType::kF16) {
     const std::size_t n = t->size_bytes / sizeof(__half);
     if (!out->Alloc(n, error)) return false;
@@ -547,13 +578,14 @@ bool UpscaleVideo(const GenerationRequest& request,
   const int head_dim = cfg.head_dim;
   const int mlp_dim = (dim == 3072) ? 12288 : 6912;
 
-  // Compute timestep embedding at t=1.0 -> 6 * dim AdaLN modulation.
+  // Compute timestep embedding at t=1000.0 (flip_sin_to_cos=False) -> 6 * dim AdaLN modulation.
   std::vector<__half> t_emb_h(256);
+  const float t_val = 1000.0f;
   for (int i = 0; i < 128; ++i) {
     const float freq =
-        std::exp(-std::log(10000.0f) * static_cast<float>(i) / 128.0f);
-    t_emb_h[i] = __float2half(std::cos(freq));
-    t_emb_h[i + 128] = __float2half(std::sin(freq));
+        t_val * std::exp(-std::log(10000.0f) * static_cast<float>(i) / 128.0f);
+    t_emb_h[i] = __float2half(std::sin(freq));
+    t_emb_h[i + 128] = __float2half(std::cos(freq));
   }
   HipBuf d_temb, d_t1, d_t2, d_ada_base;
   if (!d_temb.Alloc(256, error)) {
@@ -594,10 +626,17 @@ bool UpscaleVideo(const GenerationRequest& request,
     HipBuf d_vid;
   };
   const std::size_t out_pixels = static_cast<std::size_t>(target_w) * target_h;
-  const int chunk_frames = (out_pixels <= 1280ULL * 720)     ? 17
-                           : (out_pixels <= 1920ULL * 1080) ? 13
-                           : (out_pixels <= 2560ULL * 1440) ? 9
-                                                            : 5;
+  // Cap chunk_frames so the largest VAE decoder tensor (256 * t * H * W)
+  // stays below INT32_MAX (2.147B elements) for 32-bit rocBLAS indexing.
+  constexpr std::size_t kMaxVaeElems = 2050000000ULL;
+  const std::size_t max_t_raw =
+      kMaxVaeElems / std::max<std::size_t>(1, 256ULL * out_pixels);
+  int chunk_frames = 1;
+  if (max_t_raw >= 17)      chunk_frames = 17;
+  else if (max_t_raw >= 13) chunk_frames = 13;
+  else if (max_t_raw >= 9)  chunk_frames = 9;
+  else if (max_t_raw >= 5)  chunk_frames = 5;
+  else                      chunk_frames = 1;
   const std::size_t frame_bytes = static_cast<std::size_t>(target_w) * target_h * 3;
   std::vector<ChunkState> chunks;
 
@@ -622,11 +661,23 @@ bool UpscaleVideo(const GenerationRequest& request,
         src_rgb.begin() + static_cast<std::size_t>(start_f) * frame_bytes,
         src_rgb.begin() +
             static_cast<std::size_t>(start_f + cur_t) * frame_bytes);
+    const int padded_t =
+        (cur_t <= 1) ? 1 : (1 + ((cur_t - 1 + 3) / 4) * 4);
+    if (padded_t > cur_t) {
+      chunk_rgb.reserve(static_cast<std::size_t>(padded_t) * frame_bytes);
+      const std::size_t last_off =
+          static_cast<std::size_t>(cur_t - 1) * frame_bytes;
+      for (int p = cur_t; p < padded_t; ++p) {
+        chunk_rgb.insert(chunk_rgb.end(),
+                         chunk_rgb.begin() + last_off,
+                         chunk_rgb.begin() + last_off + frame_bytes);
+      }
+    }
 
     __half* d_cond_raw = nullptr;
     int t_lat = 0, h_lat = 0, w_lat = 0;
     const auto t_ve0 = std::chrono::steady_clock::now();
-    if (!VaeEncodeVideoHip(*inv, blas, chunk_rgb, cur_t, target_h, target_w,
+    if (!VaeEncodeVideoHip(*inv, blas, chunk_rgb, padded_t, target_h, target_w,
                            &d_cond_raw, &t_lat, &h_lat, &w_lat, error,
                            vae_cache.get())) {
       rocblas_destroy_handle(blas);
@@ -751,8 +802,8 @@ bool UpscaleVideo(const GenerationRequest& request,
         return false;
       }
       hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, ada_as.ptr, ada_asc.ptr, d_ada_base.ptr,
-                         d_ada_base.ptr + dim, x_norm.ptr, n_vid, dim);
+                         cs.d_vid.ptr, nullptr, ada_as.ptr, ada_asc.ptr,
+                         d_ada_base.ptr, 0, x_norm.ptr, n_vid, dim);
       if (!CheckRocblas(
               rocblas_gemm_ex(blas, rocblas_operation_transpose,
                               rocblas_operation_none, 3 * dim, n_vid, dim,
@@ -770,6 +821,12 @@ bool UpscaleVideo(const GenerationRequest& request,
                          0, 0, qkv.ptr, norm_q.ptr, n_vid, dim, 0, head_dim);
       hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(n_vid, num_heads), dim3(128),
                          0, 0, qkv.ptr, norm_k.ptr, n_vid, dim, dim, head_dim);
+      hipLaunchKernelGGL(ApplyRope3dHeadsKernel, dim3(n_vid, num_heads),
+                         dim3(64), 0, 0, qkv.ptr, n_vid, dim, cs.h_lat / 2,
+                         cs.w_lat / 2, 0, head_dim);
+      hipLaunchKernelGGL(ApplyRope3dHeadsKernel, dim3(n_vid, num_heads),
+                         dim3(64), 0, 0, qkv.ptr, n_vid, dim, cs.h_lat / 2,
+                         cs.w_lat / 2, dim, head_dim);
       if (!RunWindowedAttention(blas, qkv, &attn_ctx, &s_buf, n_vid, dim,
                                 num_heads, head_dim, error)) {
         rocblas_destroy_handle(blas);
@@ -794,12 +851,11 @@ bool UpscaleVideo(const GenerationRequest& request,
       hipLaunchKernelGGL(GatedResidualKernel,
                          dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
                          dim3(256), 0, 0, cs.d_vid.ptr, attn_out.ptr,
-                         ada_ag.ptr, d_ada_base.ptr + 2 * dim, n_vid, dim);
+                         ada_ag.ptr, d_ada_base.ptr, 0, n_vid, dim);
 
       hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, ada_ms.ptr, ada_msc.ptr,
-                         d_ada_base.ptr + 3 * dim, d_ada_base.ptr + 4 * dim,
-                         x_norm.ptr, n_vid, dim);
+                         cs.d_vid.ptr, nullptr, ada_ms.ptr, ada_msc.ptr,
+                         d_ada_base.ptr, 1, x_norm.ptr, n_vid, dim);
       if (!m_up.Alloc(static_cast<std::size_t>(n_vid) * mlp_dim, error) ||
           !m_out.Alloc(static_cast<std::size_t>(n_vid) * dim, error)) {
         rocblas_destroy_handle(blas);
@@ -871,7 +927,7 @@ bool UpscaleVideo(const GenerationRequest& request,
       hipLaunchKernelGGL(GatedResidualKernel,
                          dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
                          dim3(256), 0, 0, cs.d_vid.ptr, m_out.ptr, ada_mg.ptr,
-                         d_ada_base.ptr + 5 * dim, n_vid, dim);
+                         d_ada_base.ptr, 1, n_vid, dim);
     }
   }
 
@@ -886,12 +942,18 @@ bool UpscaleVideo(const GenerationRequest& request,
   const bool has_out_ada =
       inv->gguf()->HasTensor("vid_out_ada.out_scale") &&
       inv->gguf()->HasTensor("vid_out_ada.out_shift");
-  HipBuf out_scale, out_shift;
+  HipBuf out_scale, out_shift, out_norm_w;
   if (has_out_ada) {
     if (!LoadGgufFp16(*inv, "vid_out_ada.out_scale", &out_scale, error) ||
         !LoadGgufFp16(*inv, "vid_out_ada.out_shift", &out_shift, error)) {
       rocblas_destroy_handle(blas);
       return false;
+    }
+    if (inv->gguf()->HasTensor("vid_out_norm.weight")) {
+      if (!LoadGgufFp16(*inv, "vid_out_norm.weight", &out_norm_w, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
     }
   }
 
@@ -909,8 +971,9 @@ bool UpscaleVideo(const GenerationRequest& request,
         return false;
       }
       hipLaunchKernelGGL(AdaLayerNormKernel, dim3(cs.n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, out_shift.ptr, out_scale.ptr, nullptr,
-                         nullptr, x_out_norm.ptr, cs.n_vid, dim);
+                         cs.d_vid.ptr, out_norm_w.ptr, out_shift.ptr,
+                         out_scale.ptr, d_ada_base.ptr, 0, x_out_norm.ptr,
+                         cs.n_vid, dim);
       out_proj_in = &x_out_norm;
     }
     if (!LinearGguf(*inv, blas, "vid_out.proj.weight", "vid_out.proj.bias",

@@ -724,6 +724,47 @@ void TestCanvasRule() {
   CHECK(!ResolveGenerationGeometry(1888, 576, 22, &error).has_value());
 }
 
+void TestRef2vaScheduleAndSeparation() {
+  std::string error;
+  const GenerationGeometry base_geom = Geometry(1024, 576, 124);
+  const GenerationGeometry long_geom = Geometry(1024, 576, 345);
+  auto base_sched = BuildServingSchedule(20, base_geom, &error);
+  auto long_sched = BuildServingSchedule(20, long_geom, &error);
+  CHECK(base_sched.has_value() && long_sched.has_value());
+  if (base_sched.has_value() && long_sched.has_value()) {
+    CHECK(base_sched->video.front() == 1.0F &&
+          base_sched->video.back() == 0.0F);
+    CHECK(long_sched->video.front() == 1.0F &&
+          long_sched->video.back() == 0.0F);
+    CHECK(long_sched->video[10] > base_sched->video[10]);
+  }
+
+  // Separated Ref2VA reference blocks keep distinct rotary times well apart
+  // and well before target_temporal_origin.
+  const double stride = gufo::minimax_h3::VideoConditionRotarySpan(1) * 4.0;
+  const double t0 = 30.0 + stride;
+  const double t1 = t0 + stride;
+  const double target_origin = t1 + stride;
+  const std::vector<gufo::minimax_h3::ConditionBlock> blocks{
+      {32, 32, t0, 1},
+      {32, 48, t1, 1},
+  };
+  auto ref_layout =
+      BuildReferenceLayout(30, base_geom, blocks, target_origin, &error);
+  CHECK(ref_layout.has_value());
+  if (ref_layout.has_value()) {
+    const std::size_t cond_begin = ref_layout->segments[1].begin;
+    const std::size_t blk0_rows = 16U * 16U;
+    const std::size_t target_video_begin = ref_layout->segments[3].begin;
+    CHECK(ref_layout->positions[cond_begin].temporal == t0);
+    CHECK(ref_layout->positions[cond_begin + blk0_rows].temporal == t1);
+    CHECK(ref_layout->positions[target_video_begin].temporal == target_origin);
+    CHECK(ref_layout->positions[cond_begin + blk0_rows].temporal -
+              ref_layout->positions[cond_begin].temporal >=
+          4.0 * gufo::minimax_h3::VideoConditionRotarySpan(1) - 1.0e-9);
+  }
+}
+
 int main() {
   TestGeometry();
   TestCanvasRule();
@@ -733,6 +774,7 @@ int main() {
   TestPacking();
   TestNoise();
   TestReuseAndEulerPlan();
+  TestRef2vaScheduleAndSeparation();
   if (failures != 0) {
     std::cerr << failures << " MiniMax H3 sampling checks failed\n";
     return 1;

@@ -82,10 +82,9 @@ __device__ __forceinline__ float DecodeFp8E4M3(std::uint8_t bits) {
   if (exp == 15U && mant == 7U) {
     return 0.0F;
   }
-  const float mag =
-      exp == 0U ? ldexpf(static_cast<float>(mant), -9)
-                : ldexpf(static_cast<float>(8U + mant),
-                         static_cast<int>(exp) - 10);
+  const float mag = exp == 0U ? ldexpf(static_cast<float>(mant), -9)
+                              : ldexpf(static_cast<float>(8U + mant),
+                                       static_cast<int>(exp) - 10);
   return sign != 0U ? -mag : mag;
 }
 
@@ -192,10 +191,9 @@ inline void LaunchDequantInt8ToF32(const std::int8_t* src, const float* scale,
                                    std::size_t cols, std::size_t scale_count,
                                    hipStream_t stream) {
   constexpr std::size_t kThreads = 256;
-  hipLaunchKernelGGL(DequantInt8ToF32Kernel,
-                     dim3((elements + kThreads - 1U) / kThreads),
-                     dim3(kThreads), 0, stream, src, scale, dst, elements,
-                     cols, scale_count);
+  hipLaunchKernelGGL(
+      DequantInt8ToF32Kernel, dim3((elements + kThreads - 1U) / kThreads),
+      dim3(kThreads), 0, stream, src, scale, dst, elements, cols, scale_count);
 }
 
 inline void LaunchDequantFp8ToF32(const std::uint8_t* src, const float* scale,
@@ -203,10 +201,9 @@ inline void LaunchDequantFp8ToF32(const std::uint8_t* src, const float* scale,
                                   std::size_t cols, std::size_t scale_count,
                                   hipStream_t stream) {
   constexpr std::size_t kThreads = 256;
-  hipLaunchKernelGGL(DequantFp8ToF32Kernel,
-                     dim3((elements + kThreads - 1U) / kThreads),
-                     dim3(kThreads), 0, stream, src, scale, dst, elements,
-                     cols, scale_count);
+  hipLaunchKernelGGL(
+      DequantFp8ToF32Kernel, dim3((elements + kThreads - 1U) / kThreads),
+      dim3(kThreads), 0, stream, src, scale, dst, elements, cols, scale_count);
 }
 
 static __global__ void AddBiasF32Kernel(float* values, const float* bias,
@@ -1184,10 +1181,21 @@ inline void LaunchGate(const std::uint16_t* residual,
   }
 }
 
+static __device__ __forceinline__ float LoadRopeCosSin(const std::uint16_t* ptr,
+                                                       std::size_t idx) {
+  return Bf16ToFloat(ptr[idx]);
+}
+
+static __device__ __forceinline__ float LoadRopeCosSin(const float* ptr,
+                                                       std::size_t idx) {
+  return ptr[idx];
+}
+
+template<typename RopeT>
 static __global__ void GroupedQkvNormRopeKernel(
     const std::uint16_t* qkv, const std::uint16_t* query_weight,
-    const std::uint16_t* key_weight, const std::uint16_t* rope_cos,
-    const std::uint16_t* rope_sin, std::uint16_t* query, std::uint16_t* key,
+    const std::uint16_t* key_weight, const RopeT* rope_cos,
+    const RopeT* rope_sin, std::uint16_t* query, std::uint16_t* key,
     std::uint16_t* value, std::uint32_t sequence, std::uint32_t heads,
     std::uint32_t head_dimension, std::uint32_t rope_half, float epsilon,
     bool head_major) {
@@ -1241,10 +1249,10 @@ static __global__ void GroupedQkvNormRopeKernel(
                                inverses[0] * Bf16ToFloat(query_weight[pair]);
     const float paired_key = Bf16ToFloat(qkv[key_base + pair]) * inverses[1] *
                              Bf16ToFloat(key_weight[pair]);
-    const float cosine = Bf16ToFloat(
-        rope_cos[static_cast<std::size_t>(row) * rope_half + dimension]);
-    const float sine = Bf16ToFloat(
-        rope_sin[static_cast<std::size_t>(row) * rope_half + dimension]);
+    const float cosine = LoadRopeCosSin(
+        rope_cos, static_cast<std::size_t>(row) * rope_half + dimension);
+    const float sine = LoadRopeCosSin(
+        rope_sin, static_cast<std::size_t>(row) * rope_half + dimension);
     query[output] = FloatToBf16(query_value * cosine - paired_query * sine);
     key[output] = FloatToBf16(key_value * cosine - paired_key * sine);
     query[output + rope_half] =
@@ -1262,12 +1270,12 @@ static __global__ void GroupedQkvNormRopeKernel(
 // One wave owns a head. Retain the original four-term norm reduction and
 // direct paired RoPE expressions: shuffling pre-normalized pairs changes
 // compiler contraction at BF16 rounding boundaries.
+template<typename RopeT>
 static __global__ void GroupedQkvNormRopeWaveKernel(
     const std::uint16_t* __restrict__ qkv,
     const std::uint16_t* __restrict__ query_weight,
     const std::uint16_t* __restrict__ key_weight,
-    const std::uint16_t* __restrict__ rope_cos,
-    const std::uint16_t* __restrict__ rope_sin,
+    const RopeT* __restrict__ rope_cos, const RopeT* __restrict__ rope_sin,
     std::uint16_t* __restrict__ query, std::uint16_t* __restrict__ key,
     std::uint16_t* __restrict__ value, std::uint32_t sequence,
     std::uint32_t heads, float epsilon, bool head_major) {
@@ -1321,8 +1329,8 @@ static __global__ void GroupedQkvNormRopeWaveKernel(
                                Bf16ToFloat(key_weight[pair]);
       const std::size_t rope =
           static_cast<std::size_t>(row) * kRopeHalf + dimension;
-      const float cosine = Bf16ToFloat(rope_cos[rope]);
-      const float sine = Bf16ToFloat(rope_sin[rope]);
+      const float cosine = LoadRopeCosSin(rope_cos, rope);
+      const float sine = LoadRopeCosSin(rope_sin, rope);
       query[output] = FloatToBf16(
           fmaf(query_value, cosine, -__fmul_rn(paired_query, sine)));
       query[output + kRopeHalf] =
@@ -1342,6 +1350,30 @@ static __global__ void GroupedQkvNormRopeWaveKernel(
   }
 }
 
+template<typename RopeT>
+inline void LaunchGroupedQkvNormRopeTyped(
+    const std::uint16_t* qkv, const std::uint16_t* query_weight,
+    const std::uint16_t* key_weight, const RopeT* rope_cos,
+    const RopeT* rope_sin, std::uint16_t* query, std::uint16_t* key,
+    std::uint16_t* value, std::uint32_t sequence, std::uint32_t heads,
+    std::uint32_t head_dimension, std::uint32_t rope_half, float epsilon,
+    hipStream_t stream, bool head_major) {
+  if (head_dimension == 128U && rope_half == 48U) {
+    constexpr std::uint32_t kHeadsPerBlock = 4;
+    hipLaunchKernelGGL(
+        GroupedQkvNormRopeWaveKernel<RopeT>,
+        dim3(sequence, (heads + kHeadsPerBlock - 1U) / kHeadsPerBlock),
+        dim3(128), 0, stream, qkv, query_weight, key_weight, rope_cos, rope_sin,
+        query, key, value, sequence, heads, epsilon, head_major);
+  } else {
+    hipLaunchKernelGGL(GroupedQkvNormRopeKernel<RopeT>, dim3(sequence, heads),
+                       dim3(head_dimension), 0, stream, qkv, query_weight,
+                       key_weight, rope_cos, rope_sin, query, key, value,
+                       sequence, heads, head_dimension, rope_half, epsilon,
+                       head_major);
+  }
+}
+
 inline void LaunchGroupedQkvNormRope(
     const std::uint16_t* qkv, const std::uint16_t* query_weight,
     const std::uint16_t* key_weight, const std::uint16_t* rope_cos,
@@ -1349,20 +1381,21 @@ inline void LaunchGroupedQkvNormRope(
     std::uint16_t* value, std::uint32_t sequence, std::uint32_t heads,
     std::uint32_t head_dimension, std::uint32_t rope_half, float epsilon,
     hipStream_t stream, bool head_major = false) {
-  if (head_dimension == 128U && rope_half == 48U) {
-    constexpr std::uint32_t kHeadsPerBlock = 4;
-    hipLaunchKernelGGL(
-        GroupedQkvNormRopeWaveKernel,
-        dim3(sequence, (heads + kHeadsPerBlock - 1U) / kHeadsPerBlock),
-        dim3(128), 0, stream, qkv, query_weight, key_weight, rope_cos, rope_sin,
-        query, key, value, sequence, heads, epsilon, head_major);
-  } else {
-    hipLaunchKernelGGL(GroupedQkvNormRopeKernel, dim3(sequence, heads),
-                       dim3(head_dimension), 0, stream, qkv, query_weight,
-                       key_weight, rope_cos, rope_sin, query, key, value,
-                       sequence, heads, head_dimension, rope_half, epsilon,
-                       head_major);
-  }
+  LaunchGroupedQkvNormRopeTyped<std::uint16_t>(
+      qkv, query_weight, key_weight, rope_cos, rope_sin, query, key, value,
+      sequence, heads, head_dimension, rope_half, epsilon, stream, head_major);
+}
+
+inline void LaunchGroupedQkvNormRope(
+    const std::uint16_t* qkv, const std::uint16_t* query_weight,
+    const std::uint16_t* key_weight, const float* rope_cos,
+    const float* rope_sin, std::uint16_t* query, std::uint16_t* key,
+    std::uint16_t* value, std::uint32_t sequence, std::uint32_t heads,
+    std::uint32_t head_dimension, std::uint32_t rope_half, float epsilon,
+    hipStream_t stream, bool head_major = false) {
+  LaunchGroupedQkvNormRopeTyped<float>(
+      qkv, query_weight, key_weight, rope_cos, rope_sin, query, key, value,
+      sequence, heads, head_dimension, rope_half, epsilon, stream, head_major);
 }
 
 static __global__ void HeadMajorToRowMajorKernel(

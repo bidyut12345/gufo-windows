@@ -117,6 +117,53 @@ void TestPresentation(const h3::Tokenizer& tokenizer) {
         "empty keyframe list rejected");
 }
 
+void TestMultimodalInlineSplicing(const h3::Tokenizer& tokenizer) {
+  const std::vector<h3::MultimodalBlock> blocks{
+      {.prefix_label = "<Picture 1>: ",
+       .is_video = false,
+       .grid_h = 32,
+       .grid_w = 32},
+      {.prefix_label = "<Picture 2>: ",
+       .is_video = false,
+       .grid_h = 48,
+       .grid_w = 32},
+  };
+  h3::KeyframePresentation inline_pres;
+  std::string error;
+  Check(h3::BuildMultimodalPresentation(
+            tokenizer, "@Image1 looking at @Image2 across the room", blocks,
+            &inline_pres, &error),
+        "inline @ImageN splicing succeeds");
+  if (failures != 0) {
+    return;
+  }
+  const std::size_t expected_pads = 16U * 16U + 24U * 16U;
+  Check(inline_pres.image_rows.size() == expected_pads,
+        "inline presentation preserves total vision pad rows");
+  std::vector<std::size_t> start_indices;
+  for (std::size_t row = 0; row < inline_pres.ids.size(); ++row) {
+    if (inline_pres.ids[row] == kVisionStart) {
+      start_indices.push_back(row);
+    }
+  }
+  Check(start_indices.size() == 2U, "two vision blocks spliced inline");
+  if (start_indices.size() == 2U) {
+    // Expect text tokens ("looking at ") between the first vision block's end
+    // and the second vision block's prefix/start.
+    const std::size_t first_block_end_approx =
+        start_indices[0] + 1U + 256U + 1U;
+    Check(start_indices[1] > first_block_end_approx + 1U,
+          "second vision block appears after intervening text tokens");
+  }
+  h3::KeyframePresentation prefix_pres;
+  Check(h3::BuildMultimodalPresentation(tokenizer,
+                                        "two people standing in a room", blocks,
+                                        &prefix_pres, &error),
+        "fallback prefix multimodal presentation succeeds");
+  Check(prefix_pres.image_rows.size() == expected_pads,
+        "fallback prefix preserves all vision pad rows");
+}
+
 }  // namespace
 
 int main() {
@@ -134,6 +181,7 @@ int main() {
     return 1;
   }
   TestPresentation(tokenizer);
+  TestMultimodalInlineSplicing(tokenizer);
   if (failures != 0) {
     return 1;
   }

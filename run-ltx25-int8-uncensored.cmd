@@ -1,21 +1,8 @@
 @echo off
-setlocal EnableExtensions
-rem Start Gufo LTX-2.5 Uncensored ROCmFPX video server.
+rem Start Gufo LTX-2.5 Uncensored ROCmFPX video server and Video Studio WebUI.
 rem Usage:
-rem   run-ltx25-int8-uncensored.cmd [extra gufo serve video args...]
-
-set "MODEL_DIR=D:\gufo-ltx25-int8-uncensored"
-set "GUFO_BIN=%~dp0build\windows-release\gufo.exe"
-if not exist "%GUFO_BIN%" set "GUFO_BIN=%~dp0build\release\gufo.exe"
-
-if not exist "%GUFO_BIN%" (
-  echo Gufo binary not found at "%GUFO_BIN%".
-  exit /b 1
-)
-if not exist "%MODEL_DIR%" (
-  echo LTX-2.5 uncensored model directory not found: "%MODEL_DIR%".
-  exit /b 1
-)
-
-echo Starting LTX-2.5 Uncensored ROCmFPX video server...
-"%GUFO_BIN%" serve video --model "%MODEL_DIR%" %*
+rem   run-ltx25-int8-uncensored.cmd                    Start server + Video Studio WebUI
+rem   run-ltx25-int8-uncensored.cmd -NoWebUi           Start backend server only (OpenAI-compatible /v1/videos)
+rem   run-ltx25-int8-uncensored.cmd -NoBrowser         Start server + WebUI without opening a browser tab
+rem   run-ltx25-int8-uncensored.cmd -Port 8080         Override WebUI port
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\windows\run-ltx25.ps1" -ModelDir "D:\gufo-ltx25-int8-uncensored" %*

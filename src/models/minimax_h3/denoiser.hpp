@@ -33,6 +33,10 @@ struct DenoiserOptions {
   std::size_t condition_video_rows{0};
   float cfg_scale{1.0F};
   std::size_t uncond_text_rows{0};
+  bool disable_teacache{false};
+  bool dense_attention{false};
+  float hf_detail_boost{0.0F};
+  float hf_detail_start_ratio{0.60F};
   std::shared_ptr<const DitLoras> loras;
 };
 
@@ -72,6 +76,7 @@ struct DenoiserTelemetry {
   double text_refiner_ms{0.0};
   double adaln_precompute_ms{0.0};
   double core_load_ms{0.0};
+  double lora_merge_ms{0.0};
   std::vector<double> forward_ms;
   double sampler_ms{0.0};
   std::uint64_t core_weight_bytes{0};
