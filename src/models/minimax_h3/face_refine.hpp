@@ -28,6 +28,10 @@ struct FaceTrack {
   std::vector<FaceCropBox> boxes;
 };
 
+void ResizeRgb24CropLanczos3(const std::uint8_t* src_frame, int src_stride_w,
+                             int x0, int y0, int src_size, int dst_size,
+                             std::uint8_t* dst_patch);
+
 [[nodiscard]] bool RefineRgb24VideoFaces(
     const GenerationRequest& request, const ModelInventory& inventory,
     std::span<const core::Image> ref_images,
@@ -36,7 +40,9 @@ struct FaceTrack {
     int height, std::vector<std::uint8_t>* rgb24,
     const CancellationToken* cancellation, GenerationProgress progress,
     void* progress_opaque, double* face_refine_ms,
-    std::string* error = nullptr);
+    std::string* error = nullptr,
+    const PromptEmbedding* reusable_single_ref_embedding = nullptr,
+    FaceRefineTelemetry* detail_telemetry = nullptr);
 
 }  // namespace gufo::minimax_h3
 

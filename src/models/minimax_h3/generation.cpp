@@ -8,6 +8,7 @@
 #include <fstream>
 #include <gufo/ext/platform/os_info.hpp>
 #include <iomanip>
+#include <iostream>
 #include <list>
 #include <mutex>
 #include <sstream>
@@ -34,7 +35,7 @@ std::optional<int> ResolveDurationFrames(std::string_view seconds,
       std::isfinite(duration)) {
     if (duration == 1.0)
       return 22;
-    if (duration >= 5.0 && duration <= 60.0) {
+    if (duration >= 5.0 && duration <= 300.0) {
       const int frames = AlignFrameCount(
           static_cast<int>(std::ceil(duration * kH3FramesPerSecond)));
       if (frames <= kH3MaximumTotalFrames)
@@ -43,8 +44,8 @@ std::optional<int> ResolveDurationFrames(std::string_view seconds,
   }
   if (error != nullptr)
     *error =
-        "MiniMax H3 seconds must be 1 (diagnostic) or 5..60 with "
-        "24-fps VAE alignment fitting within 1450 frames (60.417 seconds)";
+        "MiniMax H3 seconds must be 1 (diagnostic) or 5..300 with "
+        "24-fps VAE alignment fitting within 7213 frames (300.542 seconds)";
   return std::nullopt;
 }
 
@@ -799,6 +800,59 @@ bool LoadAudioVaeCheckpoint(const std::filesystem::path& dir,
   return true;
 }
 
+bool SaveTailLatentsCheckpoint(const std::filesystem::path& dir,
+                               std::span<const float> video_tail,
+                               std::span<const float> audio_tail,
+                               std::string* error) {
+  return WriteBinaryFileAtomic(
+      dir / "tail_latents.bin",
+      [&](std::ostream& out) {
+        const std::uint64_t v_count = video_tail.size();
+        const std::uint64_t a_count = audio_tail.size();
+        WritePod(out, v_count);
+        WritePod(out, a_count);
+        if (!video_tail.empty()) {
+          out.write(reinterpret_cast<const char*>(video_tail.data()),
+                    static_cast<std::streamsize>(video_tail.size() *
+                                                 sizeof(float)));
+        }
+        if (!audio_tail.empty()) {
+          out.write(reinterpret_cast<const char*>(audio_tail.data()),
+                    static_cast<std::streamsize>(audio_tail.size() *
+                                                 sizeof(float)));
+        }
+      },
+      error);
+}
+
+bool LoadTailLatentsCheckpoint(const std::filesystem::path& dir,
+                               std::vector<float>* video_tail,
+                               std::vector<float>* audio_tail,
+                               std::string* error) {
+  std::ifstream in(dir / "tail_latents.bin", std::ios::binary);
+  std::uint64_t v_count = 0;
+  std::uint64_t a_count = 0;
+  if (!in.is_open() || !ReadPod(in, &v_count) || !ReadPod(in, &a_count)) {
+    SetError(error, "cannot read MiniMax H3 tail latents checkpoint");
+    return false;
+  }
+  video_tail->resize(static_cast<std::size_t>(v_count));
+  audio_tail->resize(static_cast<std::size_t>(a_count));
+  if (v_count > 0 &&
+      !in.read(reinterpret_cast<char*>(video_tail->data()),
+               static_cast<std::streamsize>(v_count * sizeof(float)))) {
+    SetError(error, "truncated MiniMax H3 video tail latent checkpoint");
+    return false;
+  }
+  if (a_count > 0 &&
+      !in.read(reinterpret_cast<char*>(audio_tail->data()),
+               static_cast<std::streamsize>(a_count * sizeof(float)))) {
+    SetError(error, "truncated MiniMax H3 audio tail latent checkpoint");
+    return false;
+  }
+  return true;
+}
+
 struct DenoiseCheckpointContext {
   std::filesystem::path dir;
   GenerationParameters parameters;
@@ -967,13 +1021,19 @@ bool ValidateGenerationParameters(const GenerationParameters& parameters,
       parameters.face_refine_denoise > 0.95F ||
       parameters.face_refine_steps < 2 || parameters.face_refine_steps > 32 ||
       parameters.face_refine_size < 128 || parameters.face_refine_size > 1024 ||
-      parameters.face_refine_size % kH3CanvasMultiple != 0) {
+      parameters.face_refine_size % kH3CanvasMultiple != 0 ||
+      !std::isfinite(parameters.segment_seconds) ||
+      parameters.segment_seconds < 1.0F ||
+      parameters.segment_seconds > 14.375F ||
+      parameters.overlap_latents < kH3MinimumOverlapLatents ||
+      parameters.overlap_latents > kH3MaximumOverlapLatents) {
     SetError(error, "invalid MiniMax H3 generation parameters");
     return false;
   }
   std::string geometry_error;
-  const auto segments =
-      PlanGenerationSegments(parameters.frames, &geometry_error);
+  const auto segments = PlanGenerationSegments(
+      parameters.frames, &geometry_error, parameters.segment_seconds,
+      parameters.overlap_latents);
   if (!segments.has_value() || segments->empty()) {
     SetError(error, geometry_error.empty()
                         ? "MiniMax H3 generation requires a legal frame count"
@@ -1102,17 +1162,944 @@ bool WriteDiagnosticLatents(const std::filesystem::path& directory,
                             cancellation, error);
 }
 
+void SpliceAudioWaveforms(std::span<const AudioSplicePiece> pieces,
+                          AudioWaveform* out) {
+  if (out == nullptr || pieces.empty()) {
+    return;
+  }
+  *out = {};
+  out->channels = pieces.front().waveform.channels;
+  out->sample_rate = pieces.front().waveform.sample_rate;
+  if (out->channels <= 0 || out->sample_rate <= 0) {
+    return;
+  }
+  constexpr double kPi = 3.14159265358979323846;
+  int total_samples = 0;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    const AudioWaveform& seg = pieces[i].waveform;
+    if (seg.channels != out->channels || seg.samples <= 0) {
+      continue;
+    }
+    const int overlap =
+        (i == 0 || total_samples == 0)
+            ? 0
+            : std::min({std::max(0, pieces[i].overlap_with_prev_samples),
+                        total_samples, seg.samples});
+    total_samples += seg.samples - overlap;
+  }
+  out->samples = total_samples;
+  out->pcm.assign(static_cast<std::size_t>(out->channels) * total_samples,
+                  0.0F);
+  int cursor = 0;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    const AudioWaveform& seg = pieces[i].waveform;
+    if (seg.channels != out->channels || seg.samples <= 0) {
+      continue;
+    }
+    const int overlap =
+        (i == 0 || cursor == 0)
+            ? 0
+            : std::min({std::max(0, pieces[i].overlap_with_prev_samples),
+                        cursor, seg.samples});
+    for (int c = 0; c < out->channels; ++c) {
+      const float* src =
+          seg.pcm.data() + static_cast<std::size_t>(c) * seg.samples;
+      float* dst =
+          out->pcm.data() + static_cast<std::size_t>(c) * total_samples;
+      for (int k = 0; k < overlap; ++k) {
+        const double u =
+            static_cast<double>(k + 1) / static_cast<double>(overlap + 1);
+        const float alpha =
+            static_cast<float>(0.5 * (1.0 - std::cos(kPi * u)));
+        const int pos = cursor - overlap + k;
+        dst[pos] = dst[pos] * (1.0F - alpha) + src[k] * alpha;
+      }
+      const int tail = seg.samples - overlap;
+      if (tail > 0) {
+        std::copy_n(src + overlap, tail, dst + cursor);
+      }
+    }
+    cursor += seg.samples - overlap;
+  }
+}
+
+namespace {
+
+std::string_view TrimAscii(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\r' || s.front() == '\n')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\r' || s.back() == '\n')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const unsigned char ca = static_cast<unsigned char>(a[i]);
+    const unsigned char cb = static_cast<unsigned char>(b[i]);
+    const unsigned char la = (ca >= 'A' && ca <= 'Z') ? ca + ('a' - 'A') : ca;
+    const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? cb + ('a' - 'A') : cb;
+    if (la != lb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParseTimeToken(std::string_view sv, std::size_t* consumed,
+                    double* seconds_out, bool* has_unit_or_colon) {
+  std::size_t i = 0;
+  if (i >= sv.size() || sv[i] < '0' || sv[i] > '9') {
+    return false;
+  }
+  auto read_int = [&](int max_digits, int* digits_read) -> int {
+    int val = 0;
+    int cnt = 0;
+    while (i < sv.size() && cnt < max_digits && sv[i] >= '0' && sv[i] <= '9') {
+      val = val * 10 + (sv[i] - '0');
+      ++i;
+      ++cnt;
+    }
+    *digits_read = cnt;
+    return val;
+  };
+  int d0 = 0;
+  int p0 = read_int(4, &d0);
+  double sec = static_cast<double>(p0);
+  bool unit_or_colon = false;
+  if (i < sv.size() && sv[i] == ':') {
+    ++i;
+    int d1 = 0;
+    int p1 = read_int(2, &d1);
+    if (d1 != 2 || p1 >= 60) {
+      return false;
+    }
+    unit_or_colon = true;
+    if (i < sv.size() && sv[i] == ':') {
+      ++i;
+      int d2 = 0;
+      int p2 = read_int(2, &d2);
+      if (d2 != 2 || p2 >= 60) {
+        return false;
+      }
+      sec = static_cast<double>(p0) * 3600.0 + static_cast<double>(p1) * 60.0 +
+            static_cast<double>(p2);
+    } else {
+      sec = static_cast<double>(p0) * 60.0 + static_cast<double>(p1);
+    }
+  }
+  if (i < sv.size() && sv[i] == '.') {
+    ++i;
+    double frac = 0.0;
+    double scale = 0.1;
+    int fdigits = 0;
+    while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') {
+      frac += (sv[i] - '0') * scale;
+      scale *= 0.1;
+      ++i;
+      ++fdigits;
+    }
+    if (fdigits == 0) {
+      return false;
+    }
+    sec += frac;
+  }
+  while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t')) {
+    ++i;
+  }
+  for (std::string_view unit :
+       {"seconds", "second", "secs", "sec", "s"}) {
+    if (sv.substr(i).starts_with(unit) ||
+        (sv.size() - i >= unit.size() &&
+         EqualsIgnoreCaseAscii(sv.substr(i, unit.size()), unit))) {
+      const std::size_t after = i + unit.size();
+      if (after >= sv.size() ||
+          !((sv[after] >= 'a' && sv[after] <= 'z') ||
+            (sv[after] >= 'A' && sv[after] <= 'Z'))) {
+        i = after;
+        unit_or_colon = true;
+        break;
+      }
+    }
+  }
+  *consumed = i;
+  *seconds_out = sec;
+  *has_unit_or_colon = unit_or_colon;
+  return true;
+}
+
+struct TimestampBeat {
+  double start_sec{0.0};
+  double end_sec{1e9};
+  bool has_explicit_end{false};
+  std::string text;
+};
+
+struct ParsedCue {
+  std::size_t match_start{0};
+  std::size_t content_start{0};
+  double start_sec{0.0};
+  double end_sec{1e9};
+  bool has_explicit_end{false};
+};
+
+bool IsShotKeyword(std::string_view word) noexcept {
+  for (std::string_view kw :
+       {"shot", "scene", "segment", "seg", "clip", "part", "cut", "beat",
+        "act", "frame", "take", "sequence", "seq", "camera", "cam", "panel",
+        "chapter", "section"}) {
+    if (EqualsIgnoreCaseAscii(word, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsAsciiAlpha(char ch) noexcept {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+bool IsAsciiDigit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
+
+std::size_t SkipSpaces(std::string_view sv, std::size_t p) noexcept {
+  while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t')) {
+    ++p;
+  }
+  return p;
+}
+
+std::size_t SkipDashOrColon(std::string_view sv, std::size_t p) noexcept {
+  while (p < sv.size()) {
+    if (sv[p] == ':' || sv[p] == '-' || sv[p] == ' ' || sv[p] == '\t' ||
+        sv[p] == '*' || sv[p] == '_') {
+      ++p;
+    } else if (sv.substr(p).starts_with("\xE2\x80\x93") ||
+               sv.substr(p).starts_with("\xE2\x80\x94")) {
+      p += 3;
+    } else {
+      break;
+    }
+  }
+  return p;
+}
+
+std::size_t SkipLineDecorators(std::string_view sv, std::size_t p) noexcept {
+  p = SkipSpaces(sv, p);
+  while (p < sv.size() && sv[p] == '#') {
+    ++p;
+  }
+  p = SkipSpaces(sv, p);
+  if (p < sv.size() && (sv[p] == '-' || sv[p] == '*')) {
+    if (p + 1U < sv.size() && (sv[p + 1U] == ' ' || sv[p + 1U] == '\t')) {
+      p = SkipSpaces(sv, p + 1U);
+    }
+  } else if (sv.substr(p).starts_with("\xE2\x80\xA2")) {
+    p = SkipSpaces(sv, p + 3U);
+  }
+  // Optional numbered list prefix (`1. ` or `1) `).
+  {
+    std::size_t q = p;
+    while (q < sv.size() && IsAsciiDigit(sv[q])) {
+      ++q;
+    }
+    if (q > p && q + 1U < sv.size() && (sv[q] == '.' || sv[q] == ')') &&
+        (sv[q + 1U] == ' ' || sv[q + 1U] == '\t')) {
+      p = SkipSpaces(sv, q + 1U);
+    }
+  }
+  while (p < sv.size() && (sv[p] == '*' || sv[p] == '_')) {
+    ++p;
+  }
+  return SkipSpaces(sv, p);
+}
+
+bool TryParseShotNumberPrefix(std::string_view sv, std::size_t p,
+                              std::size_t* after_num_out) noexcept {
+  std::size_t w_end = p;
+  while (w_end < sv.size() && IsAsciiAlpha(sv[w_end])) {
+    ++w_end;
+  }
+  if (w_end == p || !IsShotKeyword(sv.substr(p, w_end - p))) {
+    return false;
+  }
+  std::size_t q = SkipSpaces(sv, w_end);
+  if (q < sv.size() && sv[q] == '#') {
+    q = SkipSpaces(sv, q + 1U);
+  }
+  std::size_t d_end = q;
+  while (d_end < sv.size() && IsAsciiDigit(sv[d_end])) {
+    ++d_end;
+  }
+  if (d_end == q) {
+    return false;
+  }
+  if (d_end < sv.size() && IsAsciiAlpha(sv[d_end])) {
+    return false;
+  }
+  *after_num_out = d_end;
+  return true;
+}
+
+bool TryParseRangeSep(std::string_view sv, std::size_t p,
+                      std::size_t* next_p) noexcept {
+  if (p >= sv.size()) {
+    return false;
+  }
+  if (sv[p] == '-') {
+    *next_p = p + 1U;
+    return true;
+  }
+  if (sv.substr(p).starts_with("\xE2\x80\x93") ||
+      sv.substr(p).starts_with("\xE2\x80\x94")) {
+    *next_p = p + 3U;
+    return true;
+  }
+  if (sv.size() - p >= 2U && EqualsIgnoreCaseAscii(sv.substr(p, 2U), "to") &&
+      (p + 2U >= sv.size() || !IsAsciiAlpha(sv[p + 2U]))) {
+    *next_p = p + 2U;
+    return true;
+  }
+  return false;
+}
+
+bool TryParseTimeRange(std::string_view sv, std::size_t p,
+                       std::size_t* end_p, double* t1, double* t2,
+                       bool* has_end, bool* has_unit) {
+  std::size_t c1 = 0;
+  bool u1 = false;
+  if (!ParseTimeToken(sv.substr(p), &c1, t1, &u1)) {
+    return false;
+  }
+  p = SkipSpaces(sv, p + c1);
+  *t2 = 1e9;
+  *has_end = false;
+  bool u2 = false;
+  std::size_t after_sep = p;
+  if (TryParseRangeSep(sv, p, &after_sep)) {
+    const std::size_t p2 = SkipSpaces(sv, after_sep);
+    std::size_t c2 = 0;
+    if (ParseTimeToken(sv.substr(p2), &c2, t2, &u2)) {
+      p = SkipSpaces(sv, p2 + c2);
+      *has_end = true;
+    }
+  }
+  *has_unit = u1 || u2;
+  *end_p = p;
+  return true;
+}
+
+bool TryParseTimestampCueAt(std::string_view prompt, std::size_t pos,
+                            ParsedCue* cue) {
+  const bool at_line_start = (pos == 0) || prompt[pos - 1] == '\n';
+
+  // 1. Bracketed `[0-5s]`, `[Shot 1: 0-5s]`, `[Shot 1 (0-5s)]` anywhere.
+  if (prompt[pos] == '[') {
+    std::size_t p = SkipSpaces(prompt, pos + 1U);
+    std::size_t after_shot = p;
+    if (TryParseShotNumberPrefix(prompt, p, &after_shot)) {
+      p = SkipSpaces(prompt, after_shot);
+      if (p < prompt.size() && (prompt[p] == ':' || prompt[p] == '-')) {
+        p = SkipSpaces(prompt, p + 1U);
+      } else if (prompt.substr(p).starts_with("\xE2\x80\x93") ||
+                 prompt.substr(p).starts_with("\xE2\x80\x94")) {
+        p = SkipSpaces(prompt, p + 3U);
+      }
+      if (p < prompt.size() && prompt[p] == '(') {
+        p = SkipSpaces(prompt, p + 1U);
+      }
+    }
+    std::size_t end_p = p;
+    double t1 = 0.0;
+    double t2 = 1e9;
+    bool has_end = false;
+    bool has_unit = false;
+    if (TryParseTimeRange(prompt, p, &end_p, &t1, &t2, &has_end, &has_unit) &&
+        has_unit) {
+      p = SkipSpaces(prompt, end_p);
+      if (p < prompt.size() && prompt[p] == ')') {
+        p = SkipSpaces(prompt, p + 1U);
+      }
+      if (p < prompt.size() && prompt[p] == ']') {
+        p = SkipDashOrColon(prompt, p + 1U);
+        *cue = {pos, p, t1, t2, has_end};
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 2. Parenthesized `(0-5s)` or `(00:00-00:05)` anywhere when explicit range/unit.
+  if (prompt[pos] == '(') {
+    const std::size_t p = SkipSpaces(prompt, pos + 1U);
+    std::size_t end_p = p;
+    double t1 = 0.0;
+    double t2 = 1e9;
+    bool has_end = false;
+    bool has_unit = false;
+    if (TryParseTimeRange(prompt, p, &end_p, &t1, &t2, &has_end, &has_unit) &&
+        has_unit && (has_end || at_line_start)) {
+      std::size_t close_p = SkipSpaces(prompt, end_p);
+      if (close_p < prompt.size() && prompt[close_p] == ')') {
+        close_p = SkipDashOrColon(prompt, close_p + 1U);
+        *cue = {pos, close_p, t1, t2, has_end};
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (!at_line_start) {
+    return false;
+  }
+
+  // 3. Line-start `<ShotKeyword> [#]N (0-5s):` / `[0-5s]:` / `0-5s:`
+  std::size_t p = SkipLineDecorators(prompt, pos);
+  std::size_t after_shot = p;
+  if (TryParseShotNumberPrefix(prompt, p, &after_shot)) {
+    std::size_t q = SkipSpaces(prompt, after_shot);
+    if (q < prompt.size() && (prompt[q] == ':' || prompt[q] == '-')) {
+      q = SkipSpaces(prompt, q + 1U);
+    } else if (prompt.substr(q).starts_with("\xE2\x80\x93") ||
+               prompt.substr(q).starts_with("\xE2\x80\x94")) {
+      q = SkipSpaces(prompt, q + 3U);
+    }
+    if (q < prompt.size() && (prompt[q] == '[' || prompt[q] == '(')) {
+      const char close_ch = (prompt[q] == '[') ? ']' : ')';
+      const std::size_t inner = SkipSpaces(prompt, q + 1U);
+      std::size_t end_p = inner;
+      double t1 = 0.0;
+      double t2 = 1e9;
+      bool has_end = false;
+      bool has_unit = false;
+      if (TryParseTimeRange(prompt, inner, &end_p, &t1, &t2, &has_end,
+                            &has_unit) &&
+          has_unit) {
+        std::size_t cp = SkipSpaces(prompt, end_p);
+        if (cp < prompt.size() && prompt[cp] == close_ch) {
+          cp = SkipDashOrColon(prompt, cp + 1U);
+          *cue = {pos, cp, t1, t2, has_end};
+          return true;
+        }
+      }
+    } else {
+      std::size_t end_p = q;
+      double t1 = 0.0;
+      double t2 = 1e9;
+      bool has_end = false;
+      bool has_unit = false;
+      if (TryParseTimeRange(prompt, q, &end_p, &t1, &t2, &has_end, &has_unit) &&
+          has_unit && (has_end || (end_p < prompt.size() && prompt[end_p] == ':'))) {
+        end_p = SkipDashOrColon(prompt, end_p);
+        *cue = {pos, end_p, t1, t2, has_end};
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 4. Line-start bare `0-5s:` / `00:00-00:05:`
+  std::size_t end_p = p;
+  double t1 = 0.0;
+  double t2 = 1e9;
+  bool has_end = false;
+  bool has_unit = false;
+  if (!TryParseTimeRange(prompt, p, &end_p, &t1, &t2, &has_end, &has_unit) ||
+      !has_unit) {
+    return false;
+  }
+  if (!has_end && (end_p >= prompt.size() || prompt[end_p] != ':')) {
+    return false;
+  }
+  if (end_p >= prompt.size() ||
+      (prompt[end_p] != ':' && prompt[end_p] != '-' && prompt[end_p] != ' ' &&
+       prompt[end_p] != '\t' &&
+       !prompt.substr(end_p).starts_with("\xE2\x80\x93") &&
+       !prompt.substr(end_p).starts_with("\xE2\x80\x94"))) {
+    return false;
+  }
+  end_p = SkipDashOrColon(prompt, end_p);
+  *cue = {pos, end_p, t1, t2, has_end};
+  return true;
+}
+
+std::vector<TimestampBeat> ParseTimestampedBeats(std::string_view prompt,
+                                                 std::string* header_out) {
+  std::vector<ParsedCue> cues;
+  for (std::size_t pos = 0; pos < prompt.size();) {
+    ParsedCue cue;
+    if (TryParseTimestampCueAt(prompt, pos, &cue)) {
+      cues.push_back(cue);
+      pos = cue.content_start;
+    } else {
+      ++pos;
+    }
+  }
+  if (cues.size() < 2U) {
+    return {};
+  }
+  if (header_out != nullptr) {
+    *header_out = std::string(TrimAscii(prompt.substr(0, cues.front().match_start)));
+  }
+  std::vector<TimestampBeat> beats;
+  beats.reserve(cues.size());
+  for (std::size_t i = 0; i < cues.size(); ++i) {
+    const std::size_t end_pos =
+        (i + 1U < cues.size()) ? cues[i + 1U].match_start : prompt.size();
+    const std::string_view text =
+        TrimAscii(prompt.substr(cues[i].content_start,
+                                end_pos - cues[i].content_start));
+    if (text.empty()) {
+      continue;
+    }
+    double end_sec = cues[i].end_sec;
+    if (!cues[i].has_explicit_end) {
+      end_sec = (i + 1U < cues.size()) ? cues[i + 1U].start_sec : 1e9;
+    }
+    if (end_sec < cues[i].start_sec) {
+      end_sec = cues[i].start_sec;
+    }
+    beats.push_back({cues[i].start_sec, end_sec, cues[i].has_explicit_end,
+                     std::string(text)});
+  }
+  return beats;
+}
+
+std::vector<std::string> SplitDelimitedBeats(std::string_view prompt,
+                                             std::string* header_out) {
+  if (prompt.find("|||") != std::string_view::npos) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= prompt.size()) {
+      const std::size_t sep = prompt.find("|||", start);
+      const std::string_view chunk =
+          (sep == std::string_view::npos)
+              ? prompt.substr(start)
+              : prompt.substr(start, sep - start);
+      const std::string_view trimmed = TrimAscii(chunk);
+      if (!trimmed.empty()) {
+        parts.emplace_back(trimmed);
+      }
+      if (sep == std::string_view::npos) {
+        break;
+      }
+      start = sep + 3U;
+    }
+    if (parts.size() >= 2U) {
+      if (header_out != nullptr) {
+        header_out->clear();
+      }
+      return parts;
+    }
+  }
+
+  // Line-level `---` / `===` or `Segment N:` / `Shot N:` markers.
+  std::vector<std::string> dash_parts;
+  {
+    std::string current;
+    bool saw_dash_sep = false;
+    std::size_t pos = 0;
+    while (pos <= prompt.size()) {
+      const std::size_t nl = prompt.find('\n', pos);
+      const std::string_view line =
+          (nl == std::string_view::npos) ? prompt.substr(pos)
+                                         : prompt.substr(pos, nl - pos);
+      const std::string_view trimmed = TrimAscii(line);
+      if (trimmed == "---" || trimmed == "===") {
+        saw_dash_sep = true;
+        const std::string_view cur_trim = TrimAscii(current);
+        if (!cur_trim.empty()) {
+          dash_parts.emplace_back(cur_trim);
+        }
+        current.clear();
+      } else {
+        if (!current.empty()) {
+          current.push_back('\n');
+        }
+        current.append(line);
+      }
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      pos = nl + 1U;
+    }
+    const std::string_view cur_trim = TrimAscii(current);
+    if (!cur_trim.empty()) {
+      dash_parts.emplace_back(cur_trim);
+    }
+    if (saw_dash_sep && dash_parts.size() >= 2U) {
+      std::size_t tmp_end = 0;
+      const std::size_t p0 = SkipLineDecorators(dash_parts[0], 0);
+      const std::size_t p1 = SkipLineDecorators(dash_parts[1], 0);
+      const bool first_is_shot =
+          (p0 < dash_parts[0].size() &&
+           (dash_parts[0][p0] == '[' || dash_parts[0][p0] == '(') &&
+           TryParseShotNumberPrefix(dash_parts[0],
+                                    SkipSpaces(dash_parts[0], p0 + 1U),
+                                    &tmp_end)) ||
+          TryParseShotNumberPrefix(dash_parts[0], p0, &tmp_end);
+      const bool second_is_shot =
+          (p1 < dash_parts[1].size() &&
+           (dash_parts[1][p1] == '[' || dash_parts[1][p1] == '(') &&
+           TryParseShotNumberPrefix(dash_parts[1],
+                                    SkipSpaces(dash_parts[1], p1 + 1U),
+                                    &tmp_end)) ||
+          TryParseShotNumberPrefix(dash_parts[1], p1, &tmp_end);
+      if (header_out != nullptr) {
+        if (dash_parts.size() >= 3U && !first_is_shot && second_is_shot) {
+          *header_out = std::move(dash_parts[0]);
+          dash_parts.erase(dash_parts.begin());
+        } else {
+          header_out->clear();
+        }
+      }
+      return dash_parts;
+    }
+  }
+
+  std::vector<std::pair<std::size_t, std::size_t>> markers;
+  for (std::size_t pos = 0; pos < prompt.size();) {
+    // 1. Inline or line-start bracketed `[Shot 1]`, `[Shot 1: Wide]`, `[Scene #2]`, etc.
+    if (prompt[pos] == '[') {
+      const std::size_t inner = SkipSpaces(prompt, pos + 1U);
+      std::size_t after_shot = inner;
+      if (TryParseShotNumberPrefix(prompt, inner, &after_shot)) {
+        const std::size_t close_br = prompt.find(']', after_shot);
+        if (close_br != std::string_view::npos && close_br - after_shot <= 64U) {
+          const std::size_t content_p = SkipDashOrColon(prompt, close_br + 1U);
+          markers.emplace_back(pos, content_p);
+          pos = content_p;
+          continue;
+        }
+      }
+      ++pos;
+      continue;
+    }
+    const bool at_line_start = (pos == 0) || prompt[pos - 1] == '\n';
+    if (!at_line_start) {
+      ++pos;
+      continue;
+    }
+    const std::size_t p = SkipLineDecorators(prompt, pos);
+    // 2. Line-start parenthesized `(Shot 1)` / `(Shot 1: Wide)`.
+    if (p < prompt.size() && prompt[p] == '(') {
+      const std::size_t inner = SkipSpaces(prompt, p + 1U);
+      std::size_t after_shot = inner;
+      if (TryParseShotNumberPrefix(prompt, inner, &after_shot)) {
+        const std::size_t close_par = prompt.find(')', after_shot);
+        if (close_par != std::string_view::npos &&
+            close_par - after_shot <= 64U) {
+          const std::size_t content_p = SkipDashOrColon(prompt, close_par + 1U);
+          markers.emplace_back(pos, content_p);
+          pos = content_p;
+          continue;
+        }
+      }
+    }
+    // 3. Line-start bare or markdown-decorated `Shot 1:`, `**Shot 1:**`,
+    //    `### Shot 1 — Close-up`, `Shot 1 (Wide):`, `Scene 2\n...`
+    std::size_t after_shot = p;
+    if (TryParseShotNumberPrefix(prompt, p, &after_shot)) {
+      std::size_t r = SkipSpaces(prompt, after_shot);
+      if (r < prompt.size() && (prompt[r] == '(' || prompt[r] == '[')) {
+        const char close_ch = (prompt[r] == '(') ? ')' : ']';
+        const std::size_t close_sub = prompt.find(close_ch, r + 1U);
+        if (close_sub != std::string_view::npos && close_sub - r <= 64U) {
+          r = SkipSpaces(prompt, close_sub + 1U);
+        }
+      }
+      while (r < prompt.size() && (prompt[r] == '*' || prompt[r] == '_')) {
+        ++r;
+      }
+      r = SkipSpaces(prompt, r);
+      const bool valid_sep =
+          (r < prompt.size() &&
+           (prompt[r] == ':' || prompt[r] == '-' || prompt[r] == '\n' ||
+            prompt[r] == '\r' ||
+            prompt.substr(r).starts_with("\xE2\x80\x93") ||
+            prompt.substr(r).starts_with("\xE2\x80\x94"))) ||
+          (r == prompt.size());
+      if (valid_sep) {
+        std::size_t content_p = SkipDashOrColon(prompt, r);
+        if (content_p < prompt.size() && prompt[content_p] == '\r') {
+          ++content_p;
+        }
+        if (content_p < prompt.size() && prompt[content_p] == '\n') {
+          ++content_p;
+        }
+        markers.emplace_back(pos, content_p);
+        pos = content_p;
+        continue;
+      }
+    }
+    ++pos;
+  }
+  if (markers.size() >= 2U) {
+    if (header_out != nullptr) {
+      *header_out =
+          std::string(TrimAscii(prompt.substr(0, markers.front().first)));
+    }
+    std::vector<std::string> parts;
+    for (std::size_t i = 0; i < markers.size(); ++i) {
+      const std::size_t end_pos =
+          (i + 1U < markers.size()) ? markers[i + 1U].first : prompt.size();
+      const std::string_view body = TrimAscii(
+          prompt.substr(markers[i].second, end_pos - markers[i].second));
+      if (!body.empty()) {
+        parts.emplace_back(body);
+      }
+    }
+    if (parts.size() >= 2U) {
+      return parts;
+    }
+  }
+  return {};
+}
+
+std::vector<std::string> SplitSentences(std::string_view prompt) {
+  std::vector<std::string> sentences;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    const char ch = prompt[i];
+    bool split_here = false;
+    if (ch == '\n') {
+      split_here = true;
+    } else if (ch == '.' || ch == '!' || ch == '?') {
+      const bool prev_digit =
+          (i > 0 && prompt[i - 1] >= '0' && prompt[i - 1] <= '9');
+      const bool next_digit =
+          (i + 1U < prompt.size() && prompt[i + 1U] >= '0' &&
+           prompt[i + 1U] <= '9');
+      const bool end_of_sentence =
+          (i + 1U >= prompt.size() || prompt[i + 1U] == ' ' ||
+           prompt[i + 1U] == '\t' || prompt[i + 1U] == '\r' ||
+           prompt[i + 1U] == '\n' || prompt[i + 1U] == '"' ||
+           prompt[i + 1U] == '\'');
+      if (end_of_sentence && !(ch == '.' && prev_digit && next_digit)) {
+        split_here = true;
+      }
+    }
+    if (split_here) {
+      std::size_t end = i + (ch == '\n' ? 0U : 1U);
+      if (end < prompt.size() && (prompt[end] == '"' || prompt[end] == '\'')) {
+        ++end;
+      }
+      const std::string_view piece = TrimAscii(prompt.substr(start, end - start));
+      if (!piece.empty()) {
+        sentences.emplace_back(piece);
+      }
+      start = (ch == '\n') ? (i + 1U) : end;
+      if (start > i) {
+        i = start - 1U;
+      }
+    }
+  }
+  if (start < prompt.size()) {
+    const std::string_view tail = TrimAscii(prompt.substr(start));
+    if (!tail.empty()) {
+      sentences.emplace_back(tail);
+    }
+  }
+  return sentences;
+}
+
+std::string JoinWithSpace(std::string_view a, std::string_view b) {
+  if (a.empty()) {
+    return std::string(b);
+  }
+  if (b.empty()) {
+    return std::string(a);
+  }
+  std::string out(a);
+  out.push_back(' ');
+  out.append(b);
+  return out;
+}
+
+}  // namespace
+
+std::vector<std::string> ResolveSegmentPrompts(
+    std::string_view full_prompt,
+    std::span<const std::string> explicit_segment_prompts,
+    std::span<const int> segment_frames, int overlap_pixel_frames) {
+  if (segment_frames.empty()) {
+    return {};
+  }
+  const std::size_t n = segment_frames.size();
+  const std::string_view trimmed_full = TrimAscii(full_prompt);
+  const std::string fallback_full =
+      trimmed_full.empty() ? std::string(full_prompt) : std::string(trimmed_full);
+  if (n == 1U) {
+    if (!explicit_segment_prompts.empty()) {
+      const std::string_view t = TrimAscii(explicit_segment_prompts.front());
+      if (!t.empty()) {
+        return {std::string(t)};
+      }
+    }
+    return {fallback_full};
+  }
+
+  // 1. Explicit per-segment prompt overrides.
+  if (!explicit_segment_prompts.empty()) {
+    std::vector<std::string> result;
+    result.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::string_view t = TrimAscii(
+          explicit_segment_prompts[std::min(i, explicit_segment_prompts.size() - 1U)]);
+      result.push_back(t.empty() ? fallback_full : std::string(t));
+    }
+    return result;
+  }
+
+  // 2. Timestamped beats ([0-5s] ... [5-10s] ..., 0:00-0:05: ..., etc.).
+  std::string header;
+  const std::vector<TimestampBeat> timed_beats =
+      ParseTimestampedBeats(full_prompt, &header);
+  if (timed_beats.size() >= 2U) {
+    std::vector<std::string> result;
+    result.reserve(n);
+    int frame_cursor = 0;
+    const int step_overlap = std::max(0, overlap_pixel_frames);
+    for (std::size_t i = 0; i < n; ++i) {
+      const int seg_f = std::max(1, segment_frames[i]);
+      const double new_start =
+          (i == 0U)
+              ? 0.0
+              : static_cast<double>(frame_cursor + step_overlap) /
+                    kH3FramesPerSecond;
+      const double seg_end =
+          static_cast<double>(frame_cursor + seg_f) / kH3FramesPerSecond;
+      const double new_dur = std::max(0.1, seg_end - new_start);
+      const double new_mid = 0.5 * (new_start + seg_end);
+      std::size_t primary_idx = timed_beats.size();
+      double primary_ov = 0.0;
+      std::vector<double> overlaps(timed_beats.size(), 0.0);
+      for (std::size_t b = 0; b < timed_beats.size(); ++b) {
+        const double ov = std::min(seg_end, timed_beats[b].end_sec) -
+                          std::max(new_start, timed_beats[b].start_sec);
+        overlaps[b] = ov;
+        if (ov > primary_ov) {
+          primary_ov = ov;
+          primary_idx = b;
+        }
+      }
+      std::string combined;
+      if (primary_ov > 0.0) {
+        for (std::size_t b = 0; b < timed_beats.size(); ++b) {
+          if (b == primary_idx || overlaps[b] >= 0.40 * new_dur) {
+            combined = JoinWithSpace(combined, timed_beats[b].text);
+          }
+        }
+      } else {
+        std::size_t best = 0;
+        double best_dist = 1e18;
+        for (std::size_t b = 0; b < timed_beats.size(); ++b) {
+          const double b_end = std::min(timed_beats[b].end_sec, seg_end + 10.0);
+          const double b_mid = 0.5 * (timed_beats[b].start_sec + b_end);
+          const double dist = std::abs(b_mid - new_mid);
+          if (dist < best_dist) {
+            best_dist = dist;
+            best = b;
+          }
+        }
+        combined = timed_beats[best].text;
+      }
+      result.push_back(JoinWithSpace(header, combined));
+      frame_cursor += std::max(1, seg_f - step_overlap);
+    }
+    return result;
+  }
+
+  // 3. Delimited segments (|||, ---, Segment K:, Shot K:).
+  std::string delim_header;
+  const std::vector<std::string> delim_parts =
+      SplitDelimitedBeats(full_prompt, &delim_header);
+  if (delim_parts.size() >= 2U) {
+    std::vector<std::string> result;
+    result.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t idx = (i * delim_parts.size()) / n;
+      result.push_back(JoinWithSpace(delim_header, delim_parts[idx]));
+    }
+    return result;
+  }
+
+  // 4. Plain multi-sentence prompt: distribute sentences chronologically.
+  const std::vector<std::string> sentences = SplitSentences(full_prompt);
+  if (sentences.size() >= 2U) {
+    std::vector<std::string> result;
+    result.reserve(n);
+    const std::size_t s_count = sentences.size();
+    for (std::size_t i = 0; i < n; ++i) {
+      std::string beat;
+      if (s_count >= n) {
+        const std::size_t begin_idx = (i * s_count) / n;
+        const std::size_t end_idx = std::max(begin_idx + 1U, ((i + 1U) * s_count) / n);
+        for (std::size_t j = begin_idx; j < std::min(s_count, end_idx); ++j) {
+          beat = JoinWithSpace(beat, sentences[j]);
+        }
+      } else {
+        const std::size_t idx = (i * s_count) / n;
+        beat = sentences[idx];
+      }
+      if (i == 0U) {
+        result.push_back(beat);
+      } else if (i + 1U == n) {
+        result.push_back(
+            "Continuing smoothly from the previous scene, concluding the sequence: " +
+            beat);
+      } else {
+        result.push_back(
+            "Continuing smoothly from the previous scene (part " +
+            std::to_string(i + 1U) + " of " + std::to_string(n) + "): " + beat);
+      }
+    }
+    return result;
+  }
+
+  // 5. Short single-sentence prompt: add continuation framing on segments 2..N.
+  std::vector<std::string> result;
+  result.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i == 0U) {
+      result.push_back(fallback_full);
+    } else if (i + 1U == n) {
+      result.push_back(
+          "Continuing seamlessly from the previous frame and concluding smoothly "
+          "(final part " +
+          std::to_string(n) + " of " + std::to_string(n) +
+          "): " + fallback_full);
+    } else {
+      result.push_back(
+          "Continuing seamlessly from the previous frame with the same subject, "
+          "lighting, and ongoing motion (part " +
+          std::to_string(i + 1U) + " of " + std::to_string(n) +
+          "): " + fallback_full);
+    }
+  }
+  return result;
+}
+
 namespace {
 
 #if defined(ENGINE_ENABLE_HIP)
-core::Image ExtractLastFrameImage(const VideoFrames& frames) {
+core::Image ExtractFrameImage(const VideoFrames& frames, int frame_index) {
   core::Image image;
   if (frames.width <= 0 || frames.height <= 0 || frames.frame_indices.empty()) {
     return image;
   }
+  const int clamped_idx = std::clamp(
+      frame_index, 0, static_cast<int>(frames.frame_indices.size()) - 1);
   const std::size_t frame_pixels = static_cast<std::size_t>(frames.width) *
                                    static_cast<std::size_t>(frames.height) * 3U;
-  const std::size_t offset = (frames.frame_indices.size() - 1U) * frame_pixels;
+  const std::size_t offset =
+      static_cast<std::size_t>(clamped_idx) * frame_pixels;
   if (offset + frame_pixels > frames.rgb.size()) {
     return image;
   }
@@ -1125,14 +2112,40 @@ core::Image ExtractLastFrameImage(const VideoFrames& frames) {
   return image;
 }
 
-void AppendSegmentRgb24(const VideoFrames& frames, int start_frame,
-                        int frame_count, std::vector<std::uint8_t>* out) {
+void AppendSegmentRgb24WithCrossfade(const VideoFrames& frames, int start_frame,
+                                     int frame_count, int crossfade_frames,
+                                     std::vector<std::uint8_t>* out) {
   if (out == nullptr || frame_count <= 0 || frames.width <= 0 ||
       frames.height <= 0) {
     return;
   }
   const std::size_t frame_pixels = static_cast<std::size_t>(frames.width) *
                                    static_cast<std::size_t>(frames.height) * 3U;
+  const int actual_xfade =
+      (crossfade_frames > 0 && start_frame >= crossfade_frames &&
+       out->size() >= static_cast<std::size_t>(crossfade_frames) * frame_pixels)
+          ? crossfade_frames
+          : 0;
+  for (int f = 0; f < actual_xfade; ++f) {
+    const float alpha =
+        static_cast<float>(f + 1) / static_cast<float>(actual_xfade + 1);
+    const std::size_t dst_offset =
+        out->size() -
+        static_cast<std::size_t>(actual_xfade - f) * frame_pixels;
+    const std::size_t src_offset =
+        static_cast<std::size_t>(start_frame - actual_xfade + f) * frame_pixels;
+    if (src_offset + frame_pixels <= frames.rgb.size()) {
+      for (std::size_t p = 0; p < frame_pixels; ++p) {
+        const float prev_v = static_cast<float>((*out)[dst_offset + p]);
+        const float next_v =
+            static_cast<float>(QuantizeRgb(frames.rgb[src_offset + p]));
+        const int blended =
+            static_cast<int>(std::llround(prev_v * (1.0F - alpha) + next_v * alpha));
+        (*out)[dst_offset + p] =
+            static_cast<std::uint8_t>(std::clamp(blended, 0, 255));
+      }
+    }
+  }
   const std::size_t src_offset =
       static_cast<std::size_t>(start_frame) * frame_pixels;
   const std::size_t copy_elems =
@@ -1147,86 +2160,75 @@ void AppendSegmentRgb24(const VideoFrames& frames, int start_frame,
   }
 }
 
-void TrimSegmentWaveform(AudioWaveform* waveform, int start_frame,
-                         int kept_frames, int total_seg_frames) {
-  if (waveform == nullptr || waveform->samples <= 0 ||
-      waveform->channels <= 0 || total_seg_frames <= 0 ||
-      (start_frame == 0 && kept_frames == total_seg_frames)) {
-    return;
+std::vector<float> ExtractVideoLatentTail(std::span<const float> video_latent,
+                                          const GenerationGeometry& geometry,
+                                          int tail_latents) {
+  const int total_t = geometry.temporal.video_latent_frames;
+  if (tail_latents <= 0 || tail_latents >= total_t || video_latent.empty()) {
+    return {};
   }
-  const int start_sample = static_cast<int>(std::llround(
-      static_cast<double>(start_frame) * waveform->samples / total_seg_frames));
-  const int end_sample = static_cast<int>(
-      std::llround(static_cast<double>(start_frame + kept_frames) *
-                   waveform->samples / total_seg_frames));
-  const int clamped_start = std::clamp(start_sample, 0, waveform->samples);
-  const int clamped_end =
-      std::clamp(end_sample, clamped_start, waveform->samples);
-  const int new_samples = clamped_end - clamped_start;
-  std::vector<float> trimmed(
-      static_cast<std::size_t>(waveform->channels) * new_samples, 0.0F);
-  for (int c = 0; c < waveform->channels; ++c) {
-    const float* src = waveform->pcm.data() +
-                       static_cast<std::size_t>(c) * waveform->samples +
-                       clamped_start;
-    float* dst = trimmed.data() + static_cast<std::size_t>(c) * new_samples;
-    std::copy_n(src, new_samples, dst);
+  const std::size_t hw = static_cast<std::size_t>(geometry.latent_height) *
+                         static_cast<std::size_t>(geometry.latent_width);
+  const int start_t = total_t - tail_latents;
+  std::vector<float> tail(kH3VideoLatentChannels *
+                          static_cast<std::size_t>(tail_latents) * hw);
+  for (std::size_t c = 0; c < kH3VideoLatentChannels; ++c) {
+    const float* src =
+        video_latent.data() +
+        (c * static_cast<std::size_t>(total_t) + start_t) * hw;
+    float* dst =
+        tail.data() + (c * static_cast<std::size_t>(tail_latents)) * hw;
+    std::copy_n(src, static_cast<std::size_t>(tail_latents) * hw, dst);
   }
-  waveform->samples = new_samples;
-  waveform->pcm = std::move(trimmed);
+  return tail;
 }
 
-void ConcatenateWaveforms(std::span<const AudioWaveform> segments,
-                          AudioWaveform* out) {
-  if (out == nullptr || segments.empty()) {
-    return;
+std::vector<float> ExtractAudioLatentTail(std::span<const float> audio_latent,
+                                          const GenerationGeometry& geometry,
+                                          int tail_latents) {
+  const int total_t = geometry.temporal.audio_latent_frames;
+  if (tail_latents <= 0 || tail_latents >= total_t || audio_latent.empty()) {
+    return {};
   }
-  *out = {};
-  out->channels = segments.front().channels;
-  out->sample_rate = segments.front().sample_rate;
-  if (out->channels <= 0 || out->sample_rate <= 0) {
-    return;
-  }
-  const int fade_samples = std::max(0, out->sample_rate / 50);  // 20 ms
-  int total_samples = 0;
-  for (std::size_t i = 0; i < segments.size(); ++i) {
-    const int n = segments[i].samples;
-    if (i == 0) {
-      total_samples += n;
-    } else {
-      const int overlap = std::min({fade_samples, total_samples, n});
-      total_samples += n - overlap;
+  const int start_t = total_t - tail_latents;
+  std::vector<float> tail(kH3AudioLatentChannels * 2U *
+                          static_cast<std::size_t>(tail_latents));
+  for (std::size_t c = 0; c < kH3AudioLatentChannels; ++c) {
+    for (std::size_t s = 0; s < 2U; ++s) {
+      const float* src = audio_latent.data() +
+                         (c * 2U + s) * static_cast<std::size_t>(total_t) +
+                         start_t;
+      float* dst = tail.data() +
+                   (c * 2U + s) * static_cast<std::size_t>(tail_latents);
+      std::copy_n(src, static_cast<std::size_t>(tail_latents), dst);
     }
   }
-  out->samples = total_samples;
-  out->pcm.assign(static_cast<std::size_t>(out->channels) * total_samples,
-                  0.0F);
-  int cursor = 0;
-  for (std::size_t i = 0; i < segments.size(); ++i) {
-    const AudioWaveform& seg = segments[i];
-    if (seg.channels != out->channels || seg.samples <= 0) {
-      continue;
-    }
-    const int overlap =
-        (i == 0) ? 0 : std::min({fade_samples, cursor, seg.samples});
-    for (int c = 0; c < out->channels; ++c) {
-      const float* src =
-          seg.pcm.data() + static_cast<std::size_t>(c) * seg.samples;
-      float* dst =
-          out->pcm.data() + static_cast<std::size_t>(c) * total_samples;
-      for (int k = 0; k < overlap; ++k) {
-        const float alpha =
-            static_cast<float>(k + 1) / static_cast<float>(overlap + 1);
-        const int pos = cursor - overlap + k;
-        dst[pos] = dst[pos] * (1.0F - alpha) + src[k] * alpha;
-      }
-      const int tail = seg.samples - overlap;
-      if (tail > 0) {
-        std::copy_n(src + overlap, tail, dst + cursor);
-      }
-    }
-    cursor += seg.samples - overlap;
+  return tail;
+}
+
+AudioWaveform SliceWaveformSamples(const AudioWaveform& waveform,
+                                   int start_sample, int end_sample) {
+  AudioWaveform out;
+  out.sample_rate = waveform.sample_rate;
+  out.channels = waveform.channels;
+  if (waveform.samples <= 0 || waveform.channels <= 0) {
+    return out;
   }
+  const int clamped_start = std::clamp(start_sample, 0, waveform.samples);
+  const int clamped_end =
+      std::clamp(end_sample, clamped_start, waveform.samples);
+  const int new_samples = clamped_end - clamped_start;
+  out.samples = new_samples;
+  out.pcm.assign(static_cast<std::size_t>(waveform.channels) * new_samples,
+                 0.0F);
+  for (int c = 0; c < waveform.channels; ++c) {
+    const float* src = waveform.pcm.data() +
+                       static_cast<std::size_t>(c) * waveform.samples +
+                       clamped_start;
+    float* dst = out.pcm.data() + static_cast<std::size_t>(c) * new_samples;
+    std::copy_n(src, new_samples, dst);
+  }
+  return out;
 }
 
 struct SegmentProgressContext {
@@ -1242,14 +2244,14 @@ void ForwardSegmentProgress(std::string_view phase, int completed, int total,
   if (ctx == nullptr || ctx->outer == nullptr) {
     return;
   }
-  if (ctx->segment_count <= 1 || total <= 0) {
+  if (ctx->segment_count <= 1) {
     ctx->outer(phase, completed, total, ctx->outer_opaque);
     return;
   }
-  const int scaled_total = total * ctx->segment_count;
-  const int scaled_completed =
-      ctx->segment_index * total + std::clamp(completed, 0, total);
-  ctx->outer(phase, scaled_completed, scaled_total, ctx->outer_opaque);
+  const std::string tagged = "seg " + std::to_string(ctx->segment_index + 1) +
+                             "/" + std::to_string(ctx->segment_count) + " " +
+                             std::string(phase);
+  ctx->outer(tagged, completed, total, ctx->outer_opaque);
 }
 #endif
 
@@ -1445,7 +2447,8 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
             request, inventory, ref_images, dit_loras, request.parameters,
             static_cast<int>(decoded_frames.frame_indices.size()),
             decoded_frames.width, decoded_frames.height, &rgb24, cancellation,
-            progress, progress_opaque, &telemetry->face_refine_ms, error)) {
+            progress, progress_opaque, &telemetry->face_refine_ms, error,
+            nullptr, &telemetry->face_refine)) {
       return false;
     }
     CopyRgb24IntoVideoFrames(rgb24, &decoded_frames);
@@ -1688,7 +2691,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                parameters, input_video.frame_count,
                                input_video.width, input_video.height,
                                &input_video.rgb24, cancellation, progress,
-                               progress_opaque, &local.face_refine_ms, error)) {
+                               progress_opaque, &local.face_refine_ms, error,
+                               nullptr, &local.face_refine)) {
       return false;
     }
     if (!request.frames_directory.empty() &&
@@ -1724,19 +2728,31 @@ bool GenerateTextVideo(const GenerationRequest& request,
   const std::string prompt_sha256 = Sha256(std::span<const unsigned char>(
       reinterpret_cast<const unsigned char*>(request.prompt.data()),
       request.prompt.size()));
-  const auto segments = PlanGenerationSegments(parameters.frames, error);
+  const auto segments = PlanGenerationSegments(
+      parameters.frames, error, parameters.segment_seconds,
+      parameters.overlap_latents);
   if (!segments.has_value() || segments->empty()) {
     return false;
   }
 
+  bool logged_ref_summary = false;
   const auto run_segment =
       [&](const GenerationParameters& seg_params, std::uint64_t seg_seed,
-          const core::Image* seg_first_image, const core::Image* seg_last_image,
+          std::string_view seg_prompt, const core::Image* seg_first_image,
+          const core::Image* seg_last_image,
+          const DenoiserPrefixContext* prefix_context, int tail_video_latents,
+          int tail_audio_latents,
           const std::filesystem::path& seg_checkpoint_dir,
           GenerationProgress seg_progress, void* seg_progress_opaque,
           bool write_outputs, VideoFrames* out_frames,
-          AudioWaveform* out_waveform,
-          GenerationTelemetry* seg_telemetry) -> bool {
+          AudioWaveform* out_waveform, std::vector<float>* out_tail_video,
+          std::vector<float>* out_tail_audio,
+          GenerationTelemetry* seg_telemetry,
+          PromptEmbedding* out_reusable_embedding = nullptr) -> bool {
+    const std::string seg_prompt_str(seg_prompt);
+    const std::string seg_prompt_sha256 = Sha256(std::span<const unsigned char>(
+        reinterpret_cast<const unsigned char*>(seg_prompt.data()),
+        seg_prompt.size()));
     const bool seg_has_first = seg_first_image != nullptr;
     const bool seg_has_last = seg_last_image != nullptr;
     const bool seg_has_keyframes = seg_has_first || seg_has_last;
@@ -1747,7 +2763,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
       std::ifstream meta_in(seg_checkpoint_dir / "meta.bin", std::ios::binary);
       CheckpointMeta meta;
       if (meta_in.is_open() && ReadPod(meta_in, &meta) &&
-          CheckpointMetaMatches(meta, seg_params, seg_seed, prompt_sha256)) {
+          CheckpointMetaMatches(meta, seg_params, seg_seed, seg_prompt_sha256)) {
         resumed_stage = static_cast<CheckpointStage>(meta.stage);
       }
     }
@@ -1792,7 +2808,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
       if (!Tokenizer::Load(request.model_root / inventory->variant_dir() /
                                "tokenizer/tokenizer.json",
                            &tokenizer, error) ||
-          !tokenizer.EncodePrompt(request.prompt, &tokens, error) ||
+          !tokenizer.EncodePrompt(seg_prompt_str, &tokens, error) ||
           tokens.empty()) {
         return false;
       }
@@ -1820,6 +2836,22 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                error)) {
             return false;
           }
+        }
+        if (!logged_ref_summary) {
+          logged_ref_summary = true;
+          std::cerr << "h3: refs=" << ref_images.size() << " [";
+          for (std::size_t i = 0; i < ref_images.size(); ++i) {
+            if (i > 0U) {
+              std::cerr << ", ";
+            }
+            const int vtokens =
+                (target_sizes[i].width / kH3CanvasMultiple) *
+                (target_sizes[i].height / kH3CanvasMultiple);
+            std::cerr << "<Picture " << (i + 1U)
+                      << ">: " << target_sizes[i].width << 'x'
+                      << target_sizes[i].height << " (" << vtokens << "tok)";
+          }
+          std::cerr << "]\n";
         }
       }
       if (seg_has_keyframes) {
@@ -1850,8 +2882,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
       std::string prompt_cache_key;
       {
         std::ostringstream key_stream;
-        key_stream << inventory->variant_dir() << '|' << prompt_sha256 << '|'
-                   << keyframes.size() << '|' << ref_videos.size();
+        key_stream << inventory->variant_dir() << '|' << seg_prompt_sha256
+                   << '|' << keyframes.size() << '|' << ref_videos.size();
         for (const PreparedKeyframe& kf : keyframes) {
           key_stream << '|' << kf.width << 'x' << kf.height << ':'
                      << HashBytes(kf.rgb);
@@ -1951,7 +2983,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
             visions.push_back(std::move(vision));
           }
         }
-        if (!EncodePromptWithVisions(*inventory, tokenizer, request.prompt,
+        if (!EncodePromptWithVisions(*inventory, tokenizer, seg_prompt_str,
                                      vision_blocks, visions, cancellation,
                                      &embedding, &seg_telemetry->prompt_encoder,
                                      error)) {
@@ -2171,11 +3203,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
           return false;
         }
         std::size_t noise_idx = 0;
-        const double ref_temporal_stride = VideoConditionRotarySpan(1) * 4.0;
-        double rotary_time = static_cast<double>(embedding.tokens) +
-                             (ref_count > 0U ? ref_temporal_stride : 0.0);
-        // 1. Image references (separated along rotary time so subjects do not
-        //    collide across identical FrameGrid spatial coordinates).
+        double rotary_time = static_cast<double>(embedding.tokens);
+        // 1. Image references (distinct integer rotary times starting at
+        //    text_rows, matching the upstream Ref2VA layout).
         for (std::size_t i = 0; i < ref_count; ++i, ++noise_idx) {
           std::vector<float> mixed;
           if (!MixKeyframeNoise(keyframes[i], noise->conditions[noise_idx],
@@ -2194,7 +3224,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
             return false;
           }
           condition_blocks.push_back({lh, lw, rotary_time, 1});
-          rotary_time += ref_temporal_stride;
+          rotary_time += 1.0;
         }
         // 2. Video references
         for (std::size_t v = 0; v < encoded_videos.size(); ++v, ++noise_idx) {
@@ -2245,18 +3275,21 @@ bool GenerateTextVideo(const GenerationRequest& request,
             }
           }
           if (seg_has_keyframes) {
-            const std::size_t base_tokens =
-                static_cast<std::size_t>(std::llround(target_temporal_origin));
-            auto anchors = KeyframeAnchorTimes(
-                base_tokens, geometry->temporal.video_latent_frames,
-                seg_has_first, seg_has_last, error);
-            if (!anchors.has_value()) {
-              return false;
-            }
-            for (const double anchor_time : *anchors) {
+            if (seg_has_first) {
               condition_blocks.push_back({geometry->latent_height,
-                                          geometry->latent_width, anchor_time,
-                                          1});
+                                          geometry->latent_width,
+                                          target_temporal_origin, 1});
+            }
+            if (seg_has_last) {
+              auto anchors = KeyframeAnchorTimes(
+                  1, geometry->temporal.video_latent_frames, false, true,
+                  error);
+              if (!anchors.has_value() || anchors->empty()) {
+                return false;
+              }
+              condition_blocks.push_back(
+                  {geometry->latent_height, geometry->latent_width,
+                   target_temporal_origin + (anchors->back() - 1.0), 1});
             }
           }
         } else if (seg_has_keyframes) {
@@ -2293,7 +3326,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                   target_temporal_origin, *noise, error) ||
             !SaveCheckpointMeta(
                 seg_checkpoint_dir,
-                MakeCheckpointMeta(seg_params, seg_seed, prompt_sha256,
+                MakeCheckpointMeta(seg_params, seg_seed, seg_prompt_sha256,
                                    CheckpointStage::kPrompt, 0),
                 error)) {
           return false;
@@ -2318,13 +3351,29 @@ bool GenerateTextVideo(const GenerationRequest& request,
       Report(seg_progress, seg_progress_opaque, "denoiser",
              seg_params.evaluations, seg_params.evaluations);
       Report(seg_progress, seg_progress_opaque, "video_vae", 1, 1);
+      if ((out_tail_video != nullptr || out_tail_audio != nullptr) &&
+          seg_has_checkpoint &&
+          std::filesystem::exists(seg_checkpoint_dir / "tail_latents.bin")) {
+        std::vector<float> loaded_v_tail;
+        std::vector<float> loaded_a_tail;
+        if (!LoadTailLatentsCheckpoint(seg_checkpoint_dir, &loaded_v_tail,
+                                       &loaded_a_tail, error)) {
+          return false;
+        }
+        if (out_tail_video != nullptr) {
+          *out_tail_video = std::move(loaded_v_tail);
+        }
+        if (out_tail_audio != nullptr) {
+          *out_tail_audio = std::move(loaded_a_tail);
+        }
+      }
     } else {
       int start_step = 0;
       if (resumed_stage == CheckpointStage::kDenoise &&
           LoadDenoiseCheckpoint(seg_checkpoint_dir, &denoise_cp, error)) {
         start_step =
             std::clamp(denoise_cp.completed_steps, 0, seg_params.evaluations);
-        if (start_step > 0) {
+        if (start_step >= seg_params.evaluations) {
           noise->video = denoise_cp.video_latent;
           noise->audio = denoise_cp.audio_latent;
         }
@@ -2407,14 +3456,14 @@ bool GenerateTextVideo(const GenerationRequest& request,
         ProgressBridge denoiser_progress{seg_progress, seg_progress_opaque,
                                          "denoiser"};
         DenoiseCheckpointContext cp_ctx{seg_checkpoint_dir, seg_params,
-                                        seg_seed, prompt_sha256};
+                                        seg_seed, seg_prompt_sha256};
         begin = Clock::now();
         if (!denoiser->DenoiseWithCheckpoints(
                 noise->video, noise->audio, start_step,
                 start_step > 0 ? &denoise_cp : nullptr, cancellation,
                 ForwardDenoiserProgress, &denoiser_progress,
                 seg_has_checkpoint ? OnDenoiseStepCheckpoint : nullptr, &cp_ctx,
-                &seg_telemetry->denoiser, error)) {
+                &seg_telemetry->denoiser, error, prefix_context)) {
           return false;
         }
         seg_telemetry->denoiser_ms = Milliseconds(begin, Clock::now());
@@ -2422,6 +3471,26 @@ bool GenerateTextVideo(const GenerationRequest& request,
       } else {
         Report(seg_progress, seg_progress_opaque, "denoiser",
                seg_params.evaluations, seg_params.evaluations);
+      }
+      if (tail_video_latents > 0 || tail_audio_latents > 0) {
+        std::vector<float> v_tail = ExtractVideoLatentTail(
+            noise->video, *geometry, tail_video_latents);
+        std::vector<float> a_tail =
+            seg_params.decode_audio
+                ? ExtractAudioLatentTail(noise->audio, *geometry,
+                                         tail_audio_latents)
+                : std::vector<float>{};
+        if (seg_has_checkpoint &&
+            !SaveTailLatentsCheckpoint(seg_checkpoint_dir, v_tail, a_tail,
+                                       error)) {
+          return false;
+        }
+        if (out_tail_video != nullptr) {
+          *out_tail_video = std::move(v_tail);
+        }
+        if (out_tail_audio != nullptr) {
+          *out_tail_audio = std::move(a_tail);
+        }
       }
       if (write_outputs && !request.latents_directory.empty()) {
         Report(seg_progress, seg_progress_opaque, "latents", 0, 1);
@@ -2434,7 +3503,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
         const LatentManifestContext context{
             .parameters = &seg_params,
             .seed = seg_seed,
-            .prompt_sha256 = Sha256(prompt_bytes),
+            .prompt_sha256 = seg_prompt_sha256,
             .conditioning_sha256 = Sha256(conditioning_bytes),
         };
         if (!WriteLatentsAtomic(request.latents_directory, *geometry,
@@ -2473,7 +3542,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
         if (!SaveVideoVaeCheckpoint(seg_checkpoint_dir, frames, error) ||
             !SaveCheckpointMeta(
                 seg_checkpoint_dir,
-                MakeCheckpointMeta(seg_params, seg_seed, prompt_sha256,
+                MakeCheckpointMeta(seg_params, seg_seed, seg_prompt_sha256,
                                    CheckpointStage::kVideoVae,
                                    seg_params.evaluations),
                 error)) {
@@ -2484,13 +3553,22 @@ bool GenerateTextVideo(const GenerationRequest& request,
 
     std::vector<std::uint8_t> refined_rgb24;
     bool has_refined_rgb24 = false;
+    const PromptEmbedding* single_ref_emb =
+        (ref_images.size() == 1U && ref_videos.empty() && !seg_has_keyframes &&
+         !seg_prompt_str.empty() && embedding.tokens > 0U)
+            ? &embedding
+            : nullptr;
+    if (out_reusable_embedding != nullptr && single_ref_emb != nullptr) {
+      *out_reusable_embedding = *single_ref_emb;
+    }
     if (write_outputs && seg_params.face_refine && !ref_images.empty()) {
       refined_rgb24 = ToRgb24(frames);
       if (!RefineRgb24VideoFaces(
               request, *inventory, ref_images, dit_loras, seg_params,
               static_cast<int>(frames.frame_indices.size()), frames.width,
               frames.height, &refined_rgb24, cancellation, seg_progress,
-              seg_progress_opaque, &seg_telemetry->face_refine_ms, error)) {
+              seg_progress_opaque, &seg_telemetry->face_refine_ms, error,
+              single_ref_emb, &seg_telemetry->face_refine)) {
         return false;
       }
       has_refined_rgb24 = true;
@@ -2533,7 +3611,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
           if (!SaveAudioVaeCheckpoint(seg_checkpoint_dir, waveform, error) ||
               !SaveCheckpointMeta(
                   seg_checkpoint_dir,
-                  MakeCheckpointMeta(seg_params, seg_seed, prompt_sha256,
+                  MakeCheckpointMeta(seg_params, seg_seed, seg_prompt_sha256,
                                      CheckpointStage::kAudioVae,
                                      seg_params.evaluations),
                   error)) {
@@ -2582,21 +3660,35 @@ bool GenerateTextVideo(const GenerationRequest& request,
 
   const bool has_checkpoint = !request.checkpoint_directory.empty();
   if (segments->size() == 1U) {
-    if (!run_segment(parameters, request.seed,
+    if (!run_segment(parameters, request.seed, request.prompt,
                      request.first_frame_path.empty() ? nullptr : &first_image,
                      request.last_frame_path.empty() ? nullptr : &last_image,
-                     request.checkpoint_directory, progress, progress_opaque,
-                     true, nullptr, nullptr, &local)) {
+                     nullptr, 0, 0, request.checkpoint_directory, progress,
+                     progress_opaque, true, nullptr, nullptr, nullptr, nullptr,
+                     &local)) {
       return false;
     }
   } else {
+    const int max_seg_frames = std::clamp(
+        AlignFrameCount(static_cast<int>(
+            std::ceil(parameters.segment_seconds * kH3FramesPerSecond))),
+        5, kH3MaximumFrames);
+    const SegmentOverlapPlan overlap =
+        ResolveSegmentOverlap(max_seg_frames, parameters.overlap_latents);
+    const std::vector<std::string> seg_prompts = ResolveSegmentPrompts(
+        request.prompt, parameters.segment_prompts, *segments,
+        overlap.pixel_frames);
     std::vector<std::uint8_t> combined_rgb24;
-    std::vector<AudioWaveform> segment_waveforms;
-    segment_waveforms.reserve(segments->size());
-    core::Image prev_last_frame;
+    std::vector<AudioSplicePiece> audio_pieces;
+    audio_pieces.reserve(segments->size());
+    core::Image prev_anchor_frame;
+    std::vector<float> prev_video_tail;
+    std::vector<float> prev_audio_tail;
     int total_kept_frames = 0;
     int frame_width = 0;
     int frame_height = 0;
+    PromptEmbedding reusable_embedding;
+    int seg_timeline_cursor = 0;
 
     for (std::size_t seg_idx = 0; seg_idx < segments->size(); ++seg_idx) {
       if (IsCancelled(cancellation)) {
@@ -2609,11 +3701,28 @@ bool GenerateTextVideo(const GenerationRequest& request,
       const core::Image* seg_first =
           (seg_idx == 0)
               ? (request.first_frame_path.empty() ? nullptr : &first_image)
-              : &prev_last_frame;
+              : &prev_anchor_frame;
       const core::Image* seg_last =
           (seg_idx + 1U == segments->size() && !request.last_frame_path.empty())
               ? &last_image
               : nullptr;
+      DenoiserPrefixContext prefix_ctx;
+      const DenoiserPrefixContext* prefix_ptr = nullptr;
+      if (seg_idx > 0U &&
+          (!prev_video_tail.empty() || !prev_audio_tail.empty())) {
+        prefix_ctx.video_latent = prev_video_tail;
+        prefix_ctx.video_prefix_latents =
+            prev_video_tail.empty() ? 0 : overlap.video_latents;
+        prefix_ctx.video_feather_latents =
+            std::min(2, std::max(0, prefix_ctx.video_prefix_latents - 1));
+        prefix_ctx.audio_latent = prev_audio_tail;
+        prefix_ctx.audio_prefix_latents =
+            prev_audio_tail.empty() ? 0 : overlap.audio_latents;
+        prefix_ctx.audio_feather_latents =
+            std::min(5, std::max(0, prefix_ctx.audio_prefix_latents / 4));
+        prefix_ptr = &prefix_ctx;
+      }
+      const bool need_tail = (seg_idx + 1U < segments->size());
       const std::filesystem::path seg_cp_dir =
           has_checkpoint ? (request.checkpoint_directory /
                             ("seg_" + std::to_string(seg_idx)))
@@ -2624,34 +3733,101 @@ bool GenerateTextVideo(const GenerationRequest& request,
       SegmentProgressContext seg_prog{progress, progress_opaque,
                                       static_cast<int>(seg_idx),
                                       static_cast<int>(segments->size())};
+      {
+        const double t0 =
+            static_cast<double>(seg_timeline_cursor) / kH3FramesPerSecond;
+        const double t1 =
+            static_cast<double>(seg_timeline_cursor + seg_params.frames) /
+            kH3FramesPerSecond;
+        std::string preview;
+        preview.reserve(124);
+        for (const char ch : seg_prompts[seg_idx]) {
+          if (preview.size() >= 120) {
+            preview.append("...");
+            break;
+          }
+          preview.push_back((ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch);
+        }
+        std::cerr << std::fixed << std::setprecision(1) << "h3: seg "
+                  << (seg_idx + 1U) << '/' << segments->size() << " [" << t0
+                  << "s-" << t1 << "s] prompt=\"" << preview << "\"\n";
+      }
+      seg_timeline_cursor +=
+          std::max(1, seg_params.frames - overlap.pixel_frames);
       VideoFrames seg_frames;
       AudioWaveform seg_waveform;
+      std::vector<float> next_video_tail;
+      std::vector<float> next_audio_tail;
       GenerationTelemetry seg_local;
-      if (!run_segment(seg_params, seg_seed, seg_first, seg_last, seg_cp_dir,
+      if (!run_segment(seg_params, seg_seed, seg_prompts[seg_idx], seg_first,
+                       seg_last, prefix_ptr,
+                       need_tail ? overlap.video_latents : 0,
+                       need_tail ? overlap.audio_latents : 0, seg_cp_dir,
                        ForwardSegmentProgress, &seg_prog, false, &seg_frames,
-                       &seg_waveform, &seg_local)) {
+                       &seg_waveform, need_tail ? &next_video_tail : nullptr,
+                       need_tail ? &next_audio_tail : nullptr, &seg_local,
+                       seg_idx == 0U ? &reusable_embedding : nullptr)) {
         return false;
       }
       frame_width = seg_frames.width;
       frame_height = seg_frames.height;
-      prev_last_frame = ExtractLastFrameImage(seg_frames);
 
       const int seg_frame_count =
           static_cast<int>(seg_frames.frame_indices.size());
-      const int start_frame = (seg_idx == 0U) ? 0 : 1;
+      const int start_frame = (seg_idx == 0U) ? 0 : overlap.pixel_frames;
       const int available = std::max(0, seg_frame_count - start_frame);
       const int frames_to_keep =
           std::min(available, parameters.frames - total_kept_frames);
-      AppendSegmentRgb24(seg_frames, start_frame, frames_to_keep,
-                         &combined_rgb24);
+      const int video_xfade =
+          (seg_idx > 0U && overlap.video_latents > 0)
+              ? std::min(3, overlap.pixel_frames)
+              : 0;
+      AppendSegmentRgb24WithCrossfade(seg_frames, start_frame, frames_to_keep,
+                                      video_xfade, &combined_rgb24);
       total_kept_frames += frames_to_keep;
+      if (need_tail) {
+        prev_anchor_frame = ExtractFrameImage(
+            seg_frames, std::max(0, seg_frame_count - overlap.pixel_frames));
+        prev_video_tail = std::move(next_video_tail);
+        prev_audio_tail = std::move(next_audio_tail);
+      }
       seg_frames.rgb.clear();
       seg_frames.rgb.shrink_to_fit();
 
-      if (parameters.decode_audio) {
-        TrimSegmentWaveform(&seg_waveform, start_frame, frames_to_keep,
-                            seg_frame_count);
-        segment_waveforms.push_back(std::move(seg_waveform));
+      if (parameters.decode_audio && seg_waveform.samples > 0 &&
+          seg_waveform.sample_rate > 0) {
+        const int nom_start = static_cast<int>(std::llround(
+            static_cast<double>(start_frame) * seg_waveform.samples /
+            seg_frame_count));
+        const int nom_end = static_cast<int>(std::llround(
+            static_cast<double>(start_frame + frames_to_keep) *
+            seg_waveform.samples / seg_frame_count));
+        const int sr = seg_waveform.sample_rate;
+        const int overlap_samps_nominal = static_cast<int>(std::llround(
+            static_cast<double>(overlap.pixel_frames) * sr /
+            kH3FramesPerSecond));
+        const int boundary_fade =
+            (overlap.audio_latents > 0)
+                ? std::min(sr * 150 / 1000, overlap_samps_nominal / 2)
+                : (sr / 50);
+        const int boundary_margin =
+            (overlap.audio_latents > 0)
+                ? std::min(sr / 40,
+                           std::max(0, (overlap_samps_nominal - boundary_fade) / 2))
+                : 0;
+        const bool is_first = (seg_idx == 0U);
+        const bool is_last = (seg_idx + 1U == segments->size());
+        const int slice_start =
+            is_first ? 0
+                     : std::max(0, nom_start - boundary_margin - boundary_fade);
+        const int slice_end =
+            is_last ? nom_end : std::max(slice_start, nom_end - boundary_margin);
+        const int actual_overlap =
+            is_first ? 0
+                     : std::max(0, (nom_start - boundary_margin) - slice_start);
+        audio_pieces.push_back(
+            {SliceWaveformSamples(seg_waveform, slice_start, slice_end),
+             actual_overlap});
       }
 
       if (seg_idx == 0U) {
@@ -2670,8 +3846,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
 
     AudioWaveform combined_waveform;
     if (parameters.decode_audio) {
-      ConcatenateWaveforms(segment_waveforms, &combined_waveform);
-      segment_waveforms.clear();
+      SpliceAudioWaveforms(audio_pieces, &combined_waveform);
+      audio_pieces.clear();
     } else if (parameters.mux) {
       constexpr int kSilentSampleRate = 44100;
       constexpr int kSilentChannels = 2;
@@ -2687,14 +3863,18 @@ bool GenerateTextVideo(const GenerationRequest& request,
 
     if (parameters.mux) {
       if (parameters.face_refine && !ref_images.empty()) {
-        if (!RefineRgb24VideoFaces(request, *inventory, ref_images, dit_loras,
-                                   parameters, total_kept_frames, frame_width,
-                                   frame_height, &combined_rgb24, cancellation,
-                                   progress, progress_opaque,
-                                   &local.face_refine_ms, error)) {
+        const PromptEmbedding* single_ref_emb =
+            (reusable_embedding.tokens > 0U) ? &reusable_embedding : nullptr;
+        if (!RefineRgb24VideoFaces(
+                request, *inventory, ref_images, dit_loras, parameters,
+                total_kept_frames, frame_width, frame_height, &combined_rgb24,
+                cancellation, progress, progress_opaque,
+                &local.face_refine_ms, error, single_ref_emb,
+                &local.face_refine)) {
           return false;
         }
       }
+      Report(progress, progress_opaque, "media", 0, 1);
       begin = Clock::now();
       if (!WriteSynchronizedMp4(
               request.output_path, combined_rgb24, total_kept_frames,
@@ -2709,6 +3889,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
         return false;
       }
       local.media_ms = Milliseconds(begin, Clock::now());
+      Report(progress, progress_opaque, "media", 1, 1);
     }
   }
   if (has_checkpoint) {
@@ -2818,6 +3999,29 @@ std::string GenerationTelemetryJson(const GenerationTelemetry& telemetry) {
          << telemetry.denoiser.core_gemm_plan_validations << ",\n"
          << "  \"video_vae_ms\": " << telemetry.video_vae_ms << ",\n"
          << "  \"face_refine_ms\": " << telemetry.face_refine_ms << ",\n"
+         << "  \"face_refine_detail\": {\n"
+         << "    \"track_ms\": " << telemetry.face_refine.track_ms << ",\n"
+         << "    \"resize_up_ms\": " << telemetry.face_refine.resize_up_ms
+         << ",\n"
+         << "    \"vae_enc_ms\": " << telemetry.face_refine.vae_enc_ms << ",\n"
+         << "    \"prompt_ms\": " << telemetry.face_refine.prompt_ms << ",\n"
+         << "    \"dit_setup_ms\": " << telemetry.face_refine.dit_setup_ms
+         << ",\n"
+         << "    \"dit_denoise_ms\": " << telemetry.face_refine.dit_denoise_ms
+         << ",\n"
+         << "    \"vae_dec_ms\": " << telemetry.face_refine.vae_dec_ms << ",\n"
+         << "    \"blend_ms\": " << telemetry.face_refine.blend_ms << ",\n"
+         << "    \"tracks_total\": " << telemetry.face_refine.tracks_total
+         << ",\n"
+         << "    \"tracks_skipped_closeup\": "
+         << telemetry.face_refine.tracks_skipped_closeup << ",\n"
+         << "    \"chunks_processed\": "
+         << telemetry.face_refine.chunks_processed << ",\n"
+         << "    \"refine_size\": " << telemetry.face_refine.refine_size
+         << ",\n"
+         << "    \"refine_steps\": " << telemetry.face_refine.refine_steps
+         << "\n"
+         << "  },\n"
          << "  \"video_vae_load_ms\": " << telemetry.video_vae.load_ms << ",\n"
          << "  \"video_vae_decode_ms\": " << telemetry.video_vae.decode_ms
          << ",\n"

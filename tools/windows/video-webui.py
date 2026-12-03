@@ -18,6 +18,8 @@ import email.policy
 import glob
 import http.client
 import json
+import math
+import mimetypes
 import os
 import queue
 import re
@@ -744,8 +746,14 @@ textarea { min-height: 104px; resize: vertical; }
           <label for="steps">Steps</label>
           <select id="steps">
             <option value="50" selected>50 steps (Exact)</option>
+            <option value="45">45 steps (Very High)</option>
+            <option value="40">40 steps (High)</option>
+            <option value="35">35 steps (Detailed)</option>
             <option value="30">30 steps (Balanced)</option>
+            <option value="25">25 steps (Standard)</option>
             <option value="20">20 steps (Fast)</option>
+            <option value="15">15 steps (Preview)</option>
+            <option value="12">12 steps (Quick)</option>
             <option value="10">10 steps (Draft)</option>
             <option value="8">8 steps (LTX-2.5 Distilled)</option>
             <option value="5">5 steps (Dev)</option>
@@ -755,8 +763,8 @@ textarea { min-height: 104px; resize: vertical; }
 
       <div class="row">
         <div>
-          <label for="seconds">Duration (seconds: 1, or 5–60)</label>
-          <input id="seconds" type="number" min="1" max="60.417" step="0.125" value="5">
+          <label for="seconds">Duration (seconds: 1, or 5–300)</label>
+          <input id="seconds" type="number" min="1" max="300.542" step="0.125" value="5">
         </div>
         <div>
           <label for="seed">Seed (empty = 42)</label>
@@ -764,13 +772,27 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
       </div>
 
+      <label for="cfgScale">CFG Scale (1.0 = silent/video-only; 3.5–4.5 recommended for clear speech/audio)</label>
+      <input id="cfgScale" type="number" min="1" max="20" step="0.5" value="1">
+
       <div class="row">
         <div>
-          <label for="cfgScale">CFG Scale (1.0 = silent/video-only; 3.5–4.5 recommended for clear speech/audio)</label>
-          <input id="cfgScale" type="number" min="1" max="20" step="0.5" value="1">
+          <label for="segmentSeconds">Segment (seconds for &gt;14s, optional, default 5)</label>
+          <input id="segmentSeconds" type="number" min="1" max="14.375" step="0.5" placeholder="5">
         </div>
-        <div></div>
+        <div>
+          <label for="overlapLatents">Overlap Latents (0 = off, 2–22, default 7)</label>
+          <input id="overlapLatents" type="number" min="0" max="22" step="1" value="7" placeholder="7">
+        </div>
       </div>
+      <div class="small-note" style="margin-top:4px;">
+        <strong>Segment &amp; Overlap (&gt;14s videos):</strong> <em>Segment</em> sets the chunk length (default 5s). <em>Overlap Latents</em> carries tail video &amp; audio context into the next segment so speech, music, and motion stay continuous instead of cutting at boundaries. Set <code>0</code> to turn overlap off (1-frame chaining only), or <code>2–22</code> which snaps to the Video VAE phase grid (<code>5k+2</code>): <code>2</code> (~0.21s / 5f), <code>7</code> (~0.92s / 22f, default), <code>12</code> (~1.63s / 39f), <code>17</code> (~2.33s / 56f), <code>22</code> (~3.04s / 73f). Higher values give smoother transitions at the cost of extra segments.<br>
+        <strong>Continuous Prompting:</strong> Write shot/timestamp beats (<code>[Shot 1] ... [Shot 2] ...</code>, <code>Shot 1 (0-5s): ...</code>, <code>[0-5s] ...</code>) or separate shots with <code>---</code> / <code>|||</code>, or let Auto-storyboard / chronological splitting advance each segment so the first 5s never repeats.
+      </div>
+      <label class="swap-check" style="margin-top:6px;">
+        <input id="autoStoryboard" type="checkbox" checked>
+        <span>Auto-storyboard &gt;14s prompt into continuous scenes (uses VLM if configured)</span>
+      </label>
 
       <label for="negativePrompt">Negative Prompt (used when CFG &gt; 1.0)</label>
       <textarea id="negativePrompt" style="min-height:54px;">blurry, out of focus, distorted, deformed, bad anatomy, extra limbs, low quality, worst quality, artifacts, watermark, text, overexposed, flickering</textarea>
@@ -835,17 +857,25 @@ textarea { min-height: 104px; resize: vertical; }
             <input id="hfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0.35">
           </div>
           <div style="display:flex;align-items:flex-end;">
-            <label class="swap-check" style="margin:0 0 8px;"><input id="faceRefine" type="checkbox" checked><span>Enable 512&times;512 Face RoI Refine Pass</span></label>
+            <label class="swap-check" style="margin:0 0 8px;"><input id="faceRefine" type="checkbox"><span>Enable Face RoI Refine Pass</span></label>
           </div>
         </div>
-        <div class="row" style="margin-top:4px;">
+        <div class="row" style="margin-top:4px;grid-template-columns:1fr 1fr 1fr;">
+          <div>
+            <label for="faceRefineSize">Face Refine Size</label>
+            <select id="faceRefineSize">
+              <option value="256">256&times;256 (Fast)</option>
+              <option value="384" selected>384&times;384 (Balanced)</option>
+              <option value="512">512&times;512 (High)</option>
+            </select>
+          </div>
           <div>
             <label for="faceRefineDenoise">Face Refine Denoise (0.05–0.95)</label>
             <input id="faceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
           </div>
           <div>
             <label for="faceRefineSteps">Face Refine Steps (2–32)</label>
-            <input id="faceRefineSteps" type="number" min="2" max="32" step="1" value="8">
+            <input id="faceRefineSteps" type="number" min="2" max="32" step="1" value="2">
           </div>
         </div>
         <details id="ref2vaGuideDetails" style="margin-top:10px;padding:8px 10px;background:var(--panel);border:1px solid var(--border);border-radius:6px;">
@@ -856,9 +886,10 @@ textarea { min-height: 104px; resize: vertical; }
             <li><strong>Disable TeaCache</strong>: Turns off step-caching so every DiT step computes full attention. Improves facial/temporal consistency on fast motion, at slower speed.</li>
             <li><strong>Force Dense Attention</strong>: Uses full dense attention instead of sparse approximations for maximum identity lock on complex multi-reference shots (more compute/VRAM).</li>
             <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Boosts high-frequency detail in final denoising steps to sharpen eyes and lips without oversaturating the frame (0 = off, 0.25&ndash;0.45 recommended).</li>
-            <li><strong>512&times;512 Face RoI Refine Pass</strong>: Tracks each face across frames, crops/upscales to 512&times;512, runs a short conditioned pass, and blends back. Ideal for wide/full-body shots.</li>
+            <li><strong>Face RoI Refine Pass</strong>: Tracks each face across frames, crops/upscales to the selected Face Refine Size, runs a short conditioned pass, and blends back. Ideal for wide/full-body shots (close-ups are skipped automatically).</li>
+            <li><strong>Face Refine Size (256 / 384 / 512)</strong>: Crop resolution for the RoI pass. 384&times;384 is the balanced default (~2.5&times; faster attention than 512&times;512); 256&times;256 is fastest.</li>
             <li><strong>Face Refine Denoise (0.05&ndash;0.95)</strong>: How much the Face RoI pass alters the base face. 0.25&ndash;0.35 preserves exact pose/lighting while sharpening features.</li>
-            <li><strong>Face Refine Steps (2&ndash;32)</strong>: Denoising steps per face crop during the RoI pass (6&ndash;10 is usually sufficient).</li>
+            <li><strong>Face Refine Steps (2&ndash;32)</strong>: Denoising steps per face crop during the RoI pass (2 is fast default; 4&ndash;6 gives higher detail).</li>
           </ul>
         </details>
       </details>
@@ -957,6 +988,10 @@ textarea { min-height: 104px; resize: vertical; }
       <h3 id="queueEditModalTitle" style="margin:0;font-size:16px;">Edit Queued Job</h3>
       <button class="mini-btn" id="closeQueueEditBtn" type="button">×</button>
     </div>
+    <div style="margin-bottom:10px;">
+      <label for="editQName" style="margin-top:0;">Name / Serial (used for output .mp4 filename)</label>
+      <input id="editQName" type="text" placeholder="e.g. 001 or intro_shot" />
+    </div>
     <div id="editQUpscaleFields" style="display:none;">
       <div class="row">
         <div>
@@ -991,8 +1026,14 @@ textarea { min-height: 104px; resize: vertical; }
           <label for="editQSteps">Steps</label>
           <select id="editQSteps">
             <option value="50">50 steps (Exact)</option>
+            <option value="45">45 steps (Very High)</option>
+            <option value="40">40 steps (High)</option>
+            <option value="35">35 steps (Detailed)</option>
             <option value="30">30 steps (Balanced)</option>
+            <option value="25">25 steps (Standard)</option>
             <option value="20">20 steps (Fast)</option>
+            <option value="15">15 steps (Preview)</option>
+            <option value="12">12 steps (Quick)</option>
             <option value="10">10 steps (Draft)</option>
             <option value="8">8 steps (LTX-2.5 Distilled)</option>
             <option value="5">5 steps (Dev)</option>
@@ -1002,7 +1043,7 @@ textarea { min-height: 104px; resize: vertical; }
       <div class="row">
         <div>
           <label for="editQSeconds">Duration (seconds)</label>
-          <input id="editQSeconds" type="number" min="1" max="60.417" step="0.125">
+          <input id="editQSeconds" type="number" min="1" max="300.542" step="0.125">
         </div>
         <div>
           <label for="editQSeed">Seed (empty = 42)</label>
@@ -1021,9 +1062,85 @@ textarea { min-height: 104px; resize: vertical; }
       </div>
       <label for="editQModel">Model ID</label>
       <input id="editQModel" type="text">
+      <div class="row">
+        <div>
+          <label for="editQSegmentSeconds">Segment (s, &gt;14s, default 5)</label>
+          <input id="editQSegmentSeconds" type="number" min="1" max="14.375" step="0.5" placeholder="5">
+        </div>
+        <div>
+          <label for="editQOverlapLatents">Overlap Latents (0 = off, 2–22, default 7)</label>
+          <input id="editQOverlapLatents" type="number" min="0" max="22" step="1" placeholder="7">
+        </div>
+      </div>
+      <div class="small-note" style="margin-top:4px;">
+        Segment chunk length &amp; tail context overlap (<code>0</code> = off, or snaps to <code>2, 7, 12, 17, 22</code> latents; <code>7</code> &asymp; 0.92s keeps audio/motion smooth across chunks).
+      </div>
       <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;">
+        <label class="swap-check" style="margin:0;"><input id="editQAutoStoryboard" type="checkbox" checked><span>Auto-storyboard &gt;14s prompt into continuous scenes</span></label>
         <label class="swap-check" style="margin:0;"><input id="editQStepReuse" type="checkbox"><span>Step reuse (~2× faster)</span></label>
         <label class="swap-check" style="margin:0;"><input id="editQMatchAspect" type="checkbox"><span>Match first/last frame aspect</span></label>
+      </div>
+      <div id="editQKeyframeSection" style="margin-top:10px;">
+        <div class="row">
+          <div>
+            <label for="editQFirstFrame">First Frame (FL2VA, optional)</label>
+            <input id="editQFirstFrame" type="file" accept="image/png,image/jpeg,image/webp">
+            <label class="swap-check" style="margin-top:6px;">
+              <input id="editQChainPrevLastFrame" type="checkbox">
+              <span>Chain: auto-use last frame from previous queued video</span>
+            </label>
+            <div id="editQFirstFramePreviewWrap" style="display:none;margin-top:6px;padding:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;align-items:center;gap:8px;">
+              <img id="editQFirstFramePreview" alt="First frame preview" style="width:64px;height:40px;object-fit:cover;border-radius:4px;border:1px solid var(--border);">
+              <span id="editQFirstFramePreviewLabel" class="small-note" style="margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+              <button class="mini-btn del" id="editQClearFirstFrameBtn" type="button" title="Remove first frame">×</button>
+            </div>
+          </div>
+          <div>
+            <label for="editQLastFrame">Last Frame (FL2VA, optional)</label>
+            <input id="editQLastFrame" type="file" accept="image/png,image/jpeg,image/webp">
+            <div id="editQLastFramePreviewWrap" style="display:none;margin-top:6px;padding:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;align-items:center;gap:8px;">
+              <img id="editQLastFramePreview" alt="Last frame preview" style="width:64px;height:40px;object-fit:cover;border-radius:4px;border:1px solid var(--border);">
+              <span id="editQLastFramePreviewLabel" class="small-note" style="margin:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+              <button class="mini-btn del" id="editQClearLastFrameBtn" type="button" title="Remove last frame">×</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="editQRefSection" style="margin-top:10px;">
+        <label style="margin-top:0;">Reference Images — Characters / Location / Objects (Ref2VA, up to 9)</label>
+        <input id="editQRefPicker" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <button class="btn secondary" id="editQAddRefBtn" type="button" style="padding:7px 12px;font-size:12px;">+ Add Reference Image(s)</button>
+          <button class="btn secondary" id="editQClearRefBtn" type="button" style="padding:7px 12px;font-size:12px;">Clear All</button>
+        </div>
+        <div class="ref-list" id="editQRefList"></div>
+      </div>
+      <div id="editQLoraSection" style="display:none;margin-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;">
+          <label id="editQLoraLabel" style="margin:0;">LoRA Adapters</label>
+          <input id="editQLoraFilter" type="text" placeholder="Filter LoRAs..." style="width:160px;padding:4px 8px;font-size:12px;">
+        </div>
+        <div id="editQLoraList" style="display:flex;flex-direction:column;gap:6px;max-height:160px;overflow-y:auto;"></div>
+      </div>
+      <div id="editQPostUpscaleSection" class="row" style="margin-top:10px;">
+        <div>
+          <label for="editQPostUpscaleTarget">Post-Gen Upscale</label>
+          <select id="editQPostUpscaleTarget">
+            <option value="none">No Upscale</option>
+            <option value="720p">720p (1280&times;720)</option>
+            <option value="1080p">1080p (1920&times;1080)</option>
+            <option value="1440p">1440p (2560&times;1440)</option>
+          </select>
+        </div>
+        <div>
+          <label for="editQPostUpscaleMode">Upscaler Model</label>
+          <select id="editQPostUpscaleMode">
+            <option value="quality">Quality AI (Real-ESRGAN)</option>
+            <option value="fast">Fast AI (ESPCN)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+          </select>
+        </div>
       </div>
       <div style="margin-top:10px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
         <div class="small-note" style="margin:0 0 6px;font-weight:600;">Ref2VA Identity, Precision &amp; Face Detailer</div>
@@ -1039,17 +1156,25 @@ textarea { min-height: 104px; resize: vertical; }
             <input id="editQHfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0">
           </div>
           <div style="display:flex;align-items:flex-end;">
-            <label class="swap-check" style="margin:0 0 8px;"><input id="editQFaceRefine" type="checkbox"><span>512×512 Face Refine</span></label>
+            <label class="swap-check" style="margin:0 0 8px;"><input id="editQFaceRefine" type="checkbox"><span>Face RoI Refine</span></label>
           </div>
         </div>
-        <div class="row" style="margin-top:4px;">
+        <div class="row" style="margin-top:4px;grid-template-columns:1fr 1fr 1fr;">
+          <div>
+            <label for="editQFaceRefineSize">Face Refine Size</label>
+            <select id="editQFaceRefineSize">
+              <option value="256">256&times;256 (Fast)</option>
+              <option value="384" selected>384&times;384 (Balanced)</option>
+              <option value="512">512&times;512 (High)</option>
+            </select>
+          </div>
           <div>
             <label for="editQFaceRefineDenoise">Face Refine Denoise</label>
             <input id="editQFaceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
           </div>
           <div>
             <label for="editQFaceRefineSteps">Face Refine Steps</label>
-            <input id="editQFaceRefineSteps" type="number" min="2" max="32" step="1" value="8">
+            <input id="editQFaceRefineSteps" type="number" min="2" max="32" step="1" value="2">
           </div>
         </div>
       </div>
@@ -1083,6 +1208,47 @@ textarea { min-height: 104px; resize: vertical; }
     </div>
     <div class="detail-grid" id="detailMetaGrid"></div>
     <div class="actions" id="detailActions" style="margin-top:14px;flex-wrap:wrap;"></div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="upscaleDialogModal">
+  <div class="modal-card" style="max-width:440px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;font-size:16px;">Upscale Video</h3>
+      <button class="mini-btn" id="closeUpscaleDlgBtn" type="button">×</button>
+    </div>
+    <div id="upDlgSourceNote" class="small-note" style="margin:0 0 10px;"></div>
+    <label for="upDlgTarget" style="margin-top:0;">Target Resolution</label>
+    <select id="upDlgTarget">
+      <option value="720p">720p (HD)</option>
+      <option value="1080p" selected>1080p (Full HD)</option>
+      <option value="1440p">1440p (QHD)</option>
+      <option value="2160p">4K (2160p UHD)</option>
+    </select>
+    <label for="upDlgMode">AI Upscaler Model</label>
+    <select id="upDlgMode">
+      <option value="fast">Fast AI (ESPCN)</option>
+      <option value="quality" selected>Quality AI (Real-ESRGAN)</option>
+      <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
+      <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+    </select>
+    <div id="upDlgStepsWrap" style="display:none;">
+      <label for="upDlgSteps">Steps (SeedVR2 Diffusion Steps)</label>
+      <select id="upDlgSteps">
+        <option value="1" selected>1 step (Fast / Default)</option>
+        <option value="2">2 steps</option>
+        <option value="4">4 steps (Balanced)</option>
+        <option value="8">8 steps (High Quality)</option>
+        <option value="12">12 steps</option>
+        <option value="16">16 steps</option>
+        <option value="20">20 steps</option>
+        <option value="30">30 steps (Max)</option>
+      </select>
+    </div>
+    <div class="actions" style="margin-top:16px;">
+      <button class="btn secondary" id="cancelUpscaleDlgBtn" type="button">Cancel</button>
+      <button class="btn" id="confirmUpscaleDlgBtn" type="button">Queue Upscale</button>
+    </div>
   </div>
 </div>
 
@@ -2309,6 +2475,7 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
   const grid = $("detailMetaGrid");
   grid.innerHTML = "";
   const rows = [
+    ["Name / File", `${job.name || job.id}.${job.output_format || "mp4"}`],
     ["Resolution", job.size || "-"],
     ["Duration", `${job.seconds || "-"}s`],
     ["Time Taken", job.elapsed || "-"],
@@ -2333,26 +2500,57 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
   const acts = $("detailActions");
   acts.innerHTML = "";
   if (job.output_format === "mp4") {
-    for (const factor of [2, 3]) {
-      const upBtn = document.createElement("button");
-      upBtn.type = "button";
-      upBtn.className = "btn secondary";
-      upBtn.textContent = `Upscale ${factor}x`;
-      upBtn.onclick = () => {
-        enqueueVideoUpscaleFromResult(job, promptText, factor);
-        closeVideoDetailDialog();
-      };
-      acts.appendChild(upBtn);
-    }
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "btn secondary";
+    upBtn.textContent = "Upscale";
+    upBtn.onclick = () => {
+      closeVideoDetailDialog();
+      openUpscaleDialog(job, promptText);
+    };
+    acts.appendChild(upBtn);
   }
   const dl = document.createElement("a");
   dl.className = "btn";
   dl.style.cssText = "text-align:center;text-decoration:none;";
   dl.href = contentUrl;
-  dl.download = `${job.model || $("modelName").value.trim() || "video"}-${job.id}.${job.output_format || "mp4"}`;
+  const dlBase = (job.name || `${job.model || $("modelName").value.trim() || "video"}-${job.id}`).replace(/[^A-Za-z0-9_.-]+/g, "_");
+  dl.download = `${dlBase}.${job.output_format || "mp4"}`;
   dl.textContent = `Download ${String(job.output_format || "mp4").toUpperCase()}`;
   acts.appendChild(dl);
   if (resId) {
+    const renameWrap = document.createElement("div");
+    renameWrap.style.cssText = "display:flex;gap:6px;align-items:center;flex:1 1 220px;";
+    const renameInp = document.createElement("input");
+    renameInp.type = "text";
+    renameInp.value = job.name || "";
+    renameInp.placeholder = "Video name...";
+    renameInp.style.cssText = "margin:0;padding:6px 8px;font-size:12px;flex:1;";
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "btn secondary";
+    renameBtn.textContent = "Rename";
+    renameBtn.onclick = async () => {
+      const nextName = renameInp.value.trim();
+      if (!nextName) { renameInp.focus(); return; }
+      const resp = await fetch(`/api/results/${encodeURIComponent(resId)}/rename`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nextName }),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        alert(err.error || `HTTP ${resp.status}`);
+        return;
+      }
+      const data = await resp.json();
+      job.name = data.name || nextName;
+      dl.download = `${job.name}.${job.output_format || "mp4"}`;
+      await syncQueue();
+    };
+    renameWrap.append(renameInp, renameBtn);
+    acts.appendChild(renameWrap);
+
     const regenBtn = document.createElement("button");
     regenBtn.type = "button";
     regenBtn.className = "btn secondary";
@@ -2407,7 +2605,7 @@ function addVideoResult(job, promptText, preset, resId = "") {
   info.className = "video-tile-info";
   const p = document.createElement("div");
   p.className = "video-prompt";
-  p.textContent = promptText;
+  p.textContent = job.name ? `[${job.name}] ${promptText}` : promptText;
   const sub = document.createElement("div");
   sub.className = "video-sub";
   const elapsedPart = job.elapsed ? ` · took ${job.elapsed}` : "";
@@ -2418,18 +2616,16 @@ function addVideoResult(job, promptText, preset, resId = "") {
   actionsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex-shrink:0;";
 
   if (job.output_format === "mp4") {
-    for (const factor of [2, 3]) {
-      const upBtn = document.createElement("button");
-      upBtn.type = "button";
-      upBtn.className = "mini-btn";
-      upBtn.textContent = `${factor}x`;
-      upBtn.title = `Queue ${factor}x AI upscale`;
-      upBtn.onclick = (e) => {
-        e.stopPropagation();
-        enqueueVideoUpscaleFromResult(job, promptText, factor);
-      };
-      actionsWrap.appendChild(upBtn);
-    }
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "mini-btn";
+    upBtn.textContent = "Upscale";
+    upBtn.title = "Open upscale options dialog";
+    upBtn.onclick = (e) => {
+      e.stopPropagation();
+      openUpscaleDialog(job, promptText);
+    };
+    actionsWrap.appendChild(upBtn);
   }
 
   const dl = document.createElement("a");
@@ -2612,20 +2808,68 @@ function scheduleQueueSync() {
   }, hasActive ? 1000 : 2000);
 }
 
-async function enqueueVideoUpscaleFromResult(job, promptText, scale) {
-  const mode = $("upscaleMode") ? $("upscaleMode").value : "fast";
+let upscaleDialogCtx = null;
+
+function syncUpscaleDialogStepsVisibility() {
+  const m = $("upDlgMode").value;
+  const supportsSteps = m === "seedvr2-3b" || m === "seedvr2-7b";
+  $("upDlgStepsWrap").style.display = supportsSteps ? "block" : "none";
+}
+
+function openUpscaleDialog(job, promptText) {
+  upscaleDialogCtx = { job, promptText };
+  const label = job.name || job.id || "video";
+  $("upDlgSourceNote").textContent = `Source: ${label} (${job.size || "-"}, ${job.seconds || "-"}s)`;
+  const curMode = $("upscaleMode") ? $("upscaleMode").value : "quality";
+  if ([...$("upDlgMode").options].some((o) => o.value === curMode)) {
+    $("upDlgMode").value = curMode;
+  }
+  syncUpscaleDialogStepsVisibility();
+  $("upscaleDialogModal").style.display = "flex";
+}
+
+function closeUpscaleDialog() {
+  upscaleDialogCtx = null;
+  $("upscaleDialogModal").style.display = "none";
+}
+
+$("upDlgMode").onchange = syncUpscaleDialogStepsVisibility;
+$("closeUpscaleDlgBtn").onclick = closeUpscaleDialog;
+$("cancelUpscaleDlgBtn").onclick = closeUpscaleDialog;
+$("upscaleDialogModal").onclick = (e) => {
+  if (e.target === $("upscaleDialogModal")) closeUpscaleDialog();
+};
+$("confirmUpscaleDlgBtn").onclick = async () => {
+  if (!upscaleDialogCtx) return;
+  const ctx = upscaleDialogCtx;
+  const targetRes = $("upDlgTarget").value || "1080p";
+  const mode = $("upDlgMode").value || "quality";
+  const supportsSteps = mode === "seedvr2-3b" || mode === "seedvr2-7b";
+  const steps = supportsSteps ? (parseInt($("upDlgSteps").value, 10) || 1) : 0;
+  closeUpscaleDialog();
+  await enqueueVideoUpscaleFromResult(ctx.job, ctx.promptText, targetRes, mode, steps);
+};
+
+async function enqueueVideoUpscaleFromResult(job, promptText, targetRes, mode, steps) {
+  const normTarget = String(targetRes || "1080p").toLowerCase();
+  const scale = (normTarget === "1440p" || normTarget === "2160p" || normTarget === "4k") ? 3 : 2;
+  const labelRes = normTarget === "2160p" ? "4K" : normTarget;
+  const baseName = job.name ? `${job.name}_${labelRes}` : "";
   try {
     const resp = await fetch("/api/queue", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         tab: "upscale",
-        prompt: `[Upscale ${scale}x] ${promptText}`,
+        name: baseName,
+        prompt: `[Upscale ${labelRes}] ${promptText}`,
         upscale_source_job_id: job.upscale_task_id ? "" : job.id,
         upscale_source_task_id: job.upscale_task_id || "",
+        upscale_target: normTarget,
         upscale_scale: scale,
         upscale_mode: mode,
-        size: `${scale}x (${job.size})`,
+        upscale_steps: steps || 0,
+        size: `${labelRes} (from ${job.size})`,
         seconds: String(job.seconds || "-"),
       }),
     });
@@ -2665,20 +2909,23 @@ function renderQueue() {
 
     const main = document.createElement("div");
     main.className = "queue-main";
-    if (editable) {
-      main.title = "Tap to edit parameters";
-      main.onclick = () => openQueueEditDialog(item);
-    }
+    main.style.cursor = "pointer";
+    main.title = editable ? "Tap to edit parameters" : "Tap to view parameters (read-only while active)";
+    main.onclick = () => openQueueEditDialog(item);
 
     const head = document.createElement("div");
     head.className = "queue-head";
     const badge = document.createElement("span");
     badge.className = "queue-badge " + item.status;
     badge.textContent = item.status === "running" ? "Generating" : (item.status === "paused" ? "Paused" : (item.status === "failed" ? "Failed" : "Queued"));
+    const serialTag = document.createElement("span");
+    serialTag.className = "small-note";
+    serialTag.style.cssText = "font-family:monospace;font-weight:700;color:var(--text);";
+    serialTag.textContent = `#${item.name || item.id}`;
     const mode = document.createElement("span");
     mode.className = "small-note";
     mode.textContent = queueTabLabel(item.tab);
-    head.append(badge, mode);
+    head.append(badge, serialTag, mode);
 
     const p = document.createElement("div");
     p.className = "queue-prompt";
@@ -2690,8 +2937,12 @@ function renderQueue() {
     const stepReuse = Boolean(item.step_reuse ?? item.stepReuse);
     const upScale = item.upscale_scale ?? item.upscaleScale;
     const upMode = item.upscale_mode ?? item.upscaleMode;
+    const upTarget = item.upscale_target || "";
+    const upSteps = parseInt(item.upscale_steps || 0, 10) || 0;
+    const upTargetLabel = upTarget === "2160p" ? "4K (2160p)" : (upTarget || `${upScale}x`);
+    const upStepsLabel = (upMode === "seedvr2-3b" || upMode === "seedvr2-7b") && upSteps > 0 ? ` · ${upSteps}st` : "";
     sub.textContent = item.tab === "upscale"
-      ? `${upScale}x · ${upMode === "seedvr2-3b" ? "SeedVR2 3B" : (upMode === "seedvr2-7b" ? "SeedVR2 7B" : (upMode === "quality" ? "Quality AI" : "Fast AI"))} · ${item.size}`
+      ? `${upTargetLabel} · ${upMode === "seedvr2-3b" ? "SeedVR2 3B" : (upMode === "seedvr2-7b" ? "SeedVR2 7B" : (upMode === "quality" ? "Quality AI" : "Fast AI"))}${upStepsLabel} · ${item.size}`
       : `${item.size} · ${item.seconds}s · ${item.steps} steps${stepReuse ? " · reuse" : ""}`;
 
     main.append(head, p, sub);
@@ -2969,6 +3220,266 @@ if ($("uploadVideoLastFrameBtn") && $("firstFrameVideoUpload")) {
   });
 }
 
+let editModalReadOnly = false;
+let editFirstFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+let editLastFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+let editRefItems = [];
+
+function revokeEditModalObjectUrls() {
+  if (editFirstFrameState.isObjectUrl && editFirstFrameState.url) {
+    URL.revokeObjectURL(editFirstFrameState.url);
+  }
+  if (editLastFrameState.isObjectUrl && editLastFrameState.url) {
+    URL.revokeObjectURL(editLastFrameState.url);
+  }
+  for (const r of editRefItems) {
+    if (r.kind === "new" && r.url) URL.revokeObjectURL(r.url);
+  }
+}
+
+function renderEditFramePreview(which) {
+  const isFirst = which === "first";
+  const st = isFirst ? editFirstFrameState : editLastFrameState;
+  const wrap = $(isFirst ? "editQFirstFramePreviewWrap" : "editQLastFramePreviewWrap");
+  const img = $(isFirst ? "editQFirstFramePreview" : "editQLastFramePreview");
+  const lbl = $(isFirst ? "editQFirstFramePreviewLabel" : "editQLastFramePreviewLabel");
+  if (!wrap || !img || !lbl) return;
+  if (st.url) {
+    img.src = st.url;
+    lbl.textContent = st.name || (isFirst ? "first_frame" : "last_frame");
+    wrap.style.display = "flex";
+  } else {
+    img.removeAttribute("src");
+    lbl.textContent = "";
+    wrap.style.display = "none";
+  }
+}
+
+function renderEditRefList() {
+  const container = $("editQRefList");
+  if (!container) return;
+  container.innerHTML = "";
+  editRefItems.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "ref-item";
+    const img = document.createElement("img");
+    img.src = item.url;
+    const info = document.createElement("div");
+    info.className = "ref-info";
+    const tag = document.createElement("div");
+    tag.className = "ref-tag";
+    tag.textContent = `<Picture ${idx + 1}>`;
+    const name = document.createElement("div");
+    name.className = "ref-name";
+    name.textContent = item.name;
+    info.append(tag, name);
+
+    const btns = document.createElement("div");
+    btns.className = "ref-btns";
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "mini-btn";
+    up.textContent = "↑";
+    up.disabled = editModalReadOnly || idx === 0;
+    up.onclick = () => {
+      if (editModalReadOnly || idx === 0) return;
+      [editRefItems[idx - 1], editRefItems[idx]] = [editRefItems[idx], editRefItems[idx - 1]];
+      renderEditRefList();
+    };
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "mini-btn";
+    down.textContent = "↓";
+    down.disabled = editModalReadOnly || idx === editRefItems.length - 1;
+    down.onclick = () => {
+      if (editModalReadOnly || idx === editRefItems.length - 1) return;
+      [editRefItems[idx + 1], editRefItems[idx]] = [editRefItems[idx], editRefItems[idx + 1]];
+      renderEditRefList();
+    };
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "mini-btn del";
+    del.textContent = "×";
+    del.disabled = editModalReadOnly;
+    del.onclick = () => {
+      if (editModalReadOnly) return;
+      if (item.kind === "new" && item.url) URL.revokeObjectURL(item.url);
+      editRefItems.splice(idx, 1);
+      renderEditRefList();
+    };
+    btns.append(up, down, del);
+    row.append(img, info, btns);
+    container.appendChild(row);
+  });
+}
+
+function populateEditModalLoras(selected) {
+  const sec = $("editQLoraSection");
+  const wrap = $("editQLoraList");
+  if (!sec || !wrap) return;
+  wrap.innerHTML = "";
+  const srcRows = $("loraList") ? [...$("loraList").children] : [];
+  if (!srcRows.length && (!Array.isArray(selected) || !selected.length)) {
+    sec.style.display = "none";
+    return;
+  }
+  const byName = new Map();
+  if (Array.isArray(selected)) {
+    for (const s of selected) {
+      if (s && s.name) byName.set(String(s.name), Number(s.scale ?? 1.0));
+    }
+  }
+  const names = srcRows.length
+    ? srcRows.map((r) => r.dataset.loraName).filter(Boolean)
+    : [...byName.keys()];
+  if (!names.length) {
+    sec.style.display = "none";
+    return;
+  }
+  sec.style.display = "block";
+  if ($("editQLoraLabel")) $("editQLoraLabel").textContent = `LoRA Adapters (${names.length})`;
+  if ($("editQLoraFilter")) {
+    $("editQLoraFilter").value = "";
+    $("editQLoraFilter").oninput = () => {
+      const q = $("editQLoraFilter").value.trim().toLowerCase();
+      for (const row of wrap.children) {
+        const nm = (row.dataset.loraName || "").toLowerCase();
+        row.style.display = !q || nm.includes(q) ? "flex" : "none";
+      }
+    };
+  }
+  for (const name of names) {
+    const row = document.createElement("div");
+    row.dataset.loraName = name;
+    row.style.cssText = "display:flex;align-items:center;gap:8px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.style.width = "auto";
+    cb.dataset.loraName = name;
+    cb.checked = byName.has(name);
+    const lbl = document.createElement("span");
+    lbl.textContent = name;
+    lbl.style.cssText = "flex:1;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    const sc = document.createElement("input");
+    sc.type = "number";
+    sc.step = "0.05";
+    sc.min = "-10";
+    sc.max = "10";
+    sc.value = String(byName.has(name) ? byName.get(name) : 1.0);
+    sc.style.width = "72px";
+    row.append(cb, lbl, sc);
+    wrap.appendChild(row);
+  }
+}
+
+function readEditModalLoras() {
+  const sec = $("editQLoraSection");
+  const wrap = $("editQLoraList");
+  if (!sec || !wrap || sec.style.display === "none") return undefined;
+  const out = [];
+  for (const row of wrap.children) {
+    const cb = row.querySelector("input[type=checkbox]");
+    const sc = row.querySelector("input[type=number]");
+    if (cb && cb.checked) {
+      out.push({ name: cb.dataset.loraName, scale: parseFloat(sc.value) || 1.0 });
+    }
+  }
+  return out;
+}
+
+function setEditModalReadOnly(readOnly) {
+  editModalReadOnly = Boolean(readOnly);
+  const modal = $("queueEditModal");
+  if (!modal) return;
+  const controls = modal.querySelectorAll("input, select, textarea, button");
+  for (const el of controls) {
+    if (el.id === "closeQueueEditBtn" || el.id === "cancelQueueEditBtn") {
+      el.disabled = false;
+      continue;
+    }
+    el.disabled = editModalReadOnly;
+  }
+  if ($("saveQueueEditBtn")) {
+    $("saveQueueEditBtn").style.display = editModalReadOnly ? "none" : "inline-flex";
+  }
+  if ($("cancelQueueEditBtn")) {
+    $("cancelQueueEditBtn").textContent = editModalReadOnly ? "Close" : "Cancel";
+  }
+  renderEditRefList();
+}
+
+if ($("editQFirstFrame")) {
+  $("editQFirstFrame").addEventListener("change", () => {
+    const f = $("editQFirstFrame").files[0] || null;
+    if (!f) return;
+    if (editFirstFrameState.isObjectUrl && editFirstFrameState.url) URL.revokeObjectURL(editFirstFrameState.url);
+    editFirstFrameState = { file: f, url: URL.createObjectURL(f), name: f.name, removed: false, isObjectUrl: true };
+    if ($("editQChainPrevLastFrame")) $("editQChainPrevLastFrame").checked = false;
+    renderEditFramePreview("first");
+  });
+}
+if ($("editQClearFirstFrameBtn")) {
+  $("editQClearFirstFrameBtn").onclick = () => {
+    if (editModalReadOnly) return;
+    if (editFirstFrameState.isObjectUrl && editFirstFrameState.url) URL.revokeObjectURL(editFirstFrameState.url);
+    editFirstFrameState = { file: null, url: "", name: "", removed: true, isObjectUrl: false };
+    if ($("editQFirstFrame")) $("editQFirstFrame").value = "";
+    renderEditFramePreview("first");
+  };
+}
+if ($("editQChainPrevLastFrame")) {
+  $("editQChainPrevLastFrame").addEventListener("change", () => {
+    if ($("editQChainPrevLastFrame").checked && editFirstFrameState.url) {
+      if (editFirstFrameState.isObjectUrl && editFirstFrameState.url) URL.revokeObjectURL(editFirstFrameState.url);
+      editFirstFrameState = { file: null, url: "", name: "", removed: true, isObjectUrl: false };
+      if ($("editQFirstFrame")) $("editQFirstFrame").value = "";
+      renderEditFramePreview("first");
+    }
+  });
+}
+if ($("editQLastFrame")) {
+  $("editQLastFrame").addEventListener("change", () => {
+    const f = $("editQLastFrame").files[0] || null;
+    if (!f) return;
+    if (editLastFrameState.isObjectUrl && editLastFrameState.url) URL.revokeObjectURL(editLastFrameState.url);
+    editLastFrameState = { file: f, url: URL.createObjectURL(f), name: f.name, removed: false, isObjectUrl: true };
+    renderEditFramePreview("last");
+  });
+}
+if ($("editQClearLastFrameBtn")) {
+  $("editQClearLastFrameBtn").onclick = () => {
+    if (editModalReadOnly) return;
+    if (editLastFrameState.isObjectUrl && editLastFrameState.url) URL.revokeObjectURL(editLastFrameState.url);
+    editLastFrameState = { file: null, url: "", name: "", removed: true, isObjectUrl: false };
+    if ($("editQLastFrame")) $("editQLastFrame").value = "";
+    renderEditFramePreview("last");
+  };
+}
+if ($("editQAddRefBtn") && $("editQRefPicker")) {
+  $("editQAddRefBtn").onclick = () => {
+    if (!editModalReadOnly) $("editQRefPicker").click();
+  };
+  $("editQRefPicker").addEventListener("change", (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files) {
+      if (editRefItems.length >= 9) break;
+      editRefItems.push({ kind: "new", file, name: file.name, url: URL.createObjectURL(file) });
+    }
+    $("editQRefPicker").value = "";
+    renderEditRefList();
+  });
+}
+if ($("editQClearRefBtn")) {
+  $("editQClearRefBtn").onclick = () => {
+    if (editModalReadOnly) return;
+    for (const r of editRefItems) {
+      if (r.kind === "new" && r.url) URL.revokeObjectURL(r.url);
+    }
+    editRefItems = [];
+    renderEditRefList();
+  };
+}
+
 function populateGenModalFields(p) {
   $("editQPrompt").value = p.prompt || "";
   $("editQNegativePrompt").value = p.negative_prompt || "";
@@ -2981,24 +3492,35 @@ function populateGenModalFields(p) {
   $("editQCfgScale").value = String(p.cfg_scale || 1.0);
   $("editQActiveBlocks").value = String(p.active_blocks || 50);
   $("editQModel").value = p.model || "minimax-h3";
+  if ($("editQAutoStoryboard")) $("editQAutoStoryboard").checked = p.auto_storyboard !== undefined ? Boolean(p.auto_storyboard) : true;
   $("editQStepReuse").checked = Boolean(p.step_reuse);
   $("editQMatchAspect").checked = Boolean(p.match_aspect);
+  if ($("editQChainPrevLastFrame")) $("editQChainPrevLastFrame").checked = Boolean(p.chain_last_frame);
+  if ($("editQPostUpscaleTarget")) $("editQPostUpscaleTarget").value = p.post_upscale_target || "none";
+  if ($("editQPostUpscaleMode")) $("editQPostUpscaleMode").value = p.post_upscale_mode || "quality";
   $("editQVaeFp32").checked = Boolean(p.vae_fp32);
   $("editQRefTokenUpscale").checked = p.ref_token_upscale !== undefined ? Boolean(p.ref_token_upscale) : true;
   $("editQNoTeacache").checked = Boolean(p.disable_teacache);
   $("editQDenseAttention").checked = Boolean(p.dense_attention);
   $("editQHfDetailBoost").value = String(p.hf_detail_boost !== undefined ? p.hf_detail_boost : 0);
   $("editQFaceRefine").checked = Boolean(p.face_refine);
+  $("editQFaceRefineSize").value = String(p.face_refine_size !== undefined && p.face_refine_size !== null ? p.face_refine_size : 384);
   $("editQFaceRefineDenoise").value = String(p.face_refine_denoise !== undefined ? p.face_refine_denoise : 0.35);
-  $("editQFaceRefineSteps").value = String(p.face_refine_steps !== undefined ? p.face_refine_steps : 4);
+  $("editQFaceRefineSteps").value = String(p.face_refine_steps !== undefined ? p.face_refine_steps : 2);
+  $("editQSegmentSeconds").value = p.segment_seconds !== undefined && p.segment_seconds !== null ? String(p.segment_seconds) : "";
+  $("editQOverlapLatents").value = p.overlap_latents !== undefined && p.overlap_latents !== null ? String(p.overlap_latents) : "";
+  populateEditModalLoras(p.loras);
 }
 
 function openQueueEditDialog(item) {
+  revokeEditModalObjectUrls();
   editingQueueId = item.id;
   regeneratingResultId = null;
-  $("queueEditModalTitle").textContent = "Edit Queued Job";
+  const readOnly = item.status !== "queued" && item.status !== "failed";
+  $("queueEditModalTitle").textContent = readOnly ? "Active Job (Read-Only)" : "Edit Queued Job";
   $("saveQueueEditBtn").textContent = "Save Changes";
   $("regenExtraOptions").style.display = "none";
+  $("editQName").value = item.name || item.id || "";
   const isUpscale = item.tab === "upscale";
   $("editQUpscaleFields").style.display = isUpscale ? "block" : "none";
   $("editQGenFields").style.display = isUpscale ? "none" : "block";
@@ -3007,19 +3529,46 @@ function openQueueEditDialog(item) {
     $("editQUpscaleMode").value = item.upscale_mode || "fast";
   } else {
     populateGenModalFields(item);
+    if ($("editQKeyframeSection")) $("editQKeyframeSection").style.display = "block";
+    if ($("editQRefSection")) $("editQRefSection").style.display = "block";
+    if ($("editQFirstFrame")) $("editQFirstFrame").value = "";
+    if ($("editQLastFrame")) $("editQLastFrame").value = "";
+    const attached = Array.isArray(item.attached_files) ? item.attached_files : [];
+    const ff = attached.find((f) => f.field === "first_frame");
+    const lf = attached.find((f) => f.field === "last_frame");
+    editFirstFrameState = ff
+      ? { file: null, url: ff.url, name: ff.name, removed: false, isObjectUrl: false }
+      : { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+    editLastFrameState = lf
+      ? { file: null, url: lf.url, name: lf.name, removed: false, isObjectUrl: false }
+      : { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+    editRefItems = attached
+      .filter((f) => String(f.field || "").startsWith("reference_") && f.field !== "reference_video_0")
+      .map((f) => ({ kind: "existing", field: f.field, name: f.name, url: f.url }));
+    renderEditFramePreview("first");
+    renderEditFramePreview("last");
+    renderEditRefList();
   }
+  setEditModalReadOnly(readOnly);
   $("queueEditModal").style.display = "flex";
 }
 
 function openRegenerateDialog(resId) {
   const res = resultsById[resId];
   if (!res) return;
+  revokeEditModalObjectUrls();
   editingQueueId = null;
   regeneratingResultId = resId;
   $("queueEditModalTitle").textContent = "Regenerate Video (Edit Parameters)";
   $("saveQueueEditBtn").textContent = "Add Regeneration to Queue";
+  $("editQName").value = "";
   $("editQUpscaleFields").style.display = "none";
   $("editQGenFields").style.display = "block";
+  if ($("editQKeyframeSection")) $("editQKeyframeSection").style.display = "none";
+  if ($("editQRefSection")) $("editQRefSection").style.display = "none";
+  editFirstFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+  editLastFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+  editRefItems = [];
   const job = res.job || {};
   const fallback = {
     prompt: res.prompt || "",
@@ -3045,12 +3594,18 @@ function openRegenerateDialog(resId) {
   const isMp4 = job.output_format === "mp4";
   $("editQUseResLastFrameWrap").style.display = isMp4 ? "flex" : "none";
   $("editQUseResLastFrame").checked = false;
+  setEditModalReadOnly(false);
   $("queueEditModal").style.display = "flex";
 }
 
 function closeQueueEditDialog() {
+  revokeEditModalObjectUrls();
   editingQueueId = null;
   regeneratingResultId = null;
+  editFirstFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+  editLastFrameState = { file: null, url: "", name: "", removed: false, isObjectUrl: false };
+  editRefItems = [];
+  setEditModalReadOnly(false);
   $("queueEditModal").style.display = "none";
 }
 
@@ -3061,7 +3616,8 @@ $("queueEditModal").onclick = (e) => {
 };
 
 function readGenModalPayload() {
-  return {
+  const payload = {
+    name: $("editQName").value.trim(),
     prompt: $("editQPrompt").value.trim(),
     negative_prompt: $("editQNegativePrompt").value.trim(),
     size: $("editQSize").value,
@@ -3071,20 +3627,36 @@ function readGenModalPayload() {
     cfg_scale: Math.min(20, Math.max(1, parseFloat($("editQCfgScale").value) || 1.0)),
     active_blocks: Math.min(50, Math.max(3, parseInt($("editQActiveBlocks").value, 10) || 50)),
     model: $("editQModel").value.trim() || "minimax-h3",
+    auto_storyboard: $("editQAutoStoryboard") ? $("editQAutoStoryboard").checked : true,
     step_reuse: $("editQStepReuse").checked,
     match_aspect: $("editQMatchAspect").checked,
+    chain_last_frame: $("editQChainPrevLastFrame") ? $("editQChainPrevLastFrame").checked : false,
+    post_upscale_target: $("editQPostUpscaleTarget") ? $("editQPostUpscaleTarget").value : "none",
+    post_upscale_mode: $("editQPostUpscaleMode") ? $("editQPostUpscaleMode").value : "quality",
     vae_fp32: $("editQVaeFp32").checked,
     ref_token_upscale: $("editQRefTokenUpscale").checked,
     disable_teacache: $("editQNoTeacache").checked,
     dense_attention: $("editQDenseAttention").checked,
     hf_detail_boost: Math.min(2.0, Math.max(0.0, parseFloat($("editQHfDetailBoost").value) || 0)),
     face_refine: $("editQFaceRefine").checked,
+    face_refine_size: parseInt($("editQFaceRefineSize").value, 10) || 384,
     face_refine_denoise: Math.min(0.95, Math.max(0.05, parseFloat($("editQFaceRefineDenoise").value) || 0.35)),
-    face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFaceRefineSteps").value, 10) || 4)),
+    face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFaceRefineSteps").value, 10) || 2)),
+    segment_seconds: $("editQSegmentSeconds").value.trim() ? Math.min(14.375, Math.max(1, parseFloat($("editQSegmentSeconds").value) || 5)) : null,
+    overlap_latents: (() => {
+      const raw = $("editQOverlapLatents").value.trim();
+      if (!raw) return null;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) ? Math.min(22, Math.max(0, n)) : null;
+    })(),
   };
+  const loras = readEditModalLoras();
+  if (loras !== undefined) payload.loras = loras;
+  return payload;
 }
 
 $("saveQueueEditBtn").onclick = async () => {
+  if (editModalReadOnly) return;
   if (regeneratingResultId) {
     const payload = readGenModalPayload();
     if (!payload.prompt) {
@@ -3118,6 +3690,7 @@ $("saveQueueEditBtn").onclick = async () => {
   if (!item) { closeQueueEditDialog(); return; }
   const payload = item.tab === "upscale"
     ? {
+        name: $("editQName").value.trim(),
         upscale_scale: parseInt($("editQUpscaleScale").value, 10) || 2,
         upscale_mode: $("editQUpscaleMode").value || "fast",
       }
@@ -3127,11 +3700,49 @@ $("saveQueueEditBtn").onclick = async () => {
     return;
   }
   try {
-    const resp = await fetch(`/api/queue/${encodeURIComponent(editingQueueId)}/update`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    let resp;
+    if (item.tab !== "upscale") {
+      if (editFirstFrameState.removed && !editFirstFrameState.file) payload.remove_first_frame = true;
+      if (editLastFrameState.removed && !editLastFrameState.file) payload.remove_last_frame = true;
+      const newRefs = [];
+      const refOrder = [];
+      for (const r of editRefItems) {
+        if (r.kind === "existing") {
+          refOrder.push(`existing:${r.field}`);
+        } else if (r.kind === "new" && r.file) {
+          refOrder.push(`new:${newRefs.length}`);
+          newRefs.push(r.file);
+        }
+      }
+      if (refOrder.length === 0) {
+        payload.clear_references = true;
+      } else {
+        payload.reference_order = refOrder;
+      }
+      if (editFirstFrameState.file || editLastFrameState.file || newRefs.length > 0) {
+        const form = new FormData();
+        form.append("payload", JSON.stringify(payload));
+        if (editFirstFrameState.file) form.append("first_frame", editFirstFrameState.file);
+        if (editLastFrameState.file) form.append("last_frame", editLastFrameState.file);
+        newRefs.forEach((f, idx) => form.append(`reference_${idx}`, f));
+        resp = await fetch(`/api/queue/${encodeURIComponent(editingQueueId)}/update`, {
+          method: "POST",
+          body: form,
+        });
+      } else {
+        resp = await fetch(`/api/queue/${encodeURIComponent(editingQueueId)}/update`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
+    } else {
+      resp = await fetch(`/api/queue/${encodeURIComponent(editingQueueId)}/update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${resp.status}`);
@@ -3254,8 +3865,9 @@ $("runBtn").onclick = async () => {
   const denseAttention = $("denseAttention") ? $("denseAttention").checked : false;
   const hfDetailBoost = Math.min(2.0, Math.max(0.0, parseFloat($("hfDetailBoost") ? $("hfDetailBoost").value : "0") || 0));
   const faceRefine = $("faceRefine") ? $("faceRefine").checked : false;
+  const faceRefineSize = parseInt($("faceRefineSize") ? $("faceRefineSize").value : "384", 10) || 384;
   const faceRefineDenoise = Math.min(0.95, Math.max(0.05, parseFloat($("faceRefineDenoise") ? $("faceRefineDenoise").value : "0.35") || 0.35));
-  const faceRefineSteps = Math.min(32, Math.max(2, parseInt($("faceRefineSteps") ? $("faceRefineSteps").value : "8", 10) || 8));
+  const faceRefineSteps = Math.min(32, Math.max(2, parseInt($("faceRefineSteps") ? $("faceRefineSteps").value : "2", 10) || 2));
 
   const gufoOpts = {
     preset,
@@ -3272,6 +3884,21 @@ $("runBtn").onclick = async () => {
     gufoOpts.face_refine = true;
     gufoOpts.face_refine_denoise = faceRefineDenoise;
     gufoOpts.face_refine_steps = faceRefineSteps;
+    gufoOpts.face_refine_size = faceRefineSize;
+  }
+  const segSecRaw = ($("segmentSeconds") ? $("segmentSeconds").value.trim() : "");
+  if (segSecRaw) {
+    const segSec = parseFloat(segSecRaw);
+    if (Number.isFinite(segSec) && segSec >= 1 && segSec <= 14.375) {
+      gufoOpts.segment_seconds = segSec;
+    }
+  }
+  const ovLatRaw = ($("overlapLatents") ? $("overlapLatents").value.trim() : "");
+  if (ovLatRaw) {
+    const ovLat = parseInt(ovLatRaw, 10);
+    if (Number.isFinite(ovLat) && ovLat >= 0 && ovLat <= 22) {
+      gufoOpts.overlap_latents = ovLat;
+    }
   }
   if (cfgScale > 1.0) gufoOpts.cfg_scale = cfgScale;
   if (activeBlocks < 50 && !(stepReuse && activeBlocks === 45)) {
@@ -3284,6 +3911,7 @@ $("runBtn").onclick = async () => {
   if (seedStr) gufoOpts.seed = parseInt(seedStr, 10);
 
   const chainLastFrame = Boolean(activeTab === "gen" && !firstFile && $("chainPrevLastFrame") && $("chainPrevLastFrame").checked);
+  const autoStoryboard = Boolean($("autoStoryboard") ? $("autoStoryboard").checked : true);
   const postUpscaleTarget = $("genUpscaleTarget") ? $("genUpscaleTarget").value : "none";
   const postUpscaleMode = $("genUpscaleMode") ? $("genUpscaleMode").value : "quality";
   const loras = selectedLoras();
@@ -3300,6 +3928,7 @@ $("runBtn").onclick = async () => {
       form.append("steps", String(steps));
       form.append("step_reuse", stepReuse ? "1" : "0");
       form.append("gufo", JSON.stringify(gufoOpts));
+      form.append("auto_storyboard", autoStoryboard ? "1" : "0");
       if (chainLastFrame) form.append("chain_last_frame", "1");
       if (postUpscaleTarget && postUpscaleTarget !== "none") {
         form.append("post_upscale_target", postUpscaleTarget);
@@ -3320,6 +3949,7 @@ $("runBtn").onclick = async () => {
         seconds: parseFloat(seconds),
         steps,
         step_reuse: stepReuse,
+        auto_storyboard: autoStoryboard,
         gufo: gufoOpts,
       };
       if (chainLastFrame) payload.chain_last_frame = true;
@@ -4563,6 +5193,34 @@ def _results_files_dir() -> str:
     return os.path.join(os.path.dirname(_state_file_path()), "video_webui_result_files")
 
 
+def _sanitize_video_name(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[\\/]+", "_", str(raw or "").strip())
+    cleaned = re.sub(r"\.mp4$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[^A-Za-z0-9 _.-]+", "_", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip(" ._")
+    if not cleaned:
+        fb = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(fallback or "video")).strip(" ._")
+        return fb or "video"
+    return cleaned[:120]
+
+
+def _unique_mp4_path(directory: str, base_name: str, current_path: str = "") -> str:
+    safe_base = _sanitize_video_name(base_name, "video")
+    cand = os.path.join(directory, f"{safe_base}.mp4")
+    if current_path and os.path.abspath(cand) == os.path.abspath(current_path):
+        return cand
+    if not os.path.exists(cand):
+        return cand
+    idx = 2
+    while True:
+        alt = os.path.join(directory, f"{safe_base}_{idx}.mp4")
+        if current_path and os.path.abspath(alt) == os.path.abspath(current_path):
+            return alt
+        if not os.path.exists(alt):
+            return alt
+        idx += 1
+
+
 def _cleanup_result_artifacts(res: dict) -> None:
     cp = str(res.get("cached_path", "") or "")
     if cp and os.path.isfile(cp):
@@ -4684,7 +5342,7 @@ def _extract_last_frame_png(video_path: str) -> bytes:
     raise RuntimeError(f"Failed to extract last frame: {cv2_err or 'neither cv2 nor ffmpeg could decode video.'}")
 
 
-def _attach_first_frame_bytes_to_item(item: dict, png_bytes: bytes, filename: str = "chained_first_frame.png") -> None:
+def _ensure_item_temp_dir(item: dict) -> str:
     temp_dir = item.get("temp_dir") or ""
     if not temp_dir:
         os.makedirs(_queue_files_dir(), exist_ok=True)
@@ -4693,29 +5351,40 @@ def _attach_first_frame_bytes_to_item(item: dict, png_bytes: bytes, filename: st
         item["temp_dir"] = temp_dir
     else:
         os.makedirs(temp_dir, exist_ok=True)
+    return temp_dir
+
+
+def _ensure_item_multipart(item: dict) -> None:
+    if item.get("payload_type") == "multipart":
+        return
+    jp = dict(item.get("json_payload") or {})
+    fields: dict[str, str] = {
+        "model": str(jp.get("model", "minimax-h3") or "minimax-h3"),
+        "prompt": str(jp.get("prompt", item.get("prompt", "")) or item.get("prompt", "")),
+        "size": str(jp.get("size", item.get("size", "1024x576")) or item.get("size", "1024x576")),
+        "seconds": str(jp.get("seconds", item.get("seconds", "5")) or item.get("seconds", "5")),
+        "gufo": json.dumps(jp.get("gufo") or {}),
+    }
+    if jp.get("negative_prompt"):
+        fields["negative_prompt"] = str(jp["negative_prompt"])
+    if "loras" in jp:
+        fields["loras"] = json.dumps(jp["loras"])
+    item["payload_type"] = "multipart"
+    item["form_fields"] = fields
+    item["json_payload"] = {}
+    if not isinstance(item.get("files"), list):
+        item["files"] = []
+
+
+def _attach_first_frame_bytes_to_item(item: dict, png_bytes: bytes, filename: str = "chained_first_frame.png") -> None:
+    temp_dir = _ensure_item_temp_dir(item)
 
     safe_fn = os.path.basename(filename) or "chained_first_frame.png"
     dest_path = os.path.join(temp_dir, f"ff_{safe_fn}")
     with open(dest_path, "wb") as f:
         f.write(png_bytes)
 
-    if item.get("payload_type") != "multipart":
-        jp = dict(item.get("json_payload") or {})
-        fields: dict[str, str] = {
-            "model": str(jp.get("model", "minimax-h3") or "minimax-h3"),
-            "prompt": str(jp.get("prompt", item.get("prompt", "")) or item.get("prompt", "")),
-            "size": str(jp.get("size", item.get("size", "1024x576")) or item.get("size", "1024x576")),
-            "seconds": str(jp.get("seconds", item.get("seconds", "5")) or item.get("seconds", "5")),
-            "gufo": json.dumps(jp.get("gufo") or {}),
-        }
-        if jp.get("negative_prompt"):
-            fields["negative_prompt"] = str(jp["negative_prompt"])
-        if "loras" in jp:
-            fields["loras"] = json.dumps(jp["loras"])
-        item["payload_type"] = "multipart"
-        item["form_fields"] = fields
-        item["json_payload"] = {}
-        item["files"] = []
+    _ensure_item_multipart(item)
 
     kept_files = [tuple(f) for f in (item.get("files") or []) if f[0] != "first_frame"]
     kept_files.append(("first_frame", safe_fn, dest_path))
@@ -4884,8 +5553,21 @@ def _public_queue_item(item: dict) -> dict:
         jp = item.get("json_payload") or {}
         model = jp.get("model", "minimax-h3")
         neg = jp.get("negative_prompt", "")
+    attached_files = []
+    q_id_enc = urllib.parse.quote(str(item["id"]), safe="")
+    for idx, entry in enumerate(item.get("files") or []):
+        if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+            field, name, path = str(entry[0]), str(entry[1]), str(entry[2])
+            if path and os.path.isfile(path):
+                attached_files.append({
+                    "index": idx,
+                    "field": field,
+                    "name": name,
+                    "url": f"/api/queue/{q_id_enc}/files/{idx}",
+                })
     return {
         "id": item["id"],
+        "name": str(item.get("name") or item["id"]),
         "tab": item["tab"],
         "prompt": item["prompt"],
         "negative_prompt": neg,
@@ -4905,13 +5587,21 @@ def _public_queue_item(item: dict) -> dict:
         "hf_detail_boost": float(gufo_opts.get("hf_detail_boost", 0.0) or 0.0),
         "face_refine": bool(gufo_opts.get("face_refine", False)),
         "face_refine_denoise": float(gufo_opts.get("face_refine_denoise", 0.35) or 0.35),
-        "face_refine_steps": int(gufo_opts.get("face_refine_steps", 4) or 4),
+        "face_refine_steps": int(gufo_opts.get("face_refine_steps", 2) or 2),
+        "face_refine_size": int(gufo_opts.get("face_refine_size", 384) or 384),
+        "segment_seconds": gufo_opts.get("segment_seconds"),
+        "overlap_latents": gufo_opts.get("overlap_latents"),
+        "auto_storyboard": bool(item.get("auto_storyboard", True)),
         "chain_last_frame": bool(item.get("chain_last_frame", False)),
         "chain_after_queue_id": str(item.get("chain_after_queue_id", "") or ""),
         "post_upscale_target": str(item.get("post_upscale_target", "none") or "none"),
         "post_upscale_mode": str(item.get("post_upscale_mode", "quality") or "quality"),
+        "loras": _extract_item_loras(item),
+        "attached_files": attached_files,
+        "upscale_target": str(item.get("upscale_target", "") or ""),
         "upscale_scale": item.get("upscale_scale", 2),
         "upscale_mode": item.get("upscale_mode", "fast"),
+        "upscale_steps": int(item.get("upscale_steps", 0) or 0),
         "status": item["status"],
         "progress": item.get("progress", 0),
         "status_text": item.get("status_text", ""),
@@ -4956,6 +5646,9 @@ def _build_result_params(item: dict) -> dict:
         "face_refine": pub["face_refine"],
         "face_refine_denoise": pub["face_refine_denoise"],
         "face_refine_steps": pub["face_refine_steps"],
+        "face_refine_size": pub["face_refine_size"],
+        "segment_seconds": pub["segment_seconds"],
+        "overlap_latents": pub["overlap_latents"],
         "post_upscale_target": pub["post_upscale_target"],
         "post_upscale_mode": pub["post_upscale_mode"],
     }
@@ -4992,7 +5685,13 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
     hf_detail_boost = min(2.0, max(0.0, float(updates.get("hf_detail_boost", base_gufo.get("hf_detail_boost", 0.0)) or 0.0)))
     face_refine = bool(updates.get("face_refine", base_gufo.get("face_refine", False)))
     face_refine_denoise = min(0.95, max(0.05, float(updates.get("face_refine_denoise", base_gufo.get("face_refine_denoise", 0.35)) or 0.35)))
-    face_refine_steps = min(32, max(2, int(updates.get("face_refine_steps", base_gufo.get("face_refine_steps", 4)) or 4)))
+    face_refine_steps = min(32, max(2, int(updates.get("face_refine_steps", base_gufo.get("face_refine_steps", 2)) or 2)))
+    raw_face_refine_size = int(updates.get("face_refine_size", base_gufo.get("face_refine_size", 384)) or 384)
+    face_refine_size = min(1024, max(128, ((raw_face_refine_size + 16) // 32) * 32))
+    raw_seg_sec = updates.get("segment_seconds", base_gufo.get("segment_seconds"))
+    segment_seconds = min(14.375, max(1.0, float(raw_seg_sec))) if raw_seg_sec not in (None, "") else None
+    raw_ov_lat = updates.get("overlap_latents", base_gufo.get("overlap_latents"))
+    overlap_latents = min(22, max(0, int(raw_ov_lat))) if raw_ov_lat not in (None, "") else None
 
     is_dev = size == "256x256"
     is_ltx = model.lower().startswith("ltx")
@@ -5020,10 +5719,20 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
         gufo_opts["face_refine"] = True
         gufo_opts["face_refine_denoise"] = face_refine_denoise
         gufo_opts["face_refine_steps"] = face_refine_steps
+        gufo_opts["face_refine_size"] = face_refine_size
     else:
         gufo_opts.pop("face_refine", None)
         gufo_opts.pop("face_refine_denoise", None)
         gufo_opts.pop("face_refine_steps", None)
+        gufo_opts.pop("face_refine_size", None)
+    if segment_seconds is not None:
+        gufo_opts["segment_seconds"] = segment_seconds
+    else:
+        gufo_opts.pop("segment_seconds", None)
+    if overlap_latents is not None:
+        gufo_opts["overlap_latents"] = overlap_latents
+    else:
+        gufo_opts.pop("overlap_latents", None)
     if cfg_scale > 1.0:
         gufo_opts["cfg_scale"] = cfg_scale
     else:
@@ -5098,15 +5807,28 @@ def _apply_gen_params_to_item(item: dict, normalized: dict) -> None:
             jp.pop("negative_prompt", None)
 
 
-def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
+def _update_queue_item(
+    item_id: str,
+    updates: dict,
+    uploaded_files: list[tuple[str, str, str]] | None = None,
+    upload_temp_dir: str = "",
+) -> tuple[bool, str]:
     with _SHARED_QUEUE_LOCK:
         item = next((q for q in _SHARED_QUEUE if q["id"] == item_id), None)
         if not item:
+            if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                shutil.rmtree(upload_temp_dir, ignore_errors=True)
             return False, "Queue item not found."
         if item["status"] not in ("queued", "failed"):
+            if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                shutil.rmtree(upload_temp_dir, ignore_errors=True)
             return False, "Cannot edit an active job."
 
         if item["tab"] == "upscale":
+            if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                shutil.rmtree(upload_temp_dir, ignore_errors=True)
+            if "name" in updates:
+                item["name"] = _sanitize_video_name(str(updates.get("name", "") or ""), str(item.get("name") or item["id"]))
             scale = int(updates.get("upscale_scale", item.get("upscale_scale", 2)) or 2)
             if scale not in (2, 3):
                 scale = 2
@@ -5115,6 +5837,14 @@ def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
                 mode = "fast"
             item["upscale_scale"] = scale
             item["upscale_mode"] = mode
+            if "upscale_target" in updates:
+                ut = str(updates.get("upscale_target", "") or "").strip().lower()
+                if ut == "4k":
+                    ut = "2160p"
+                item["upscale_target"] = ut if ut in ("720p", "1080p", "1440p", "2160p") else ""
+            if "upscale_steps" in updates:
+                us = int(updates.get("upscale_steps", 0) or 0)
+                item["upscale_steps"] = max(0, min(50, us)) if mode in ("seedvr2-3b", "seedvr2-7b") else 0
             item["steps"] = (
                 "SeedVR2 3B" if mode == "seedvr2-3b" else (
                     "SeedVR2 7B" if mode == "seedvr2-7b" else (
@@ -5129,8 +5859,149 @@ def _update_queue_item(item_id: str, updates: dict) -> tuple[bool, str]:
         pub = _public_queue_item(item)
         ok, err, normalized = _normalize_gen_params(updates, _extract_gufo_opts(item), pub)
         if not ok:
+            if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                shutil.rmtree(upload_temp_dir, ignore_errors=True)
             return False, err
         _apply_gen_params_to_item(item, normalized)
+        if "name" in updates:
+            item["name"] = _sanitize_video_name(str(updates.get("name", "") or ""), str(item.get("name") or item["id"]))
+        if "auto_storyboard" in updates:
+            item["auto_storyboard"] = bool(updates.get("auto_storyboard"))
+        if "post_upscale_target" in updates:
+            put = str(updates.get("post_upscale_target", "none") or "none").strip().lower()
+            item["post_upscale_target"] = put if put in ("none", "720p", "1080p", "1440p") else "none"
+        if "post_upscale_mode" in updates:
+            pum = str(updates.get("post_upscale_mode", "quality") or "quality").strip().lower()
+            item["post_upscale_mode"] = pum if pum in ("fast", "quality", "seedvr2-3b", "seedvr2-7b") else "quality"
+        if "loras" in updates:
+            loras_val = updates.get("loras")
+            if item.get("payload_type") == "multipart":
+                fields = item.setdefault("form_fields", {})
+                if loras_val is None:
+                    fields.pop("loras", None)
+                else:
+                    fields["loras"] = json.dumps(loras_val)
+            else:
+                jp = item.setdefault("json_payload", {})
+                if loras_val is None:
+                    jp.pop("loras", None)
+                else:
+                    jp["loras"] = loras_val
+
+        # File updates: first_frame, last_frame, reference_*
+        uploads = list(uploaded_files or [])
+        has_file_ops = bool(
+            uploads
+            or updates.get("remove_first_frame")
+            or updates.get("remove_last_frame")
+            or updates.get("clear_references")
+            or "reference_order" in updates
+        )
+        if has_file_ops:
+            existing_files = [tuple(f) for f in (item.get("files") or []) if isinstance(f, (list, tuple)) and len(f) >= 3]
+            first_entry = next((f for f in existing_files if f[0] == "first_frame"), None)
+            last_entry = next((f for f in existing_files if f[0] == "last_frame"), None)
+            other_entries = [f for f in existing_files if f[0] not in ("first_frame", "last_frame") and not str(f[0]).startswith("reference_")]
+            existing_refs = [f for f in existing_files if str(f[0]).startswith("reference_") and str(f[0]) != "reference_video_0"]
+            # Also preserve reference_video_0 if present in other_entries
+            other_entries = [f for f in existing_files if f[0] not in ("first_frame", "last_frame") and (str(f[0]) == "reference_video_0" or not str(f[0]).startswith("reference_"))]
+
+            new_first = next((u for u in uploads if u[0] == "first_frame"), None)
+            new_last = next((u for u in uploads if u[0] == "last_frame"), None)
+            new_refs = [u for u in uploads if str(u[0]).startswith("reference_") and str(u[0]) != "reference_video_0"]
+
+            dest_dir = _ensure_item_temp_dir(item)
+
+            def _adopt(entry: tuple[str, str, str], prefix: str) -> tuple[str, str, str]:
+                fld, orig_name, src_path = str(entry[0]), str(entry[1]), str(entry[2])
+                safe_fn = os.path.basename(orig_name) or f"{fld}.bin"
+                dest_path = os.path.join(dest_dir, f"{prefix}_{uuid.uuid4().hex[:6]}_{safe_fn}")
+                if os.path.abspath(src_path) != os.path.abspath(dest_path):
+                    shutil.move(src_path, dest_path)
+                return (fld, safe_fn, dest_path)
+
+            if new_first is not None:
+                first_entry = _adopt(new_first, "ff")
+            elif updates.get("remove_first_frame"):
+                first_entry = None
+
+            if new_last is not None:
+                last_entry = _adopt(new_last, "lf")
+            elif updates.get("remove_last_frame"):
+                last_entry = None
+
+            final_refs: list[tuple[str, str, str]] = []
+            if updates.get("clear_references"):
+                final_refs = []
+            elif "reference_order" in updates and isinstance(updates.get("reference_order"), list):
+                existing_by_idx = {str(idx): f for idx, f in enumerate(existing_files)}
+                existing_by_field = {str(f[0]): f for f in existing_refs}
+                for tok in updates["reference_order"]:
+                    if len(final_refs) >= 9:
+                        break
+                    s = str(tok or "")
+                    if s.startswith("existing:"):
+                        key = s[len("existing:"):]
+                        cand = existing_by_idx.get(key) or existing_by_field.get(key)
+                        if cand and str(cand[0]).startswith("reference_") and str(cand[0]) != "reference_video_0":
+                            final_refs.append(cand)
+                    elif s.startswith("new:"):
+                        try:
+                            nidx = int(s[len("new:"):])
+                            if 0 <= nidx < len(new_refs):
+                                final_refs.append(_adopt(new_refs[nidx], "ref"))
+                        except ValueError:
+                            pass
+                    elif s in existing_by_field:
+                        final_refs.append(existing_by_field[s])
+            else:
+                final_refs = list(existing_refs)
+                for nr in new_refs:
+                    if len(final_refs) >= 9:
+                        break
+                    final_refs.append(_adopt(nr, "ref"))
+
+            rebuilt: list[tuple[str, str, str]] = []
+            if first_entry is not None:
+                rebuilt.append(("first_frame", first_entry[1], first_entry[2]))
+            if last_entry is not None:
+                rebuilt.append(("last_frame", last_entry[1], last_entry[2]))
+            rebuilt.extend(other_entries)
+            for r_idx, ref_entry in enumerate(final_refs[:9]):
+                rebuilt.append((f"reference_{r_idx}", ref_entry[1], ref_entry[2]))
+
+            kept_paths = {os.path.abspath(str(f[2])) for f in rebuilt if f[2]}
+            for old_f in existing_files:
+                old_p = str(old_f[2])
+                if old_p and os.path.abspath(old_p) not in kept_paths and os.path.isfile(old_p):
+                    try:
+                        os.remove(old_p)
+                    except OSError:
+                        pass
+
+            if rebuilt:
+                _ensure_item_multipart(item)
+            item["files"] = rebuilt
+
+        if upload_temp_dir and os.path.isdir(upload_temp_dir):
+            shutil.rmtree(upload_temp_dir, ignore_errors=True)
+
+        if "chain_last_frame" in updates:
+            has_ff = any(str(f[0]) == "first_frame" for f in (item.get("files") or []))
+            chain_val = bool(updates.get("chain_last_frame")) and not has_ff
+            item["chain_last_frame"] = chain_val
+            if not chain_val:
+                item["chain_after_queue_id"] = ""
+            elif not item.get("chain_after_queue_id"):
+                idx = next((i for i, q in enumerate(_SHARED_QUEUE) if q["id"] == item_id), -1)
+                for prev_q in reversed(_SHARED_QUEUE[:idx] if idx > 0 else []):
+                    if prev_q.get("size") != "256x256":
+                        item["chain_after_queue_id"] = str(prev_q.get("id", "") or "")
+                        break
+        elif any(str(f[0]) == "first_frame" for f in (item.get("files") or [])):
+            item["chain_last_frame"] = False
+            item["chain_after_queue_id"] = ""
+
         _save_persistent_state_locked()
         return True, ""
 
@@ -5229,6 +6100,13 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
     global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
     scale = int(item.get("upscale_scale", 2) or 2)
     mode = str(item.get("upscale_mode", "fast") or "fast")
+    upscale_target = str(item.get("upscale_target", "") or "").strip().lower()
+    if upscale_target == "4k":
+        upscale_target = "2160p"
+    target_height = {"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160}.get(upscale_target, 0)
+    upscale_steps = int(item.get("upscale_steps", 0) or 0)
+    if mode not in ("seedvr2-3b", "seedvr2-7b"):
+        upscale_steps = 0
     task_dir = tempfile.mkdtemp(prefix="gufo_upscale_")
     src_path = os.path.join(task_dir, "source.mp4")
 
@@ -5281,14 +6159,15 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
                 "error": "",
                 "cancelled": False,
             }
+        target_label = "4K" if upscale_target == "2160p" else (upscale_target or f"{scale}x")
         with _SHARED_QUEUE_LOCK:
             item["backend_job_id"] = task_id
-            item["status_text"] = f"Starting {scale}x AI upscale..."
-        _log_line(f"Queue {item['id']}: started {scale}x upscale ({mode})")
+            item["status_text"] = f"Starting {target_label} AI upscale..."
+        _log_line(f"Queue {item['id']}: started {target_label} upscale ({mode}" + (f", {upscale_steps} steps)" if upscale_steps > 0 else ")"))
 
         worker = threading.Thread(
             target=_run_video_upscale_task,
-            args=(task_id, src_path, scale, mode),
+            args=(task_id, src_path, scale, mode, target_height, upscale_steps),
             daemon=True,
         )
         worker.start()
@@ -5319,8 +6198,9 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
             if status == "completed":
                 elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
                 res_id = f"res_{_RESULTS_SEQ}"
+                video_name = _sanitize_video_name(str(item.get("name", "") or ""), item["id"])
                 os.makedirs(_results_cache_dir(), exist_ok=True)
-                cached_out = os.path.join(_results_cache_dir(), f"{sj['id']}.mp4")
+                cached_out = _unique_mp4_path(_results_cache_dir(), video_name)
                 if sj.get("output_path") and os.path.isfile(sj["output_path"]):
                     try:
                         shutil.copy2(sj["output_path"], cached_out)
@@ -5328,9 +6208,11 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
                         pass
                 res_entry = {
                     "id": res_id,
+                    "name": video_name,
                     "source_queue_id": item["id"],
                     "job": {
                         "id": sj["id"],
+                        "name": video_name,
                         "upscale_task_id": sj["id"],
                         "content_url": f"/api/results/{res_id}/content",
                         "output_format": "mp4",
@@ -5339,7 +6221,7 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
                         "elapsed": elapsed,
                     },
                     "prompt": item["prompt"],
-                    "preset": f"upscale {scale}x ({sj.get('backend') or mode})",
+                    "preset": f"upscale {target_label} ({sj.get('backend') or mode}" + (f", {upscale_steps} steps)" if upscale_steps > 0 else ")"),
                     "cached_path": cached_out if os.path.isfile(cached_out) else sj.get("output_path", ""),
                 }
                 with _SHARED_QUEUE_LOCK:
@@ -5370,8 +6252,117 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
             _save_persistent_state_locked()
 
 
+def _align_h3_frames(requested: int) -> int:
+    if requested <= 5:
+        return 5
+    return ((requested - 5 + 16) // 17) * 17 + 5
+
+
+def _estimate_h3_segment_count(seconds_val: float, gufo_opts: dict) -> int:
+    total_frames = _align_h3_frames(int(math.ceil(seconds_val * 24.0)))
+    if total_frames <= 345:
+        return 1
+    seg_sec = float(gufo_opts.get("segment_seconds") or 5.0)
+    max_seg_frames = max(5, min(345, _align_h3_frames(int(math.ceil(seg_sec * 24.0)))))
+    ov_lat_raw = gufo_opts.get("overlap_latents")
+    ov_lat = int(ov_lat_raw) if ov_lat_raw is not None else 7
+    max_n = (max_seg_frames - 5) // 17
+    if ov_lat <= 0 or max_n <= 0:
+        ov_frames = 1
+    else:
+        req = max(2, min(22, ov_lat))
+        k = min(max(0, (req - 2 + 2) // 5), 4, max_n - 1)
+        ov_frames = 17 * k + 5
+    max_step = max(1, max_seg_frames - ov_frames)
+    return 1 + max(0, total_frames - max_seg_frames + max_step - 1) // max_step
+
+
+_SHOT_KW = r"(?:shot|scene|segment|seg|clip|part|cut|beat|act|frame|take|sequence|seq|camera|cam|panel|chapter|section)"
+
+
+def _prompt_has_explicit_beats(prompt: str) -> bool:
+    if "|||" in prompt:
+        return True
+    if any(line.strip() in ("---", "===") for line in prompt.splitlines()):
+        return True
+    if re.search(
+        rf"(?im)(?:[\[(]\s*(?:{_SHOT_KW}\s*#?\d+\b|\d+(?:\.\d+)?\s*(?:s|sec|secs|:\d{{2}}))|^\s*(?:[#*_\-•]|\d+[.)])*\s*(?:{_SHOT_KW}\s*#?\d+\b|\d+(?::\d{{2}})?\s*[-–—]\s*\d+))",
+        prompt,
+    ):
+        return True
+    return False
+
+
+def _auto_storyboard_prompt(prompt: str, total_seconds: float, seg_seconds: float, n_segs: int, vlm_manager: ManagedVlmServer) -> list[str]:
+    vlm_url = vlm_manager.ensure_running()
+    system_msg = (
+        "You are a video director expanding one prompt into continuous, non-repeating video segments. "
+        "Keep the exact same subjects, clothing, setting, visual style, and continuous audio/dialogue progression. "
+        "If the original prompt references images with tags like <Picture 1>, <Picture 2>, <Picture 3> or @Image1/@Image2/@Image3, preserve those exact reference tags in every segment where the character or scene appears. "
+        "Each segment MUST advance the action forward from the previous segment — NEVER repeat the opening action. "
+        f"Return ONLY valid JSON: {{\"segments\": [\"...\", ...]}} with exactly {n_segs} strings, one per {seg_seconds:g}s segment."
+    )
+    user_msg = (
+        f"Total duration: {total_seconds:g}s split into {n_segs} continuous segments (~{seg_seconds:g}s each).\n"
+        f"Original prompt:\n{prompt}"
+    )
+    payload = json.dumps({
+        "model": vlm_manager.model_display_name() or "local",
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.4,
+        "max_tokens": max(512, n_segs * 160),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        vlm_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE).strip()
+    m = re.search(r"\{.*\}", content, flags=re.DOTALL)
+    if m:
+        parsed = json.loads(m.group(0))
+        segs = parsed.get("segments")
+        if isinstance(segs, list):
+            cleaned = [str(s).strip() for s in segs if str(s).strip()]
+            if len(cleaned) == n_segs:
+                return cleaned
+    return []
+
+
 def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
     global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
+    try:
+        if item.get("auto_storyboard", True) and item.get("tab") != "upscale" and vlm_manager is not None and vlm_manager.is_configured():
+            try:
+                sec_val = float(str(item.get("seconds") or "5").strip())
+            except ValueError:
+                sec_val = 5.0
+            gufo_opts = _extract_gufo_opts(item)
+            prompt_text = str(item.get("prompt") or "").strip()
+            if sec_val > 14.375 and prompt_text and "segment_prompts" not in gufo_opts and not _prompt_has_explicit_beats(prompt_text):
+                n_segs = _estimate_h3_segment_count(sec_val, gufo_opts)
+                if n_segs > 1:
+                    seg_sec = float(gufo_opts.get("segment_seconds") or 5.0)
+                    with _SHARED_QUEUE_LOCK:
+                        item["status_text"] = f"Storyboarding {n_segs} continuous scenes with VLM..."
+                    beats = _auto_storyboard_prompt(prompt_text, sec_val, seg_sec, n_segs, vlm_manager)
+                    if len(beats) == n_segs:
+                        gufo_opts["segment_prompts"] = beats
+                        if item.get("payload_type") == "multipart":
+                            item.setdefault("form_fields", {})["gufo"] = json.dumps(gufo_opts)
+                        else:
+                            item.setdefault("json_payload", {})["gufo"] = gufo_opts
+                        _log_line(f"Queue {item['id']}: auto-storyboarded into {len(beats)} continuous segments")
+    except Exception as exc:
+        _log_line(f"Queue {item['id']}: auto-storyboard skipped ({exc}); using built-in splitter")
+
     if vlm_manager is not None:
         vlm_manager.stop()
 
@@ -5519,7 +6510,9 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                 preset_str = f"{item['size']} / {item['steps']} steps{' / reuse' if item['step_reuse'] else ''}"
                 pub = _public_queue_item(item)
                 res_id = f"res_{_RESULTS_SEQ}"
+                video_name = _sanitize_video_name(str(item.get("name", "") or ""), item["id"])
                 job_out = dict(sj)
+                job_out["name"] = video_name
                 job_out["elapsed"] = elapsed
                 job_out["model"] = pub.get("model", "")
                 job_out["negative_prompt"] = pub.get("negative_prompt", "")
@@ -5530,8 +6523,7 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                 if sj.get("output_format") == "mp4":
                     try:
                         os.makedirs(_results_cache_dir(), exist_ok=True)
-                        safe_jid = re.sub(r"[^A-Za-z0-9_.-]", "_", job_id)
-                        cand = os.path.join(_results_cache_dir(), f"{safe_jid}.mp4")
+                        cand = _unique_mp4_path(_results_cache_dir(), video_name)
                         c_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
                         with urllib.request.urlopen(c_url, timeout=60) as cr, open(cand, "wb") as cf:
                             shutil.copyfileobj(cr, cf)
@@ -5585,6 +6577,7 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                         _log_line(f"Queue {item['id']}: post-gen upscale warning: {up_res['error']}")
                 res_entry = {
                     "id": res_id,
+                    "name": video_name,
                     "source_queue_id": item["id"],
                     "job": job_out,
                     "prompt": item["prompt"],
@@ -5626,13 +6619,21 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                 msg = (sj.get("error") or {}).get("message") or "Video generation failed"
                 raise RuntimeError(msg)
 
+            elapsed_ms = max(0.0, time.time() * 1000.0 - float(item.get("started_at") or (time.time() * 1000.0)))
+            elapsed_str = _format_duration_py(elapsed_ms)
+            rem_pct = max(0, 100 - pct)
+            eta_str = (
+                _format_duration_py(elapsed_ms * (100 - pct) / pct)
+                if (pct >= 2 and elapsed_ms >= 500.0)
+                else "--"
+            )
             with _SHARED_QUEUE_LOCK:
                 item["status"] = "running"
                 item["progress"] = pct
                 item["status_text"] = (
-                    f"Job {job_id}: in_progress (0%) — encoding prompt & loading weights"
+                    f"Job {job_id}: in_progress (0% done, 100% rem · elapsed {elapsed_str}) — encoding prompt & loading weights"
                     if pct == 0 and status == "in_progress"
-                    else f"Job {job_id}: {status} ({pct}%){stage_info}"
+                    else f"Job {job_id}: {status} ({pct}% done, {rem_pct}% rem · elapsed {elapsed_str} · eta {eta_str}){stage_info}"
                 )
             time.sleep(1.2)
     except Exception as exc:
@@ -5885,6 +6886,7 @@ def _run_video_upscale_task(
     scale: int,
     mode: str,
     target_height: int = 0,
+    steps: int = 0,
 ) -> None:
     out_dir = os.path.dirname(src_path)
     out_path = os.path.join(out_dir, f"upscaled_{scale}x.mp4")
@@ -5919,8 +6921,12 @@ def _run_video_upscale_task(
             "--preset", f"{scale}x",
             "--reference-video", src_path,
             "--output", out_path,
-            mode,
         ]
+        if target_height > 0:
+            cmd.extend(["--output-height", str(target_height)])
+        if steps > 0:
+            cmd.extend(["--steps", str(steps)])
+        cmd.append(mode)
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
@@ -6522,7 +7528,7 @@ def make_handler(
             finally:
                 conn.close()
 
-        def _send_file_with_range(self, file_path: str) -> None:
+        def _send_file_with_range(self, file_path: str, download_name: str = "") -> None:
             size = os.path.getsize(file_path)
             range_hdr = self.headers.get("Range", "")
             start = 0
@@ -6551,6 +7557,9 @@ def make_handler(
             length = max(0, end - start + 1) if size > 0 else 0
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", "video/mp4")
+            if download_name:
+                safe_dl = _sanitize_video_name(download_name, "video")
+                self.send_header("Content-Disposition", f'inline; filename="{safe_dl}.mp4"')
             self.send_header("Accept-Ranges", "bytes")
             if partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -6575,13 +7584,49 @@ def make_handler(
                 self._send_html()
             elif path == "/api/queue":
                 self._send_json(200, _public_queue_snapshot())
+            elif path.startswith("/api/queue/") and "/files/" in path:
+                rest = path[len("/api/queue/"):]
+                qid_part, idx_part = rest.split("/files/", 1)
+                qid = urllib.parse.unquote(qid_part)
+                try:
+                    file_idx = int(idx_part)
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid file index"})
+                    return
+                file_path = ""
+                orig_name = ""
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q.get("id") == qid), None)
+                    files_list = (item or {}).get("files") or []
+                    if 0 <= file_idx < len(files_list):
+                        entry = files_list[file_idx]
+                        if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                            orig_name = str(entry[1])
+                            cand = str(entry[2])
+                            if cand and os.path.isfile(cand):
+                                file_path = cand
+                if not file_path:
+                    self._send_json(404, {"error": "Queue file not found"})
+                    return
+                ctype, _ = mimetypes.guess_type(orig_name or file_path)
+                if not ctype:
+                    ctype = "application/octet-stream"
+                with open(file_path, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
             elif path.startswith("/api/results/") and path.endswith("/content"):
                 res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/content")])
                 with _SHARED_QUEUE_LOCK:
                     res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
                     resolved = _resolve_result_mp4_path(res, save_dir)
+                    dl_name = str((res or {}).get("name") or ((res or {}).get("job") or {}).get("name") or "")
                 if resolved:
-                    self._send_file_with_range(resolved)
+                    self._send_file_with_range(resolved, dl_name)
                 else:
                     self._send_json(404, {"error": "Cached result video not found"})
             elif path.startswith("/api/results/") and path.endswith("/last-frame"):
@@ -6767,6 +7812,9 @@ def make_handler(
                     "face_refine",
                     "face_refine_denoise",
                     "face_refine_steps",
+                    "face_refine_size",
+                    "segment_seconds",
+                    "overlap_latents",
                 )
                 if k in base_defaults
             }
@@ -6863,6 +7911,7 @@ def make_handler(
 
             with _SHARED_QUEUE_LOCK:
                 qid = f"q_{_QUEUE_SEQ}"
+                item["name"] = _sanitize_video_name(str(req.get("name", "") or ""), f"{_QUEUE_SEQ:03d}")
                 _QUEUE_SEQ += 1
                 item["id"] = qid
                 _SHARED_QUEUE.append(item)
@@ -7037,11 +8086,19 @@ def make_handler(
                         else:
                             fields[name] = bytes(payload).decode("utf-8", errors="replace")
                 tab = fields.pop("tab", "gen")
+                custom_name = fields.pop("name", "").strip()
                 steps = fields.pop("steps", "50")
                 step_reuse = fields.pop("step_reuse", "0") == "1"
                 upscale_scale = int(fields.pop("upscale_scale", "2") or 2)
                 upscale_mode = fields.pop("upscale_mode", "fast")
+                upscale_target = fields.pop("upscale_target", "").strip().lower()
+                if upscale_target == "4k":
+                    upscale_target = "2160p"
+                if upscale_target not in ("720p", "1080p", "1440p", "2160p"):
+                    upscale_target = ""
+                upscale_steps = int(fields.pop("upscale_steps", "0") or 0)
                 chain_last_frame = fields.pop("chain_last_frame", "0") == "1"
+                auto_storyboard = fields.pop("auto_storyboard", "1") == "1"
                 chain_after_queue_id = fields.pop("chain_after_queue_id", "").strip()
                 post_upscale_target = fields.pop("post_upscale_target", "none").strip().lower() or "none"
                 post_upscale_mode = fields.pop("post_upscale_mode", "quality").strip().lower() or "quality"
@@ -7057,11 +8114,19 @@ def make_handler(
                     self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                     return
                 tab = str(req.pop("tab", "gen") or "gen")
+                custom_name = str(req.pop("name", "") or "").strip()
                 steps = str(req.pop("steps", "50"))
                 step_reuse = bool(req.pop("step_reuse", False))
                 upscale_scale = int(req.get("upscale_scale", 2) or 2)
                 upscale_mode = str(req.get("upscale_mode", "fast") or "fast")
+                upscale_target = str(req.get("upscale_target", "") or "").strip().lower()
+                if upscale_target == "4k":
+                    upscale_target = "2160p"
+                if upscale_target not in ("720p", "1080p", "1440p", "2160p"):
+                    upscale_target = ""
+                upscale_steps = int(req.get("upscale_steps", 0) or 0)
                 chain_last_frame = bool(req.pop("chain_last_frame", False))
+                auto_storyboard = bool(req.pop("auto_storyboard", True))
                 chain_after_queue_id = str(req.pop("chain_after_queue_id", "") or "").strip()
                 post_upscale_target = str(req.pop("post_upscale_target", "none") or "none").strip().lower()
                 post_upscale_mode = str(req.pop("post_upscale_mode", "quality") or "quality").strip().lower()
@@ -7084,9 +8149,11 @@ def make_handler(
                             chain_after_queue_id = str(prev_q.get("id", "") or "")
                             break
                 qid = f"q_{_QUEUE_SEQ}"
+                serial_name = f"{_QUEUE_SEQ:03d}"
                 _QUEUE_SEQ += 1
                 item = {
                     "id": qid,
+                    "name": _sanitize_video_name(custom_name, serial_name),
                     "tab": tab,
                     "prompt": prompt,
                     "size": size,
@@ -7102,11 +8169,14 @@ def make_handler(
                     ),
                     "step_reuse": step_reuse,
                     "chain_last_frame": chain_last_frame,
+                    "auto_storyboard": auto_storyboard,
                     "chain_after_queue_id": chain_after_queue_id,
                     "post_upscale_target": post_upscale_target if post_upscale_target in ("none", "720p", "1080p", "1440p") else "none",
                     "post_upscale_mode": post_upscale_mode if post_upscale_mode in ("fast", "quality", "seedvr2-3b", "seedvr2-7b") else "quality",
+                    "upscale_target": upscale_target,
                     "upscale_scale": upscale_scale,
                     "upscale_mode": upscale_mode,
+                    "upscale_steps": max(0, min(50, upscale_steps)) if upscale_mode in ("seedvr2-3b", "seedvr2-7b") else 0,
                     "upscale_source_job_id": str(json_payload.get("upscale_source_job_id", "") or ""),
                     "upscale_source_task_id": str(json_payload.get("upscale_source_task_id", "") or ""),
                     "upscale_file": upscale_file,
@@ -7145,13 +8215,58 @@ def make_handler(
 
             if action == "update":
                 length = int(self.headers.get("Content-Length", "0") or "0")
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    req = json.loads(raw.decode("utf-8") or "{}")
-                except Exception as exc:
-                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
-                    return
-                ok, err_msg = _update_queue_item(item_id, req)
+                raw = self.rfile.read(length) if length > 0 else b""
+                content_type = self.headers.get("Content-Type", "")
+                uploaded_files: list[tuple[str, str, str]] = []
+                upload_temp_dir = ""
+                if "multipart/form-data" in content_type.lower():
+                    raw_msg = (
+                        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+                        + raw
+                    )
+                    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+                    req: dict = {}
+                    if msg.is_multipart():
+                        for part in msg.iter_parts():
+                            name = part.get_param("name", header="content-disposition") or ""
+                            filename = part.get_filename("")
+                            payload = part.get_payload(decode=True)
+                            if not isinstance(payload, (bytes, bytearray)):
+                                continue
+                            if filename is not None and filename != "":
+                                if not upload_temp_dir:
+                                    os.makedirs(_queue_files_dir(), exist_ok=True)
+                                    upload_temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                                    os.makedirs(upload_temp_dir, exist_ok=True)
+                                safe_fn = os.path.basename(filename) or f"{name}.bin"
+                                dest = os.path.join(upload_temp_dir, f"{len(uploaded_files)}_{safe_fn}")
+                                with open(dest, "wb") as f:
+                                    f.write(bytes(payload))
+                                uploaded_files.append((name, safe_fn, dest))
+                            elif name == "payload":
+                                try:
+                                    parsed = json.loads(bytes(payload).decode("utf-8", errors="replace") or "{}")
+                                    if isinstance(parsed, dict):
+                                        req.update(parsed)
+                                except Exception as exc:
+                                    if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                                        shutil.rmtree(upload_temp_dir, ignore_errors=True)
+                                    self._send_json(400, {"error": f"Invalid payload JSON: {exc}"})
+                                    return
+                            else:
+                                req[name] = bytes(payload).decode("utf-8", errors="replace")
+                else:
+                    try:
+                        req = json.loads(raw.decode("utf-8") or "{}")
+                    except Exception as exc:
+                        self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                        return
+                ok, err_msg = _update_queue_item(
+                    item_id,
+                    req,
+                    uploaded_files=uploaded_files,
+                    upload_temp_dir=upload_temp_dir,
+                )
                 if not ok:
                     self._send_json(400, {"error": err_msg})
                     return
@@ -7253,6 +8368,42 @@ def make_handler(
             elif path.startswith("/api/results/") and path.endswith("/regenerate"):
                 res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/regenerate")])
                 self._handle_result_regenerate(res_id)
+            elif path.startswith("/api/results/") and path.endswith("/rename"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/rename")])
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8") or "{}")
+                except Exception as exc:
+                    self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                raw_name = str((req or {}).get("name", "") or "").strip()
+                if not raw_name:
+                    self._send_json(400, {"error": "Name is required."})
+                    return
+                with _SHARED_QUEUE_LOCK:
+                    res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                    if not res:
+                        self._send_json(404, {"error": "Completed result not found."})
+                        return
+                    new_name = _sanitize_video_name(raw_name, str(res.get("name") or res_id))
+                    cp = str(res.get("cached_path", "") or "")
+                    if cp and os.path.isfile(cp):
+                        target_dir = os.path.dirname(cp)
+                        new_cp = _unique_mp4_path(target_dir, new_name, current_path=cp)
+                        if os.path.abspath(new_cp) != os.path.abspath(cp):
+                            try:
+                                os.replace(cp, new_cp)
+                                res["cached_path"] = new_cp
+                            except OSError as exc:
+                                self._send_json(500, {"error": f"Rename failed: {exc}"})
+                                return
+                    res["name"] = new_name
+                    if isinstance(res.get("job"), dict):
+                        res["job"]["name"] = new_name
+                    _save_persistent_state_locked()
+                _log_line(f"Result {res_id}: renamed to '{new_name}'")
+                self._send_json(200, {"ok": True, "name": new_name, **_public_queue_snapshot()})
             elif path == "/api/logs/clear":
                 with _TERMINAL_LOG_LOCK:
                     _TERMINAL_LOGS.clear()

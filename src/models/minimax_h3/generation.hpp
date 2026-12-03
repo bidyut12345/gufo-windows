@@ -45,9 +45,12 @@ struct GenerationParameters {
   float hf_detail_start_ratio{0.60F};
   bool face_refine{false};
   float face_refine_denoise{0.35F};
-  int face_refine_steps{4};
-  int face_refine_size{512};
+  int face_refine_steps{2};
+  int face_refine_size{384};
+  float segment_seconds{5.0F};
+  int overlap_latents{kH3DefaultOverlapLatents};
   std::vector<int> selected_frames;
+  std::vector<std::string> segment_prompts;
 };
 
 [[nodiscard]] std::optional<GenerationParameters> ResolveGenerationPreset(
@@ -123,6 +126,23 @@ struct GenerationRequest {
   std::filesystem::path face_embedder_model;
 };
 
+struct FaceRefineTelemetry {
+  double total_ms{0.0};
+  double track_ms{0.0};
+  double resize_up_ms{0.0};
+  double vae_enc_ms{0.0};
+  double prompt_ms{0.0};
+  double dit_setup_ms{0.0};
+  double dit_denoise_ms{0.0};
+  double vae_dec_ms{0.0};
+  double blend_ms{0.0};
+  int tracks_total{0};
+  int tracks_skipped_closeup{0};
+  int chunks_processed{0};
+  int refine_size{0};
+  int refine_steps{0};
+};
+
 struct GenerationTelemetry {
   double inventory_ms{0.0};
   double tokenizer_ms{0.0};
@@ -130,6 +150,7 @@ struct GenerationTelemetry {
   double denoiser_ms{0.0};
   double video_vae_ms{0.0};
   double face_refine_ms{0.0};
+  FaceRefineTelemetry face_refine;
   double first_preview_ms{0.0};
   double audio_vae_ms{0.0};
   double media_ms{0.0};
@@ -158,6 +179,19 @@ using GenerationProgress = void (*)(std::string_view phase, int completed,
                                      void* progress_opaque,
                                      GenerationTelemetry* telemetry,
                                      std::string* error = nullptr);
+
+struct AudioSplicePiece {
+  AudioWaveform waveform;
+  int overlap_with_prev_samples{0};
+};
+
+void SpliceAudioWaveforms(std::span<const AudioSplicePiece> pieces,
+                          AudioWaveform* out);
+
+[[nodiscard]] std::vector<std::string> ResolveSegmentPrompts(
+    std::string_view full_prompt,
+    std::span<const std::string> explicit_segment_prompts,
+    std::span<const int> segment_frames, int overlap_pixel_frames);
 
 [[nodiscard]] std::string GenerationTelemetryJson(
     const GenerationTelemetry& telemetry);

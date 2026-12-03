@@ -64,7 +64,9 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     output->rope_positions.push_back(position);
     ++position;
   };
-  const auto emit_block = [&](const MultimodalBlock& block) -> bool {
+  const auto emit_block = [&](std::size_t block_idx,
+                              bool inline_mention = false) -> bool {
+    const MultimodalBlock& block = blocks[block_idx];
     if (block.grid_h < 2 || block.grid_w < 2 || block.grid_h % 2 != 0 ||
         block.grid_w % 2 != 0) {
       SetError(error, "MiniMax H3 multimodal vision grid must be even");
@@ -72,7 +74,17 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     }
     const auto half_h = static_cast<std::int32_t>(block.grid_h / 2);
     const auto half_w = static_cast<std::int32_t>(block.grid_w / 2);
-    if (!block.prefix_label.empty() && !push_text(block.prefix_label, 1)) {
+    std::string label = block.prefix_label;
+    if (inline_mention && !label.empty()) {
+      while (!label.empty() &&
+             (label.back() == ' ' || label.back() == ':')) {
+        label.pop_back();
+      }
+      if (!label.empty()) {
+        label.push_back(' ');
+      }
+    }
+    if (!label.empty() && !push_text(label, 1)) {
       return false;
     }
     push_marker(vision_start);
@@ -91,6 +103,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     }
     position += half_h > half_w ? half_h : half_w;
     push_marker(vision_end);
+    output->block_order.push_back(block_idx);
     return true;
   };
   struct InlineRefMatch {
@@ -109,6 +122,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
       patterns.emplace_back("@Image" + num, i);
       patterns.emplace_back("@image" + num, i);
       patterns.emplace_back("<Picture " + num + ">", i);
+      patterns.emplace_back("<picture " + num + ">", i);
     }
     std::size_t cursor = 0;
     while (cursor < prompt.size()) {
@@ -133,8 +147,8 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     }
   }
   if (matches.empty()) {
-    for (const MultimodalBlock& block : blocks) {
-      if (!emit_block(block)) {
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+      if (!emit_block(i, false)) {
         return false;
       }
     }
@@ -150,7 +164,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
   }
   for (std::size_t i = 0; i < blocks.size(); ++i) {
     if (!referenced[i]) {
-      if (!emit_block(blocks[i])) {
+      if (!emit_block(i, false)) {
         return false;
       }
       emitted[i] = true;
@@ -164,7 +178,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
       }
     }
     if (!emitted[m.block_idx]) {
-      if (!emit_block(blocks[m.block_idx])) {
+      if (!emit_block(m.block_idx, true)) {
         return false;
       }
       emitted[m.block_idx] = true;

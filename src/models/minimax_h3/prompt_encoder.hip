@@ -1520,6 +1520,56 @@ bool EncodePromptCore(const ModelInventory& inventory,
   return true;
 }
 
+bool PackVisionPresentationBuffers(
+    const KeyframePresentation& presentation,
+    const std::vector<KeyframeVision>& visions,
+    const std::vector<std::vector<std::uint16_t>>& embedded_batch,
+    const std::vector<std::vector<std::uint16_t>>& deep_batch,
+    std::vector<std::uint16_t>* all_embeddings,
+    std::vector<std::uint16_t>* all_deep, std::string* error) {
+  if (presentation.block_order.size() != visions.size() ||
+      embedded_batch.size() != visions.size() ||
+      deep_batch.size() != visions.size()) {
+    SetError(error, "MiniMax H3 vision tower batch count differs");
+    return false;
+  }
+  const std::size_t total_rows = presentation.image_rows.size();
+  all_embeddings->clear();
+  all_embeddings->reserve(total_rows * kPromptEncoderHiddenSize);
+  all_deep->clear();
+  all_deep->reserve(3U * total_rows * kPromptEncoderHiddenSize);
+  std::vector<std::vector<std::uint16_t>> tap_buffers(3);
+  for (const std::size_t idx : presentation.block_order) {
+    if (idx >= visions.size()) {
+      SetError(error, "MiniMax H3 vision presentation block index out of range");
+      return false;
+    }
+    const KeyframeVision& vision = visions[idx];
+    const std::vector<std::uint16_t>& embedded = embedded_batch[idx];
+    const std::vector<std::uint16_t>& deep = deep_batch[idx];
+    const std::size_t rows =
+        static_cast<std::size_t>(vision.grid_h / 2) * (vision.grid_w / 2);
+    if (embedded.size() != rows * kPromptEncoderHiddenSize ||
+        deep.size() != 3U * rows * kPromptEncoderHiddenSize) {
+      SetError(error, "MiniMax H3 vision tower output shape differs");
+      return false;
+    }
+    all_embeddings->insert(all_embeddings->end(), embedded.begin(),
+                           embedded.end());
+    const std::size_t tap_stride = rows * kPromptEncoderHiddenSize;
+    for (std::size_t tap = 0; tap < 3U; ++tap) {
+      tap_buffers[tap].insert(
+          tap_buffers[tap].end(),
+          deep.begin() + static_cast<std::ptrdiff_t>(tap * tap_stride),
+          deep.begin() + static_cast<std::ptrdiff_t>((tap + 1U) * tap_stride));
+    }
+  }
+  for (const std::vector<std::uint16_t>& tap_buffer : tap_buffers) {
+    all_deep->insert(all_deep->end(), tap_buffer.begin(), tap_buffer.end());
+  }
+  return true;
+}
+
 }  // namespace
 
 bool EncodePromptWithVisions(const ModelInventory& inventory,
@@ -1551,14 +1601,8 @@ bool EncodePromptWithVisions(const ModelInventory& inventory,
     return false;
   }
 
-  // Tower encodes, concatenated in presentation order; deepstack is laid out
-  // [tap][row][width] to match the core's per-layer offset.
-  std::size_t total_rows = presentation.image_rows.size();
-  std::vector<std::uint16_t> all_embeddings;
-  all_embeddings.reserve(total_rows * kPromptEncoderHiddenSize);
-  std::vector<std::uint16_t> all_deep;
-  all_deep.reserve(3U * total_rows * kPromptEncoderHiddenSize);
-  std::vector<std::vector<std::uint16_t>> tap_buffers(3);
+  // Tower encodes, concatenated in presentation emission order; deepstack is
+  // laid out [tap][row][width] to match the core's per-layer offset.
   std::vector<std::vector<std::uint16_t>> embedded_batch;
   std::vector<std::vector<std::uint16_t>> deep_batch;
   if (!EncodeVisionBatch(inventory, visions, cancellation, &embedded_batch,
@@ -1568,31 +1612,12 @@ bool EncodePromptWithVisions(const ModelInventory& inventory,
     }
     return false;
   }
-  for (std::size_t i = 0; i < visions.size(); ++i) {
-    const KeyframeVision& vision = visions[i];
-    const std::vector<std::uint16_t>& embedded = embedded_batch[i];
-    const std::vector<std::uint16_t>& deep = deep_batch[i];
-    const std::size_t rows =
-        static_cast<std::size_t>(vision.grid_h / 2) * (vision.grid_w / 2);
-    if (embedded.size() != rows * kPromptEncoderHiddenSize ||
-        deep.size() != 3U * rows * kPromptEncoderHiddenSize) {
-      SetError(error, "MiniMax H3 vision tower output shape differs");
-      return false;
-    }
-    all_embeddings.insert(all_embeddings.end(), embedded.begin(),
-                          embedded.end());
-    const std::size_t tap_stride = rows * kPromptEncoderHiddenSize;
-    for (std::size_t tap = 0; tap < 3U; ++tap) {
-      tap_buffers[tap].insert(tap_buffers[tap].end(),
-                              deep.begin() +
-                                  static_cast<std::ptrdiff_t>(tap *
-                                                              tap_stride),
-                              deep.begin() + static_cast<std::ptrdiff_t>(
-                                                 (tap + 1U) * tap_stride));
-    }
-  }
-  for (const std::vector<std::uint16_t>& tap_buffer : tap_buffers) {
-    all_deep.insert(all_deep.end(), tap_buffer.begin(), tap_buffer.end());
+  std::vector<std::uint16_t> all_embeddings;
+  std::vector<std::uint16_t> all_deep;
+  if (!PackVisionPresentationBuffers(presentation, visions, embedded_batch,
+                                     deep_batch, &all_embeddings, &all_deep,
+                                     error)) {
+    return false;
   }
   std::vector<std::uint8_t>& tags = presentation.tags;
   std::vector<std::uint32_t>& image_rows = presentation.image_rows;
@@ -1992,28 +2017,12 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
                          &deep_batch, error)) {
     return false;
   }
-  const std::size_t total_rows = presentation.image_rows.size();
   std::vector<std::uint16_t> all_embeddings;
-  all_embeddings.reserve(total_rows * kPromptEncoderHiddenSize);
   std::vector<std::uint16_t> all_deep;
-  all_deep.reserve(3U * total_rows * kPromptEncoderHiddenSize);
-  std::vector<std::vector<std::uint16_t>> tap_buffers(3);
-  for (std::size_t i = 0; i < visions.size(); ++i) {
-    const std::size_t rows = static_cast<std::size_t>(visions[i].grid_h / 2) *
-                             (visions[i].grid_w / 2);
-    all_embeddings.insert(all_embeddings.end(), embedded_batch[i].begin(),
-                          embedded_batch[i].end());
-    const std::size_t tap_stride = rows * kPromptEncoderHiddenSize;
-    for (std::size_t tap = 0; tap < 3U; ++tap) {
-      tap_buffers[tap].insert(
-          tap_buffers[tap].end(),
-          deep_batch[i].begin() + static_cast<std::ptrdiff_t>(tap * tap_stride),
-          deep_batch[i].begin() +
-              static_cast<std::ptrdiff_t>((tap + 1U) * tap_stride));
-    }
-  }
-  for (const auto& tb : tap_buffers) {
-    all_deep.insert(all_deep.end(), tb.begin(), tb.end());
+  if (!PackVisionPresentationBuffers(presentation, visions, embedded_batch,
+                                     deep_batch, &all_embeddings, &all_deep,
+                                     error)) {
+    return false;
   }
 
   int device = 0;

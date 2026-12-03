@@ -74,6 +74,16 @@ struct DeviceBuffer {
                               std::uint16_t* y_mn, int m, int n, int k,
                               hipStream_t stream, std::string* error);
 
+/// Releases cached file handles, pinned staging memory, and scratch GPU buffers
+/// accumulated by UploadTensorBf16 / UploadAndDequantLinearWeight.
+void ReleaseUploadCache(hipStream_t stream = nullptr) noexcept;
+
+/// Enables or disables GPU-resident quantized weight caching across steps.
+void SetWeightCachingEnabled(bool enabled) noexcept;
+
+/// Frees all GPU-resident cached weights after synchronizing `stream`.
+void ReleaseWeightCache(hipStream_t stream = nullptr) noexcept;
+
 }  // namespace gufo::ltx_25
 
 #endif

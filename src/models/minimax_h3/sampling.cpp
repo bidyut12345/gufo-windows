@@ -129,8 +129,28 @@ int VideoEncoderLatentFrameCount(int frame_count) noexcept {
   return frame_count > 0 ? (frame_count + 3) / 4 : 0;
 }
 
+SegmentOverlapPlan ResolveSegmentOverlap(int max_seg_frames,
+                                           int requested_overlap_latents) noexcept {
+  const int max_n = (max_seg_frames - 5) / 17;
+  if (requested_overlap_latents <= 0 || max_n <= 0) {
+    return {0, 1, 0};
+  }
+  const int req = std::clamp(requested_overlap_latents, 2,
+                             kH3MaximumOverlapLatents);
+  int k = std::clamp((req - 2 + 2) / 5, 0, 4);
+  k = std::min(k, max_n - 1);
+  const int video_latents = 5 * k + 2;
+  const int pixel_frames = 17 * k + 5;
+  const int audio_latents = static_cast<int>(
+      std::llround(static_cast<double>(pixel_frames) *
+                   kH3AudioLatentFramesPerSecond / kH3FramesPerSecond));
+  return {video_latents, pixel_frames, audio_latents};
+}
+
 std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
-                                                       std::string* error) {
+                                                       std::string* error,
+                                                       double segment_seconds,
+                                                       int overlap_latents) {
   if (total_frames < 5 || total_frames > kH3MaximumTotalFrames ||
       (total_frames - 5) % 17 != 0) {
     SetError(error, "MiniMax H3 total frame count must be 17n+5 in 5.." +
@@ -140,9 +160,21 @@ std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
   if (total_frames <= kH3MaximumFrames) {
     return std::vector<int>{total_frames};
   }
-  const int max_step = kH3MaximumFrames - 1;
-  const int segment_count = (total_frames - 1 + max_step - 1) / max_step;
-  const int raw_frames_needed = total_frames + (segment_count - 1);
+  const int max_seg_frames = std::clamp(
+      AlignFrameCount(
+          static_cast<int>(std::ceil(segment_seconds * kH3FramesPerSecond))),
+      5, kH3MaximumFrames);
+  const SegmentOverlapPlan overlap =
+      ResolveSegmentOverlap(max_seg_frames, overlap_latents);
+  const int max_step = max_seg_frames - overlap.pixel_frames;
+  if (max_step <= 0) {
+    SetError(error, "MiniMax H3 segment size must exceed overlap frames");
+    return std::nullopt;
+  }
+  const int segment_count =
+      1 + (total_frames - max_seg_frames + max_step - 1) / max_step;
+  const int raw_frames_needed =
+      total_frames + (segment_count - 1) * overlap.pixel_frames;
   const int min_sum_n = (raw_frames_needed - 5 * segment_count + 16) / 17;
   const int base_n = min_sum_n / segment_count;
   const int extra_n = min_sum_n % segment_count;
@@ -151,7 +183,7 @@ std::optional<std::vector<int>> PlanGenerationSegments(int total_frames,
   for (int i = 0; i < segment_count; ++i) {
     const int n = base_n + (i < extra_n ? 1 : 0);
     const int frames = n * 17 + 5;
-    if (frames < 5 || frames > kH3MaximumFrames) {
+    if (frames <= overlap.pixel_frames || frames > max_seg_frames) {
       SetError(error,
                "MiniMax H3 segment plan exceeds per-segment frame limit");
       return std::nullopt;
@@ -304,15 +336,7 @@ std::optional<SigmaSchedule> BuildServingScheduleWithShift(int evaluations,
   return schedule;
 }
 
-}  // namespace
-
-std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
-                                                  std::string* error) {
-  return BuildServingScheduleWithShift(evaluations, kVideoSigmaShift, error);
-}
-
-std::optional<SigmaSchedule> BuildServingSchedule(
-    int evaluations, const GenerationGeometry& geometry, std::string* error) {
+float ResolveVideoShift(const GenerationGeometry& geometry) noexcept {
   constexpr double kReferenceVideoTokens = 32.0 * 18.0 * 30.0;  // 1024x576@5s
   const double video_tokens =
       static_cast<double>(std::max(1, geometry.temporal.video_latent_frames)) *
@@ -325,7 +349,69 @@ std::optional<SigmaSchedule> BuildServingSchedule(
         kVideoSigmaShift + static_cast<float>(2.0 * std::log2(ratio)),
         kVideoSigmaShift, 16.0F);
   }
-  return BuildServingScheduleWithShift(evaluations, shift, error);
+  return shift;
+}
+
+}  // namespace
+
+std::optional<SigmaSchedule> BuildServingSchedule(int evaluations,
+                                                  std::string* error) {
+  return BuildServingScheduleWithShift(evaluations, kVideoSigmaShift, error);
+}
+
+std::optional<SigmaSchedule> BuildServingSchedule(
+    int evaluations, const GenerationGeometry& geometry, std::string* error) {
+  return BuildServingScheduleWithShift(evaluations, ResolveVideoShift(geometry),
+                                       error);
+}
+
+std::optional<SigmaSchedule> BuildTruncatedServingSchedule(
+    int evaluations, float start_sigma, const GenerationGeometry& geometry,
+    std::string* error) {
+  if (evaluations < 2 || evaluations > kH3MaximumEvaluations ||
+      !std::isfinite(start_sigma) || start_sigma <= 0.0F ||
+      start_sigma > 1.0F) {
+    SetError(error, "invalid MiniMax H3 truncated schedule arguments");
+    return std::nullopt;
+  }
+  const float video_shift = ResolveVideoShift(geometry);
+  const float base_start =
+      start_sigma >= 1.0F
+          ? 1.0F
+          : start_sigma / (video_shift - (video_shift - 1.0F) * start_sigma);
+  if (!std::isfinite(base_start) || base_start <= 0.0F || base_start > 1.0F) {
+    SetError(error, "invalid MiniMax H3 truncated schedule base sigma");
+    return std::nullopt;
+  }
+  SigmaSchedule schedule;
+  try {
+    schedule.video.resize(static_cast<std::size_t>(evaluations) + 1U);
+    schedule.audio.resize(static_cast<std::size_t>(evaluations) + 1U);
+  } catch (const std::bad_alloc&) {
+    SetError(error, "out of memory allocating MiniMax H3 truncated schedule");
+    return std::nullopt;
+  }
+  for (int index = 0; index <= evaluations; ++index) {
+    const float frac = static_cast<float>(evaluations - index) /
+                       static_cast<float>(evaluations);
+    const float base = base_start * frac;
+    const std::size_t slot = static_cast<std::size_t>(index);
+    schedule.video[slot] =
+        (index == 0) ? start_sigma : ShiftSigma(base, video_shift);
+    schedule.audio[slot] = ShiftSigma(base, kAudioSigmaShift);
+  }
+  schedule.video.back() = 0.0F;
+  schedule.audio.back() = 0.0F;
+  for (int index = 0; index < evaluations; ++index) {
+    const std::size_t slot = static_cast<std::size_t>(index);
+    if (schedule.video[slot] <= schedule.video[slot + 1] ||
+        schedule.audio[slot] <= schedule.audio[slot + 1]) {
+      SetError(error,
+               "MiniMax H3 truncated schedule is not strictly decreasing");
+      return std::nullopt;
+    }
+  }
+  return schedule;
 }
 
 std::optional<TimeRowSchedule> BuildTimeRowSchedule(
@@ -1177,6 +1263,20 @@ bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
   (void)stream;
   SetError(error,
            "MiniMax H3 GPU-state HF velocity boost requires ENGINE_ENABLE_HIP");
+  return false;
+}
+
+bool HipApplyVideoPrefixInpaint(void*, const void*, const void*, int, int,
+                                std::size_t, float, void*, std::string* error) {
+  SetError(error,
+           "MiniMax H3 video prefix inpainting requires ENGINE_ENABLE_HIP");
+  return false;
+}
+
+bool HipApplyAudioPrefixInpaint(void*, const void*, const void*, int, int, int,
+                                int, float, void*, std::string* error) {
+  SetError(error,
+           "MiniMax H3 audio prefix inpainting requires ENGINE_ENABLE_HIP");
   return false;
 }
 #endif

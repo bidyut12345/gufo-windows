@@ -736,11 +736,7 @@ private:
 
 public:
   Bf16Gemm() {
-    if (rocblas_create_handle(&handle_) != rocblas_status_success) {
-      handle_ = nullptr;
-      return;
-    }
-    (void)rocblas_set_atomics_mode(handle_, rocblas_atomics_not_allowed);
+    (void)EnsureHandle();
     plans_.reserve(8);
   }
   ~Bf16Gemm() { Reset(); }
@@ -837,9 +833,22 @@ public:
   }
 
 private:
+  bool EnsureHandle() noexcept {
+    if (handle_ != nullptr) {
+      return true;
+    }
+    if (rocblas_create_handle(&handle_) != rocblas_status_success) {
+      handle_ = nullptr;
+      return false;
+    }
+    (void)rocblas_set_atomics_mode(handle_, rocblas_atomics_not_allowed);
+    solution_index_ = kGfx1151RocblasBf16Solution;
+    return true;
+  }
+
   bool Prepare(std::size_t batch, std::size_t rows, std::size_t columns,
                std::string* error) {
-    if (handle_ == nullptr || batch == 0 || rows == 0 || columns == 0 ||
+    if (!EnsureHandle() || batch == 0 || rows == 0 || columns == 0 ||
         batch >
             static_cast<std::size_t>(std::numeric_limits<rocblas_int>::max()) ||
         rows >
@@ -1363,6 +1372,8 @@ struct DenoiserSession::Impl {
   DeviceBuffer uncond_audio_velocity_f32;
   DeviceBuffer uncond_rope_cos_device;
   DeviceBuffer uncond_rope_sin_device;
+  DeviceBuffer cond_rope_cos_override;
+  DeviceBuffer cond_rope_sin_override;
   DeviceBuffer dense_adaln_time_embedding;
   DeviceBuffer previous_video_velocity_f32;
   DeviceBuffer previous_audio_velocity_f32;
@@ -1389,13 +1400,17 @@ struct DenoiserSession::Impl {
   float cfg_scale{1.0F};
   float hf_detail_boost{0.0F};
   float hf_detail_start_ratio{0.60F};
+  std::size_t max_rows_capacity{0};
+  std::size_t max_condition_rows_capacity{0};
   DitAttentionHints attention_hints;
   DitAttentionHints uncond_attention_hints;
   std::shared_ptr<const DitLoras> loras;
 
   [[nodiscard]] std::size_t MaxLayoutRows() const noexcept {
-    return cfg_scale > 1.0F ? std::max(layout.rows(), uncond_layout.rows())
-                            : layout.rows();
+    const std::size_t base_rows =
+        cfg_scale > 1.0F ? std::max(layout.rows(), uncond_layout.rows())
+                         : layout.rows();
+    return std::max(base_rows, max_rows_capacity);
   }
 
   ~Impl() {
@@ -2501,12 +2516,14 @@ struct DenoiserSession::Impl {
         static_cast<std::size_t>(geometry.temporal.audio_latent_frames);
     const std::size_t video_rows = layout.video_target_rows;
     const std::size_t audio_rows = layout.audio_target_rows;
+    const std::size_t cond_cap_rows =
+        std::max(layout.video_condition_rows, max_condition_rows_capacity);
     const std::size_t condition_elements =
-        layout.video_condition_rows * kH3VideoPatchWidth;
+        cond_cap_rows * kH3VideoPatchWidth;
     const std::size_t max_rows = MaxLayoutRows();
     const std::size_t hidden_elements = max_rows * kDitHiddenSize;
     const std::size_t maximum_projection_rows =
-        std::max({video_rows, audio_rows, layout.video_condition_rows});
+        std::max({video_rows, audio_rows, cond_cap_rows});
     const auto bf16 = [](std::size_t elements) {
       return elements * sizeof(std::uint16_t);
     };
@@ -2550,7 +2567,7 @@ struct DenoiserSession::Impl {
     audio_rows_host.resize(audio_elements);
     forward_history.reserve(static_cast<std::size_t>(schedule.evaluations()) +
                             16U);
-    const std::array<const DeviceBuffer*, 22> buffers = {
+    const std::array<const DeviceBuffer*, 24> buffers = {
         &video_sample,
         &audio_sample,
         &condition_sample,
@@ -2563,6 +2580,8 @@ struct DenoiserSession::Impl {
         &uncond_audio_velocity_f32,
         &uncond_rope_cos_device,
         &uncond_rope_sin_device,
+        &cond_rope_cos_override,
+        &cond_rope_sin_override,
         &previous_video_velocity_f32,
         &previous_audio_velocity_f32,
         &cond_teacache.residual,
@@ -2658,9 +2677,15 @@ struct DenoiserSession::Impl {
         use_uncond ? uncond_row_maps[static_cast<std::size_t>(step)]
                    : row_maps[static_cast<std::size_t>(step)];
     const float* active_rope_cos_f32 =
-        use_uncond ? uncond_rope_cos_device.As<float>() : nullptr;
+        use_uncond ? uncond_rope_cos_device.As<float>()
+                   : (cond_rope_cos_override.bytes() != 0
+                          ? cond_rope_cos_override.As<float>()
+                          : nullptr);
     const float* active_rope_sin_f32 =
-        use_uncond ? uncond_rope_sin_device.As<float>() : nullptr;
+        use_uncond ? uncond_rope_sin_device.As<float>()
+                   : (cond_rope_sin_override.bytes() != 0
+                          ? cond_rope_sin_override.As<float>()
+                          : nullptr);
     DeviceBuffer& out_video_velocity =
         use_uncond ? uncond_video_velocity_f32 : video_velocity_f32;
     DeviceBuffer& out_audio_velocity =
@@ -2962,6 +2987,54 @@ struct DenoiserSession::Impl {
   }
 };
 
+namespace {
+
+DitAttentionHints BuildDitAttentionHints(
+    const PackedLayout& l, std::span<const ConditionBlock> cond_blocks,
+    bool dense) {
+  std::size_t prefix = l.text_rows;
+  if (!cond_blocks.empty()) {
+    for (const ConditionBlock& cb : cond_blocks) {
+      if (cb.latent_frames > 1) {
+        break;
+      }
+      prefix += static_cast<std::size_t>(cb.latent_height / 2) *
+                static_cast<std::size_t>(cb.latent_width / 2);
+    }
+  } else if (l.video_condition_rows > 0) {
+    prefix += l.video_condition_rows;
+  } else {
+    prefix += l.audio_target_rows;
+  }
+  DitAttentionHints hints;
+  hints.protected_prefix_rows = std::max<std::size_t>(2048U, prefix);
+  hints.audio_begin_row = l.text_rows + l.video_condition_rows;
+  hints.audio_end_row = hints.audio_begin_row + l.audio_target_rows;
+  hints.video_begin_row = hints.audio_end_row;
+  hints.video_frame_rows = static_cast<std::size_t>(l.latent_height / 2) *
+                           static_cast<std::size_t>(l.latent_width / 2);
+  hints.force_dense = dense;
+  return hints;
+}
+
+std::optional<PackedLayout> BuildConditioningLayout(
+    std::size_t text_rows, const GenerationGeometry& geometry,
+    const DenoiserConditioning& conditioning, double target_origin,
+    std::string* error) {
+  if (!conditioning.condition_blocks.empty()) {
+    return BuildReferenceLayout(text_rows, geometry,
+                                conditioning.condition_blocks, target_origin,
+                                error);
+  }
+  if (!conditioning.anchor_temporal.empty()) {
+    return BuildKeyframeLayout(text_rows, geometry,
+                               conditioning.anchor_temporal, error);
+  }
+  return BuildTextOnlyLayout(text_rows, geometry, error);
+}
+
+}  // namespace
+
 DenoiserSession::DenoiserSession(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 DenoiserSession::~DenoiserSession() = default;
@@ -3000,6 +3073,8 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
       (conditioned != (options.condition_video_rows != 0)) ||
       conditioning.condition_rows.size() !=
           options.condition_video_rows * kH3VideoPatchWidth ||
+      (options.custom_schedule.has_value() &&
+       options.custom_schedule->evaluations() != options.evaluations) ||
       IsCancelled(cancellation)) {
     SetError(error, "invalid MiniMax H3 denoiser creation arguments");
     return nullptr;
@@ -3007,18 +3082,12 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   const double target_origin = conditioning.target_temporal_origin > 0.0
                                    ? conditioning.target_temporal_origin
                                    : static_cast<double>(options.text_rows);
-  auto layout =
-      has_blocks
-          ? BuildReferenceLayout(options.text_rows, options.geometry,
-                                 conditioning.condition_blocks, target_origin,
-                                 error)
-          : (has_anchors
-                 ? BuildKeyframeLayout(options.text_rows, options.geometry,
-                                       conditioning.anchor_temporal, error)
-                 : BuildTextOnlyLayout(options.text_rows, options.geometry,
-                                       error));
-  auto schedule =
-      BuildServingSchedule(options.evaluations, options.geometry, error);
+  auto layout = BuildConditioningLayout(options.text_rows, options.geometry,
+                                        conditioning, target_origin, error);
+  std::optional<SigmaSchedule> schedule =
+      options.custom_schedule.has_value()
+          ? options.custom_schedule
+          : BuildServingSchedule(options.evaluations, options.geometry, error);
   if (!layout || !schedule) {
     return nullptr;
   }
@@ -3082,46 +3151,17 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   impl->cfg_scale = options.cfg_scale;
   impl->hf_detail_boost = options.hf_detail_boost;
   impl->hf_detail_start_ratio = options.hf_detail_start_ratio;
-  auto compute_protected_prefix =
-      [](const PackedLayout& l, std::span<const ConditionBlock> cond_blocks) {
-        std::size_t prefix = l.text_rows;
-        if (!cond_blocks.empty()) {
-          for (const ConditionBlock& cb : cond_blocks) {
-            if (cb.latent_frames > 1) {
-              break;
-            }
-            prefix += static_cast<std::size_t>(cb.latent_height / 2) *
-                      static_cast<std::size_t>(cb.latent_width / 2);
-          }
-        } else if (l.video_condition_rows > 0) {
-          prefix += l.video_condition_rows;
-        } else {
-          prefix += l.audio_target_rows;
-        }
-        return std::max<std::size_t>(2048U, prefix);
-      };
-  auto build_attention_hints =
-      [&compute_protected_prefix, dense = options.dense_attention](
-          const PackedLayout& l, std::span<const ConditionBlock> cond_blocks) {
-        DitAttentionHints hints;
-        hints.protected_prefix_rows = compute_protected_prefix(l, cond_blocks);
-        hints.audio_begin_row = l.text_rows + l.video_condition_rows;
-        hints.audio_end_row = hints.audio_begin_row + l.audio_target_rows;
-        hints.video_begin_row = hints.audio_end_row;
-        hints.video_frame_rows = static_cast<std::size_t>(l.latent_height / 2) *
-                                 static_cast<std::size_t>(l.latent_width / 2);
-        hints.force_dense = dense;
-        return hints;
-      };
-  impl->attention_hints =
-      build_attention_hints(impl->layout, conditioning.condition_blocks);
+  impl->max_rows_capacity = options.max_rows_capacity;
+  impl->max_condition_rows_capacity = options.max_condition_rows_capacity;
+  impl->attention_hints = BuildDitAttentionHints(
+      impl->layout, conditioning.condition_blocks, options.dense_attention);
   if (use_cfg) {
     const std::span<const ConditionBlock> uncond_blocks =
         !conditioning.uncond_condition_blocks.empty()
             ? conditioning.uncond_condition_blocks
             : conditioning.condition_blocks;
-    impl->uncond_attention_hints =
-        build_attention_hints(impl->uncond_layout, uncond_blocks);
+    impl->uncond_attention_hints = BuildDitAttentionHints(
+        impl->uncond_layout, uncond_blocks, options.dense_attention);
   }
   impl->loras = options.loras;
   impl->base_telemetry.row_parallel_attention = options.row_parallel_attention;
@@ -3261,7 +3301,7 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     const CancellationToken* cancellation, DenoiserProgress progress,
     void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
     void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-    std::string* error) {
+    std::string* error, const DenoiserPrefixContext* prefix_context) {
   const Faults faults_before = ReadFaults();
   if (impl_ == nullptr || start_step < 0 ||
       start_step > impl_->schedule.evaluations()) {
@@ -3280,6 +3320,129 @@ bool DenoiserSession::DenoiseWithCheckpoints(
           : std::span<const float>(audio_latent);
   if (!impl_->UploadLatents(upload_video, upload_audio, error)) {
     return false;
+  }
+
+  int prefix_video_latents = 0;
+  int prefix_video_feather = 0;
+  std::size_t prefix_video_floats_per_frame = 0;
+  DeviceBuffer prefix_video_clean;
+  DeviceBuffer prefix_video_noise;
+  int prefix_audio_latents = 0;
+  int prefix_audio_feather = 0;
+  DeviceBuffer prefix_audio_clean;
+  DeviceBuffer prefix_audio_noise;
+
+  if (prefix_context != nullptr) {
+    const int total_video_t = impl_->geometry.temporal.video_latent_frames;
+    const int lh = impl_->geometry.latent_height;
+    const int lw = impl_->geometry.latent_width;
+    if (prefix_context->video_prefix_latents > 0 &&
+        !prefix_context->video_latent.empty()) {
+      prefix_video_latents = prefix_context->video_prefix_latents;
+      if (prefix_video_latents >= total_video_t) {
+        SetError(error, "MiniMax H3 video prefix exceeds segment video latents");
+        return false;
+      }
+      prefix_video_feather =
+          std::clamp(prefix_context->video_feather_latents, 0,
+                     prefix_video_latents);
+      prefix_video_floats_per_frame =
+          static_cast<std::size_t>(lh / 2) * static_cast<std::size_t>(lw / 2) *
+          kH3VideoPatchWidth;
+      const std::size_t prefix_elems =
+          static_cast<std::size_t>(prefix_video_latents) *
+          prefix_video_floats_per_frame;
+      if (prefix_context->video_latent.size() != prefix_elems) {
+        SetError(error, "invalid MiniMax H3 video prefix latent size");
+        return false;
+      }
+      std::vector<float> clean_rows(prefix_elems);
+      std::vector<float> noise_prefix_latent(prefix_elems);
+      std::vector<float> noise_rows(prefix_elems);
+      const std::size_t hw =
+          static_cast<std::size_t>(lh) * static_cast<std::size_t>(lw);
+      for (std::size_t c = 0; c < kH3VideoLatentChannels; ++c) {
+        const float* src =
+            video_latent.data() + (c * static_cast<std::size_t>(total_video_t)) * hw;
+        float* dst =
+            noise_prefix_latent.data() +
+            (c * static_cast<std::size_t>(prefix_video_latents)) * hw;
+        std::copy_n(src, static_cast<std::size_t>(prefix_video_latents) * hw,
+                    dst);
+      }
+      if (!PatchifyVideo(prefix_context->video_latent, kH3VideoLatentChannels,
+                         prefix_video_latents, lh, lw, clean_rows, error) ||
+          !PatchifyVideo(noise_prefix_latent, kH3VideoLatentChannels,
+                         prefix_video_latents, lh, lw, noise_rows, error) ||
+          !prefix_video_clean.Allocate(prefix_elems * sizeof(float), error) ||
+          !prefix_video_noise.Allocate(prefix_elems * sizeof(float), error) ||
+          !impl_->CopyAsync(prefix_video_clean.data(), clean_rows.data(),
+                            prefix_elems * sizeof(float),
+                            hipMemcpyHostToDevice,
+                            "upload H3 video prefix clean", error) ||
+          !impl_->CopyAsync(prefix_video_noise.data(), noise_rows.data(),
+                            prefix_elems * sizeof(float),
+                            hipMemcpyHostToDevice,
+                            "upload H3 video prefix noise", error)) {
+        return false;
+      }
+    }
+    const int total_audio_t = impl_->geometry.temporal.audio_latent_frames;
+    if (prefix_context->audio_prefix_latents > 0 &&
+        !prefix_context->audio_latent.empty()) {
+      prefix_audio_latents = prefix_context->audio_prefix_latents;
+      if (prefix_audio_latents >= total_audio_t) {
+        SetError(error, "MiniMax H3 audio prefix exceeds segment audio latents");
+        return false;
+      }
+      prefix_audio_feather =
+          std::clamp(prefix_context->audio_feather_latents, 0,
+                     prefix_audio_latents);
+      const std::size_t prefix_elems =
+          kH3AudioLatentChannels * 2U *
+          static_cast<std::size_t>(prefix_audio_latents);
+      if (prefix_context->audio_latent.size() != prefix_elems) {
+        SetError(error, "invalid MiniMax H3 audio prefix latent size");
+        return false;
+      }
+      std::vector<float> clean_rows(prefix_elems);
+      std::vector<float> noise_prefix_latent(prefix_elems);
+      std::vector<float> noise_rows(prefix_elems);
+      for (std::size_t c = 0; c < kH3AudioLatentChannels; ++c) {
+        for (std::size_t s = 0; s < 2U; ++s) {
+          const float* src =
+              audio_latent.data() +
+              (c * 2U + s) * static_cast<std::size_t>(total_audio_t);
+          float* dst =
+              noise_prefix_latent.data() +
+              (c * 2U + s) * static_cast<std::size_t>(prefix_audio_latents);
+          std::copy_n(src, static_cast<std::size_t>(prefix_audio_latents), dst);
+        }
+      }
+      if (!PackAudio(prefix_context->audio_latent, kH3AudioLatentChannels,
+                     prefix_audio_latents, clean_rows, error) ||
+          !PackAudio(noise_prefix_latent, kH3AudioLatentChannels,
+                     prefix_audio_latents, noise_rows, error) ||
+          !prefix_audio_clean.Allocate(prefix_elems * sizeof(float), error) ||
+          !prefix_audio_noise.Allocate(prefix_elems * sizeof(float), error) ||
+          !impl_->CopyAsync(prefix_audio_clean.data(), clean_rows.data(),
+                            prefix_elems * sizeof(float),
+                            hipMemcpyHostToDevice,
+                            "upload H3 audio prefix clean", error) ||
+          !impl_->CopyAsync(prefix_audio_noise.data(), noise_rows.data(),
+                            prefix_elems * sizeof(float),
+                            hipMemcpyHostToDevice,
+                            "upload H3 audio prefix noise", error)) {
+        return false;
+      }
+    }
+    if (prefix_video_latents > 0 || prefix_audio_latents > 0) {
+      const hipError_t prefix_sync = hipStreamSynchronize(impl_->stream);
+      if (prefix_sync != hipSuccess) {
+        SetError(error, HipError("synchronize H3 prefix upload", prefix_sync));
+        return false;
+      }
+    }
   }
   impl_->cond_teacache.valid = false;
   impl_->cond_teacache.accum = 0.0F;
@@ -3442,6 +3605,29 @@ bool DenoiserSession::DenoiseWithCheckpoints(
                         plan.audio_extrapolation, impl_->stream, error)) {
       return false;
     }
+    if (prefix_video_latents > 0) {
+      const float next_video_sigma =
+          impl_->schedule.video[static_cast<std::size_t>(step + 1)];
+      if (!HipApplyVideoPrefixInpaint(
+              impl_->video_sample.data(), prefix_video_clean.data(),
+              prefix_video_noise.data(), prefix_video_latents,
+              prefix_video_feather, prefix_video_floats_per_frame,
+              next_video_sigma, impl_->stream, error)) {
+        return false;
+      }
+    }
+    if (prefix_audio_latents > 0) {
+      const float next_audio_sigma =
+          impl_->schedule.audio[static_cast<std::size_t>(step + 1)];
+      if (!HipApplyAudioPrefixInpaint(
+              impl_->audio_sample.data(), prefix_audio_clean.data(),
+              prefix_audio_noise.data(),
+              impl_->geometry.temporal.audio_latent_frames,
+              prefix_audio_latents, prefix_audio_feather,
+              kH3AudioLatentChannels, next_audio_sigma, impl_->stream, error)) {
+        return false;
+      }
+    }
     const hipError_t status = hipStreamSynchronize(impl_->stream);
     if (status != hipSuccess) {
       SetError(error, HipError("synchronize H3 Euler step", status));
@@ -3575,6 +3761,147 @@ bool DenoiserSession::DenoiseWithCheckpoints(
   impl_->base_telemetry.swap_bytes =
       std::max(impl_->base_telemetry.swap_bytes, ReadSwapBytes());
   impl_->PublishTelemetry(telemetry);
+  return true;
+}
+
+bool DenoiserSession::UpdateConditioning(
+    std::size_t text_rows, std::size_t condition_video_rows,
+    const DenoiserConditioning& conditioning,
+    const CancellationToken* cancellation, std::string* error) {
+  if (impl_ == nullptr || impl_->cfg_scale > 1.0F || text_rows == 0 ||
+      conditioning.layer50.size() != text_rows * kH3TextConditionWidth ||
+      (!conditioning.tags.empty() && conditioning.tags.size() != text_rows) ||
+      (!conditioning.anchor_temporal.empty() &&
+       !conditioning.condition_blocks.empty()) ||
+      ((!conditioning.anchor_temporal.empty() ||
+        !conditioning.condition_blocks.empty()) !=
+       (condition_video_rows != 0)) ||
+      conditioning.condition_rows.size() !=
+          condition_video_rows * kH3VideoPatchWidth ||
+      IsCancelled(cancellation)) {
+    SetError(error, "invalid MiniMax H3 conditioning update arguments");
+    return false;
+  }
+  const bool was_conditioned = impl_->layout.video_condition_rows != 0;
+  const bool now_conditioned = condition_video_rows != 0;
+  if (was_conditioned != now_conditioned) {
+    SetError(error,
+             "MiniMax H3 conditioning update cannot change conditioned mode");
+    return false;
+  }
+
+  const double target_origin = conditioning.target_temporal_origin > 0.0
+                                   ? conditioning.target_temporal_origin
+                                   : static_cast<double>(text_rows);
+  auto new_layout = BuildConditioningLayout(
+      text_rows, impl_->geometry, conditioning, target_origin, error);
+  if (!new_layout) {
+    return false;
+  }
+  if (now_conditioned &&
+      new_layout->video_condition_rows != condition_video_rows) {
+    SetError(error, "MiniMax H3 anchor rows differ from the packed layout");
+    return false;
+  }
+  const std::size_t max_rows = impl_->MaxLayoutRows();
+  const std::size_t max_cond_rows = std::max(
+      impl_->layout.video_condition_rows, impl_->max_condition_rows_capacity);
+  if (new_layout->rows() > max_rows ||
+      new_layout->video_condition_rows > max_cond_rows) {
+    SetError(error,
+             "MiniMax H3 conditioning update exceeds session row capacity");
+    return false;
+  }
+
+  std::vector<std::uint8_t> new_tags(conditioning.tags.begin(),
+                                     conditioning.tags.end());
+  if (new_tags.empty()) {
+    new_tags.assign(text_rows, 1);
+  }
+  std::vector<std::vector<std::uint32_t>> new_row_maps;
+  new_row_maps.reserve(static_cast<std::size_t>(impl_->schedule.evaluations()));
+  for (int step = 0; step < impl_->schedule.evaluations(); ++step) {
+    auto rows = BuildModulationRowMap(impl_->time_rows, step, *new_layout,
+                                      new_tags, error);
+    if (!rows) {
+      return false;
+    }
+    new_row_maps.push_back(std::move(*rows));
+  }
+
+  struct StagingGuard {
+    DenoiserSession::Impl* impl{nullptr};
+    ~StagingGuard() {
+      if (impl != nullptr) {
+        impl->gemm.Reset();
+        if (impl->staging != nullptr) {
+          (void)hipHostFree(impl->staging);
+          impl->staging = nullptr;
+        }
+      }
+    }
+  } staging_guard{impl_.get()};
+
+  if (impl_->staging == nullptr) {
+    const hipError_t status = hipHostMalloc(
+        &impl_->staging, kWeightStagingBytes, hipHostMallocDefault);
+    if (status != hipSuccess) {
+      SetError(error, HipError("allocate H3 conditioning staging", status));
+      return false;
+    }
+  }
+
+  std::vector<std::uint16_t> new_refined_text;
+  if (!impl_->RefineText(conditioning.layer50, new_layout->text_rows,
+                         &new_refined_text, cancellation, error)) {
+    return false;
+  }
+
+  std::vector<float> rope_cos;
+  std::vector<float> rope_sin;
+  if (!impl_->BuildRopeF32(*new_layout, &rope_cos, &rope_sin, error)) {
+    return false;
+  }
+  if (rope_cos.size() < max_rows * kDitRopeHalf) {
+    rope_cos.resize(max_rows * kDitRopeHalf, 0.0F);
+    rope_sin.resize(max_rows * kDitRopeHalf, 0.0F);
+  }
+  const std::size_t rope_bytes = rope_cos.size() * sizeof(float);
+  if ((impl_->cond_rope_cos_override.bytes() < rope_bytes &&
+       !impl_->cond_rope_cos_override.Allocate(rope_bytes, error)) ||
+      (impl_->cond_rope_sin_override.bytes() < rope_bytes &&
+       !impl_->cond_rope_sin_override.Allocate(rope_bytes, error)) ||
+      !impl_->CopyAsync(impl_->cond_rope_cos_override.data(), rope_cos.data(),
+                        rope_bytes, hipMemcpyHostToDevice,
+                        "copy H3 cond override FP32 RoPE cos", error) ||
+      !impl_->CopyAsync(impl_->cond_rope_sin_override.data(), rope_sin.data(),
+                        rope_bytes, hipMemcpyHostToDevice,
+                        "copy H3 cond override FP32 RoPE sin", error)) {
+    return false;
+  }
+
+  impl_->condition_rows_host.assign(conditioning.condition_rows.begin(),
+                                    conditioning.condition_rows.end());
+  if (!impl_->UploadConditionRows(error)) {
+    return false;
+  }
+  if (impl_->condition_rows_host.empty()) {
+    const hipError_t rope_sync = hipStreamSynchronize(impl_->stream);
+    if (rope_sync != hipSuccess) {
+      SetError(error, HipError("synchronize H3 override RoPE upload", rope_sync));
+      return false;
+    }
+  }
+
+  impl_->layout = std::move(*new_layout);
+  impl_->text_tags = std::move(new_tags);
+  impl_->row_maps = std::move(new_row_maps);
+  impl_->refined_text_host = std::move(new_refined_text);
+  impl_->attention_hints = BuildDitAttentionHints(
+      impl_->layout, conditioning.condition_blocks, impl_->dense_attention);
+  impl_->cond_teacache.valid = false;
+  impl_->cond_teacache.accum = 0.0F;
+  impl_->cond_teacache.consecutive_skips = 0;
   return true;
 }
 

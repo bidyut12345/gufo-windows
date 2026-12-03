@@ -27,8 +27,12 @@ inline constexpr int kH3FramesPerSecond = 24;
 inline constexpr int kH3AudioLatentFramesPerSecond = 40;
 inline constexpr int kH3VaeSpatialRatio = 16;
 inline constexpr int kH3MaximumFrames = 345;
-inline constexpr int kH3MaximumTotalFrames = 1450;
+inline constexpr int kH3MultiSegmentMaxFrames = 124;
+inline constexpr int kH3MaximumTotalFrames = 7213;
 inline constexpr int kH3MaximumEvaluations = 1000;
+inline constexpr int kH3DefaultOverlapLatents = 7;
+inline constexpr int kH3MinimumOverlapLatents = 0;
+inline constexpr int kH3MaximumOverlapLatents = 22;
 
 struct TemporalShape {
   int frames{0};
@@ -47,13 +51,25 @@ struct GenerationGeometry {
 [[nodiscard]] int AlignFrameCount(int requested_frames) noexcept;
 [[nodiscard]] int VideoLatentFrameCount(int frame_count) noexcept;
 [[nodiscard]] int VideoEncoderLatentFrameCount(int frame_count) noexcept;
+struct SegmentOverlapPlan {
+  int video_latents{0};
+  int pixel_frames{1};
+  int audio_latents{0};
+};
+
+[[nodiscard]] SegmentOverlapPlan ResolveSegmentOverlap(
+    int max_seg_frames,
+    int requested_overlap_latents = kH3DefaultOverlapLatents) noexcept;
+
 /// Splits an aligned total frame count (<= kH3MaximumTotalFrames) into
-/// sequential FL2VA segments of <= kH3MaximumFrames (each 17n + 5). Adjacent
-/// segments share 1 boundary frame (last frame of segment k becomes first_frame
-/// of segment k+1), so the combined frame count minus (segments.size() - 1)
-/// is >= total_frames; any small tail excess is trimmed from the last segment.
+/// sequential FL2VA segments: <= kH3MaximumFrames in a single pass, or
+/// <= segment_seconds aligned (default 5s / 124 frames) when > kH3MaximumFrames.
+/// Adjacent segments overlap by `ResolveSegmentOverlap(...).pixel_frames`
+/// frames so latent context and boundary frames blend smoothly.
 [[nodiscard]] std::optional<std::vector<int>> PlanGenerationSegments(
-    int total_frames, std::string* error = nullptr);
+    int total_frames, std::string* error = nullptr,
+    double segment_seconds = 5.0,
+    int overlap_latents = kH3DefaultOverlapLatents);
 [[nodiscard]] std::optional<GenerationGeometry> ResolveGenerationGeometry(
     int width, int height, int requested_frames, std::string* error = nullptr);
 
@@ -84,6 +100,9 @@ struct SigmaSchedule {
     int evaluations, std::string* error = nullptr);
 [[nodiscard]] std::optional<SigmaSchedule> BuildServingSchedule(
     int evaluations, const GenerationGeometry& geometry,
+    std::string* error = nullptr);
+[[nodiscard]] std::optional<SigmaSchedule> BuildTruncatedServingSchedule(
+    int evaluations, float start_sigma, const GenerationGeometry& geometry,
     std::string* error = nullptr);
 
 struct TimeRowSchedule {
@@ -270,6 +289,19 @@ struct EulerStepPlan {
                                             int patch_cols, int patch_width,
                                             float boost, void* stream,
                                             std::string* error = nullptr);
+
+// Flow-matching prefix inpainting for video [prefix_frames, floats_per_frame]
+// and audio [2, total_time_frames, channels] in packed device F32.
+[[nodiscard]] bool HipApplyVideoPrefixInpaint(
+    void* sample_f32, const void* clean_prefix_f32,
+    const void* init_noise_prefix_f32, int prefix_frames, int feather_frames,
+    std::size_t floats_per_frame, float sigma_next, void* stream,
+    std::string* error = nullptr);
+[[nodiscard]] bool HipApplyAudioPrefixInpaint(
+    void* sample_f32, const void* clean_prefix_f32,
+    const void* init_noise_prefix_f32, int total_time_frames, int prefix_frames,
+    int feather_frames, int channels, float sigma_next, void* stream,
+    std::string* error = nullptr);
 
 }  // namespace gufo::minimax_h3
 

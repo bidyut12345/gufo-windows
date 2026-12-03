@@ -131,10 +131,18 @@ def _build_tracks(
     detector_path: str,
     embedder_path: str,
 ) -> list[dict[str, Any]]:
+    max_side = 640
+    det_scale = 1.0
+    det_w, det_h = width, height
+    if max(width, height) > max_side:
+        det_scale = float(max_side) / float(max(width, height))
+        det_w = max(32, int(round(width * det_scale)))
+        det_h = max(32, int(round(height * det_scale)))
+
     detector = cv2.FaceDetectorYN.create(
         detector_path,
         "",
-        (width, height),
+        (det_w, det_h),
         score_threshold=0.28,
         nms_threshold=0.35,
         top_k=5000,
@@ -143,27 +151,44 @@ def _build_tracks(
 
     tracks: list[dict[str, Any]] = []
     frame_bytes = width * height * 3
+    frame_stride = 2
+
+    def _extract_feat(bgr_img: np.ndarray, row_full: np.ndarray) -> np.ndarray | None:
+        try:
+            aligned = recognizer.alignCrop(bgr_img, row_full)
+            return _l2_normalize(recognizer.feature(aligned))
+        except Exception:
+            return None
 
     with open(raw_rgb_path, "rb") as f:
         for t in range(frame_count):
+            if t != 0 and t != frame_count - 1 and (t % frame_stride != 0):
+                continue
+            f.seek(t * frame_bytes)
             buf = f.read(frame_bytes)
             if len(buf) < frame_bytes:
                 break
             rgb = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3))
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            _, faces = detector.detect(bgr)
+            det_img = (
+                cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                if det_scale != 1.0
+                else bgr
+            )
+            _, faces = detector.detect(det_img)
             if faces is None or len(faces) == 0:
                 continue
 
+            faces_full = np.asarray(faces, dtype=np.float32).copy()
+            if det_scale != 1.0:
+                inv_scale = 1.0 / det_scale
+                faces_full[:, 0:4] *= inv_scale
+                faces_full[:, 4:14] *= inv_scale
+
             dets: list[dict[str, Any]] = []
-            for row in faces:
+            for row in faces_full:
                 x, y, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
                 if w < 12.0 or h < 12.0:
-                    continue
-                try:
-                    aligned = recognizer.alignCrop(bgr, row)
-                    feat = _l2_normalize(recognizer.feature(aligned))
-                except Exception:
                     continue
                 cx = x + 0.5 * w
                 cy = y + 0.5 * h
@@ -175,7 +200,8 @@ def _build_tracks(
                         "w": w,
                         "h": h,
                         "size": size,
-                        "feat": feat,
+                        "row": row,
+                        "feat": None,
                         "score": float(row[14]),
                     }
                 )
@@ -183,13 +209,80 @@ def _build_tracks(
             if not dets:
                 continue
 
-            # Associate detections greedily with active tracks (gap <= 16 frames)
+            used_tracks: set[int] = set()
+            used_dets: set[int] = set()
+
+            # Fast unambiguous spatial pass: avoid running SFace on every frame
+            # when a face moves cleanly along an established track.
+            active_tracks = [
+                (tr_idx, tr)
+                for tr_idx, tr in enumerate(tracks)
+                if 0 < (t - tr["last_frame"]) <= 6
+            ]
+            for tr_idx, tr in active_tracks:
+                nearby_dets: list[tuple[float, int]] = []
+                for det_idx, det in enumerate(dets):
+                    if det_idx in used_dets:
+                        continue
+                    denom = max(32.0, tr["last_size"], det["size"])
+                    dist = math.hypot(det["cx"] - tr["last_cx"], det["cy"] - tr["last_cy"]) / denom
+                    if dist < 1.2:
+                        nearby_dets.append((dist, det_idx))
+                if len(nearby_dets) != 1 or nearby_dets[0][0] >= 0.55:
+                    continue
+                best_det_idx = nearby_dets[0][1]
+                best_det = dets[best_det_idx]
+                competing_tracks = 0
+                for other_idx, other_tr in active_tracks:
+                    if other_idx == tr_idx:
+                        continue
+                    denom = max(32.0, other_tr["last_size"], best_det["size"])
+                    odist = math.hypot(best_det["cx"] - other_tr["last_cx"], best_det["cy"] - other_tr["last_cy"]) / denom
+                    if odist < 1.2:
+                        competing_tracks += 1
+                if competing_tracks > 0:
+                    continue
+
+                if (t - tr["last_embed_frame"]) >= 6 or tr["embed_count"] < 3:
+                    feat = _extract_feat(bgr, best_det["row"])
+                    if feat is not None:
+                        best_det["feat"] = feat
+                        tr["feat_sum"] = tr["feat_sum"] + feat
+                        tr["mean_feat"] = _l2_normalize(tr["feat_sum"])
+                        tr["last_embed_frame"] = t
+                        tr["embed_count"] += 1
+
+                used_tracks.add(tr_idx)
+                used_dets.add(best_det_idx)
+                tr["dets"][t] = {
+                    k: best_det[k] for k in ("cx", "cy", "w", "h", "size", "feat", "score")
+                }
+                tr["last_frame"] = t
+                tr["last_cx"] = best_det["cx"]
+                tr["last_cy"] = best_det["cy"]
+                tr["last_size"] = best_det["size"]
+
+            # Extract SFace embeddings only for remaining unmatched/ambiguous detections.
+            remaining_dets: list[int] = []
+            for det_idx, det in enumerate(dets):
+                if det_idx in used_dets:
+                    continue
+                feat = _extract_feat(bgr, det["row"])
+                if feat is None:
+                    continue
+                det["feat"] = feat
+                remaining_dets.append(det_idx)
+
+            # Associate remaining detections greedily with active tracks (gap <= 16 frames)
             candidates: list[tuple[float, int, int]] = []
             for tr_idx, tr in enumerate(tracks):
+                if tr_idx in used_tracks:
+                    continue
                 gap = t - tr["last_frame"]
                 if gap <= 0 or gap > 16:
                     continue
-                for det_idx, det in enumerate(dets):
+                for det_idx in remaining_dets:
+                    det = dets[det_idx]
                     denom = max(32.0, tr["last_size"], det["size"])
                     dist = math.hypot(det["cx"] - tr["last_cx"], det["cy"] - tr["last_cy"]) / denom
                     if dist > 1.8:
@@ -201,8 +294,6 @@ def _build_tracks(
                     candidates.append((cost, tr_idx, det_idx))
 
             candidates.sort(key=lambda item: item[0])
-            used_tracks: set[int] = set()
-            used_dets: set[int] = set()
             for _, tr_idx, det_idx in candidates:
                 if tr_idx in used_tracks or det_idx in used_dets:
                     continue
@@ -210,30 +301,42 @@ def _build_tracks(
                 used_dets.add(det_idx)
                 tr = tracks[tr_idx]
                 det = dets[det_idx]
-                tr["dets"][t] = det
+                tr["dets"][t] = {
+                    k: det[k] for k in ("cx", "cy", "w", "h", "size", "feat", "score")
+                }
                 tr["last_frame"] = t
                 tr["last_cx"] = det["cx"]
                 tr["last_cy"] = det["cy"]
                 tr["last_size"] = det["size"]
                 tr["feat_sum"] = tr["feat_sum"] + det["feat"]
                 tr["mean_feat"] = _l2_normalize(tr["feat_sum"])
+                tr["last_embed_frame"] = t
+                tr["embed_count"] += 1
 
-            for det_idx, det in enumerate(dets):
+            for det_idx in remaining_dets:
                 if det_idx in used_dets:
                     continue
+                det = dets[det_idx]
                 tracks.append(
                     {
-                        "dets": {t: det},
+                        "dets": {
+                            t: {
+                                k: det[k]
+                                for k in ("cx", "cy", "w", "h", "size", "feat", "score")
+                            }
+                        },
                         "last_frame": t,
                         "last_cx": det["cx"],
                         "last_cy": det["cy"],
                         "last_size": det["size"],
                         "feat_sum": det["feat"].copy(),
                         "mean_feat": det["feat"].copy(),
+                        "last_embed_frame": t,
+                        "embed_count": 1,
                     }
                 )
 
-    min_dets = min(4, max(1, frame_count))
+    min_dets = min(3, max(1, (frame_count + frame_stride - 1) // frame_stride))
     return [tr for tr in tracks if len(tr["dets"]) >= min_dets]
 
 
@@ -254,7 +357,11 @@ def _assign_references(
     # Similarity matrix track_idx x ref_idx (max across multi-view faces in each ref)
     sim_mat = np.full((len(tracks), len(ref_feats)), -1.0, dtype=np.float64)
     for ti, tr in enumerate(tracks):
-        det_feats = [d["feat"] for d in tr["dets"].values()]
+        det_feats = [d["feat"] for d in tr["dets"].values() if d.get("feat") is not None]
+        if not det_feats and tr.get("mean_feat") is not None:
+            det_feats = [tr["mean_feat"]]
+        if not det_feats:
+            continue
         for r in non_empty_refs:
             r_list = ref_feats[r]
             frame_sims = [

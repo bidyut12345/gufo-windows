@@ -162,6 +162,64 @@ void TestMultimodalInlineSplicing(const h3::Tokenizer& tokenizer) {
         "fallback prefix multimodal presentation succeeds");
   Check(prefix_pres.image_rows.size() == expected_pads,
         "fallback prefix preserves all vision pad rows");
+
+  // 3-reference mixed inline/unreferenced order (blocks with distinct sizes).
+  const std::vector<h3::MultimodalBlock> three_blocks{
+      {.prefix_label = "<Picture 1>: ",
+       .is_video = false,
+       .grid_h = 32,
+       .grid_w = 32},
+      {.prefix_label = "<Picture 2>: ",
+       .is_video = false,
+       .grid_h = 32,
+       .grid_w = 48},
+      {.prefix_label = "<Picture 3>: ",
+       .is_video = false,
+       .grid_h = 48,
+       .grid_w = 64},
+  };
+  const std::size_t expected_three_pads =
+      16U * 16U + 16U * 24U + 24U * 32U;
+
+  h3::KeyframePresentation unref_scene_pres;
+  Check(h3::BuildMultimodalPresentation(
+            tokenizer, "@Image1 looking at @Image2 in a park", three_blocks,
+            &unref_scene_pres, &error),
+        "3-block presentation with unreferenced 3rd image succeeds");
+  Check(unref_scene_pres.image_rows.size() == expected_three_pads,
+        "3-block presentation preserves all vision pad rows");
+  Check(unref_scene_pres.block_order == std::vector<std::size_t>({2U, 0U, 1U}),
+        "3-block presentation records unreferenced-first block_order");
+  if (unref_scene_pres.block_order.size() == 3U &&
+      unref_scene_pres.image_rows.size() == expected_three_pads) {
+    // First emitted block is block 2 (48x64 -> 24x32 merged grid = 768 rows):
+    // verify its 2nd merged row starts at offset 32 (width 32).
+    const auto r_row0 = unref_scene_pres.image_rows[0U];
+    const auto r_row1 = unref_scene_pres.image_rows[32U];
+    Check(unref_scene_pres.rope_positions[r_row1 * 3U + 1U] ==
+                  unref_scene_pres.rope_positions[r_row0 * 3U + 1U] + 1 &&
+              unref_scene_pres.rope_positions[r_row1 * 3U + 2U] ==
+                  unref_scene_pres.rope_positions[r_row0 * 3U + 2U],
+          "first emitted block uses block 2 (width 32) mRoPE coordinates");
+  }
+
+  h3::KeyframePresentation reversed_pres;
+  Check(h3::BuildMultimodalPresentation(
+            tokenizer, "In <Picture 3>, <Picture 1> talks calmly",
+            three_blocks, &reversed_pres, &error),
+        "3-block presentation with reversed mentions succeeds");
+  Check(reversed_pres.image_rows.size() == expected_three_pads,
+        "reversed mention presentation preserves all vision pad rows");
+  Check(reversed_pres.block_order == std::vector<std::size_t>({1U, 2U, 0U}),
+        "reversed mention presentation records exact block_order");
+
+  h3::KeyframePresentation plain_three_pres;
+  Check(h3::BuildMultimodalPresentation(
+            tokenizer, "two characters standing in a forest", three_blocks,
+            &plain_three_pres, &error),
+        "3-block presentation without tags succeeds");
+  Check(plain_three_pres.block_order == std::vector<std::size_t>({0U, 1U, 2U}),
+        "3-block presentation without tags preserves input block_order");
 }
 
 }  // namespace

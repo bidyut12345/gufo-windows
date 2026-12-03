@@ -37,6 +37,9 @@ struct DenoiserOptions {
   bool dense_attention{false};
   float hf_detail_boost{0.0F};
   float hf_detail_start_ratio{0.60F};
+  std::optional<SigmaSchedule> custom_schedule;
+  std::size_t max_rows_capacity{0};
+  std::size_t max_condition_rows_capacity{0};
   std::shared_ptr<const DitLoras> loras;
 };
 
@@ -111,6 +114,17 @@ struct DenoiserCheckpointState {
 using DenoiserStepCheckpoint = bool (*)(const DenoiserCheckpointState& state,
                                         void* opaque, std::string* error);
 
+struct DenoiserPrefixContext {
+  // Clean prefix latents in standard [C, T, ...] layout matching the tail of
+  // the previous segment.
+  std::span<const float> video_latent;
+  int video_prefix_latents{0};
+  int video_feather_latents{2};
+  std::span<const float> audio_latent;
+  int audio_prefix_latents{0};
+  int audio_feather_latents{5};
+};
+
 class DenoiserSession {
 public:
   ~DenoiserSession();
@@ -153,7 +167,13 @@ public:
       const CancellationToken* cancellation, DenoiserProgress progress,
       void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
       void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-      std::string* error = nullptr);
+      std::string* error = nullptr,
+      const DenoiserPrefixContext* prefix_context = nullptr);
+
+  [[nodiscard]] bool UpdateConditioning(
+      std::size_t text_rows, std::size_t condition_video_rows,
+      const DenoiserConditioning& conditioning,
+      const CancellationToken* cancellation, std::string* error = nullptr);
 
   [[nodiscard]] const GenerationGeometry& geometry() const noexcept;
   [[nodiscard]] const PackedLayout& layout() const noexcept;

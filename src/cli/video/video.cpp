@@ -4,12 +4,15 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -87,6 +90,9 @@ struct VideoOverrides {
   std::optional<float> face_refine_denoise;
   std::optional<int> face_refine_steps;
   std::optional<int> face_refine_size;
+  std::optional<float> segment_seconds;
+  std::optional<int> overlap_latents;
+  std::vector<std::string> segment_prompts;
   bool no_audio = false;
   bool no_mux = false;
 };
@@ -258,17 +264,32 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
                  "Normalized step ratio where HF boost begins (default: 0.60)",
                  &overrides.hf_detail_start_ratio);
   parser.AddFlag("", "--face-refine",
-                 "Run 512x512 Face RoI refinement pass after decoding",
+                 "Run Face RoI refinement pass after decoding",
                  "Face Refine", &overrides.face_refine);
   float_override("--face-refine-denoise",
                  "Denoise strength for Face RoI pass (default: 0.35)",
                  &overrides.face_refine_denoise);
   integer_override("--face-refine-steps",
-                   "Steps for Face RoI pass (default: 4)",
+                   "Steps for Face RoI pass (default: 2)",
                    &overrides.face_refine_steps);
   integer_override("--face-refine-size",
-                   "Crop resolution for Face RoI pass (default: 512)",
+                   "Crop resolution for Face RoI pass (default: 384)",
                    &overrides.face_refine_size);
+  float_override("--segment-seconds",
+                 "Segment duration in seconds for >14s videos (default: 5.0)",
+                 &overrides.segment_seconds);
+  integer_override(
+      "--overlap-latents",
+      "Overlap context latents (0 = off, 2-22 snaps to 5k+2, default: 7) for >14s videos",
+      &overrides.overlap_latents);
+  parser.AddCustomOption(
+      "", "--segment-prompt", "TEXT",
+      "Per-segment prompt override for >14s videos (repeatable in order)",
+      "Generation",
+      [&overrides](std::string_view, std::string_view value, std::string*) {
+        overrides.segment_prompts.emplace_back(value);
+        return true;
+      });
   parser.AddOption("", "--input-video", "MP4",
                    "Refine faces in an existing MP4 without re-running DiT",
                    "Face Refine", &request.input_video_path);
@@ -448,9 +469,132 @@ std::string GenerationTelemetryJson(std::string_view model_root,
   return "{}";
 }
 
+bool ParseSegmentPhase(std::string_view phase, int* seg_index, int* seg_count,
+                       std::string_view* subphase) {
+  *seg_index = 1;
+  *seg_count = 1;
+  *subphase = phase;
+  if (!phase.starts_with("seg ")) {
+    return false;
+  }
+  const std::string_view rest = phase.substr(4);
+  const std::size_t slash = rest.find('/');
+  const std::size_t space = rest.find(' ');
+  if (slash == std::string_view::npos || space == std::string_view::npos ||
+      slash == 0 || space <= slash + 1) {
+    return false;
+  }
+  int k = 0;
+  int n = 0;
+  const auto [k_end, k_ec] =
+      std::from_chars(rest.data(), rest.data() + slash, k);
+  const auto [n_end, n_ec] =
+      std::from_chars(rest.data() + slash + 1, rest.data() + space, n);
+  if (k_ec != std::errc{} || k_end != rest.data() + slash ||
+      n_ec != std::errc{} || n_end != rest.data() + space || n <= 1 || k < 1 ||
+      k > n) {
+    return false;
+  }
+  *seg_index = k;
+  *seg_count = n;
+  *subphase = rest.substr(space + 1);
+  return true;
+}
+
+double ProgressFraction(std::string_view phase, int completed, int total) {
+  int seg_index = 1;
+  int seg_count = 1;
+  std::string_view subphase = phase;
+  const bool multi_seg =
+      ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
+  const auto scaled = [completed, total](double begin, double end) {
+    if (total <= 0) {
+      return begin;
+    }
+    const int bounded = std::clamp(completed, 0, total);
+    return begin + (end - begin) *
+                       (static_cast<double>(bounded) /
+                        static_cast<double>(total));
+  };
+  if (multi_seg) {
+    double f = 0.0;
+    if (subphase == "prompt" || subphase == "video_ref_vae") {
+      f = scaled(0.00, 0.06);
+    } else if (subphase == "denoiser") {
+      f = scaled(0.06, 0.82);
+    } else if (subphase == "video_vae") {
+      f = scaled(0.82, 0.94);
+    } else if (subphase == "audio_vae") {
+      f = scaled(0.94, 1.00);
+    } else if (subphase == "face_refine") {
+      f = scaled(0.96, 1.00);
+    }
+    return 0.02 + 0.95 *
+                      (static_cast<double>(seg_index - 1) + f) /
+                      static_cast<double>(seg_count);
+  }
+  if (subphase == "inventory") {
+    return scaled(0.01, 0.03);
+  }
+  if (subphase == "prompt" || subphase == "video_ref_vae") {
+    return scaled(0.03, 0.10);
+  }
+  if (subphase == "denoiser") {
+    return scaled(0.10, 0.80);
+  }
+  if (subphase == "video_vae") {
+    return scaled(0.80, 0.90);
+  }
+  if (subphase == "audio_vae") {
+    return scaled(0.90, 0.97);
+  }
+  if (subphase == "face_refine") {
+    return scaled(0.97, 0.985);
+  }
+  if (subphase == "media" || subphase == "latents") {
+    return scaled(0.97, 0.99);
+  }
+  return 0.01;
+}
+
+std::string FormatDuration(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0.0) {
+    return "--";
+  }
+  if (seconds < 60.0) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << seconds << 's';
+    return out.str();
+  }
+  const long long total_sec = static_cast<long long>(std::llround(seconds));
+  const long long hours = total_sec / 3600;
+  const long long mins = (total_sec % 3600) / 60;
+  const long long secs = total_sec % 60;
+  std::ostringstream out;
+  if (hours > 0) {
+    out << hours << 'h' << std::setw(2) << std::setfill('0') << mins << 'm'
+        << std::setw(2) << std::setfill('0') << secs << 's';
+  } else {
+    out << mins << 'm' << std::setw(2) << std::setfill('0') << secs << 's';
+  }
+  return out.str();
+}
+
+std::string FormatPercent1(double pct) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(1)
+      << std::clamp(pct, 0.0, 100.0) << '%';
+  return out.str();
+}
+
 struct CliProgress {
   std::atomic<bool>* cancellation{nullptr};
   bool profile{false};
+  std::chrono::steady_clock::time_point start_time{
+      std::chrono::steady_clock::now()};
+  double progress_frac{0.0};
+  std::string logged_phase;
+  int logged_bucket{-1};
 };
 
 void PrintProgress(std::string_view phase, int completed, int total,
@@ -462,8 +606,46 @@ void PrintProgress(std::string_view phase, int completed, int total,
   if (g_cancel_requested != 0 && state->cancellation != nullptr) {
     state->cancellation->store(true, std::memory_order_relaxed);
   }
-  if (state->profile) {
-    std::cerr << "h3: " << phase << ' ' << completed << '/' << total << '\n';
+  state->progress_frac =
+      std::max(state->progress_frac,
+               std::clamp(ProgressFraction(phase, completed, total), 0.01,
+                          0.99));
+  int seg_index = 1;
+  int seg_count = 1;
+  std::string_view subphase = phase;
+  const bool multi_seg =
+      ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
+  if (state->logged_phase != phase) {
+    state->logged_bucket = -1;
+  }
+  const bool is_denoiser = (subphase == "denoiser");
+  const int step_marker =
+      is_denoiser ? completed
+                  : (total > 0 ? static_cast<int>(10LL * completed / total) : 0);
+  const bool should_log = state->profile || state->logged_phase != phase ||
+                          step_marker > state->logged_bucket;
+  if (should_log) {
+    state->logged_phase = std::string(phase);
+    state->logged_bucket = step_marker;
+    const double elapsed_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      state->start_time)
+            .count();
+    const double done_pct = state->progress_frac * 100.0;
+    const double rem_pct = std::max(0.0, 100.0 - done_pct);
+    const std::string eta_str =
+        (state->progress_frac >= 0.015 && elapsed_sec >= 0.5)
+            ? FormatDuration(elapsed_sec * (1.0 - state->progress_frac) /
+                             state->progress_frac)
+            : "--";
+    std::cerr << "h3: ";
+    if (multi_seg) {
+      std::cerr << "seg " << seg_index << '/' << seg_count << ' ';
+    }
+    std::cerr << subphase << ' ' << completed << '/' << total << " | done "
+              << FormatPercent1(done_pct) << " | rem "
+              << FormatPercent1(rem_pct) << " | elapsed "
+              << FormatDuration(elapsed_sec) << " | eta " << eta_str << '\n';
   }
 }
 
@@ -549,6 +731,12 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     p.face_refine_steps = *overrides.face_refine_steps;
   if (overrides.face_refine_size)
     p.face_refine_size = *overrides.face_refine_size;
+  if (overrides.segment_seconds)
+    p.segment_seconds = *overrides.segment_seconds;
+  if (overrides.overlap_latents)
+    p.overlap_latents = *overrides.overlap_latents;
+  if (!overrides.segment_prompts.empty())
+    p.segment_prompts = overrides.segment_prompts;
   if (overrides.no_audio)
     p.decode_audio = false;
   if (overrides.no_mux)

@@ -302,14 +302,23 @@ __global__ void AddAdaLnTableKernel(const std::uint16_t* mod_proj,
   out[idx] = FloatToBf16(Bf16ToFloat(mod_proj[idx]) + Bf16ToFloat(table[idx]));
 }
 
+struct DitScratch {
+  DeviceBuffer w_q, w_k, w_v, w_o, b_q, b_k, b_v, b_o;
+  DeviceBuffer norm_q, norm_k, w_gate, b_gate;
+  DeviceBuffer d_q, d_k, d_v, d_attn, d_gate;
+  DeviceBuffer w_ff0, w_ff2, b_ff0, b_ff2;
+  DeviceBuffer v_tbl, a_tbl, vp_tbl, ap_tbl, av_v_tbl, av_a_tbl;
+  DeviceBuffer d_av_vn2, d_av_an2;
+};
+
 bool RunAttnBlock(const ModelInventory& inv, rocblas_handle handle,
                   const std::string& pfx, bool is_input_major,
                   const LoraTargetMap* lora_map, const LokrTargetMap* lokr_map,
                   const std::uint16_t* q_in, int q_len, int q_dim,
                   const std::uint16_t* kv_in, int kv_len, int kv_dim,
                   int head_dim, RopeMode rope_mode, int t_lat, int h_lat,
-                  int w_lat, std::uint16_t* out, hipStream_t stream,
-                  std::string* error) {
+                  int w_lat, std::uint16_t* out, DitScratch* sc,
+                  hipStream_t stream, std::string* error) {
   const auto* q_desc = inv.FindTensor(pfx + "to_q.weight");
   const auto* k_desc = inv.FindTensor(pfx + "to_k.weight");
   const auto* v_desc = inv.FindTensor(pfx + "to_v.weight");
@@ -318,122 +327,132 @@ bool RunAttnBlock(const ModelInventory& inv, rocblas_handle handle,
     if (error != nullptr) *error = "missing attention weights under " + pfx;
     return false;
   }
-  DeviceBuffer w_q, w_k, w_v, w_o, b_q, b_k, b_v, b_o;
-  DeviceBuffer norm_q, norm_k, w_gate, b_gate;
   int qr = 0, qc = 0, kr = 0, kc = 0, vr = 0, vc = 0, orow = 0, ocol = 0;
   if (!UploadAndDequantLinearWeight(inv, *q_desc, is_input_major, lora_map,
-                                    lokr_map, &w_q, &qr, &qc, stream, error) ||
+                                    lokr_map, &sc->w_q, &qr, &qc, stream,
+                                    error) ||
       !UploadAndDequantLinearWeight(inv, *k_desc, is_input_major, lora_map,
-                                    lokr_map, &w_k, &kr, &kc, stream, error) ||
+                                    lokr_map, &sc->w_k, &kr, &kc, stream,
+                                    error) ||
       !UploadAndDequantLinearWeight(inv, *v_desc, is_input_major, lora_map,
-                                    lokr_map, &w_v, &vr, &vc, stream, error) ||
+                                    lokr_map, &sc->w_v, &vr, &vc, stream,
+                                    error) ||
       !UploadAndDequantLinearWeight(inv, *o_desc, is_input_major, lora_map,
-                                    lokr_map, &w_o, &orow, &ocol, stream,
+                                    lokr_map, &sc->w_o, &orow, &ocol, stream,
                                     error)) {
     return false;
   }
-  if (inv.FindTensor(pfx + "to_q.bias")) {
-    (void)UploadTensorBf16(inv, pfx + "to_q.bias", &b_q, stream, error);
-    (void)UploadTensorBf16(inv, pfx + "to_k.bias", &b_k, stream, error);
-    (void)UploadTensorBf16(inv, pfx + "to_v.bias", &b_v, stream, error);
-    (void)UploadTensorBf16(inv, pfx + "to_out.0.bias", &b_o, stream, error);
+  const bool has_bias = inv.FindTensor(pfx + "to_q.bias") != nullptr;
+  if (has_bias) {
+    (void)UploadTensorBf16(inv, pfx + "to_q.bias", &sc->b_q, stream, error);
+    (void)UploadTensorBf16(inv, pfx + "to_k.bias", &sc->b_k, stream, error);
+    (void)UploadTensorBf16(inv, pfx + "to_v.bias", &sc->b_v, stream, error);
+    (void)UploadTensorBf16(inv, pfx + "to_out.0.bias", &sc->b_o, stream, error);
   }
-  (void)UploadTensorBf16(inv, pfx + "q_norm.weight", &norm_q, stream, error);
-  (void)UploadTensorBf16(inv, pfx + "k_norm.weight", &norm_k, stream, error);
+  const bool has_qn = inv.FindTensor(pfx + "q_norm.weight") != nullptr;
+  const bool has_kn = inv.FindTensor(pfx + "k_norm.weight") != nullptr;
+  if (has_qn) {
+    (void)UploadTensorBf16(inv, pfx + "q_norm.weight", &sc->norm_q, stream,
+                           error);
+  }
+  if (has_kn) {
+    (void)UploadTensorBf16(inv, pfx + "k_norm.weight", &sc->norm_k, stream,
+                           error);
+  }
 
-  DeviceBuffer d_q, d_k, d_v, d_attn;
-  if (!d_q.Allocate(static_cast<std::size_t>(q_len) * qr * 2U, error) ||
-      !d_k.Allocate(static_cast<std::size_t>(kv_len) * kr * 2U, error) ||
-      !d_v.Allocate(static_cast<std::size_t>(kv_len) * vr * 2U, error) ||
-      !d_attn.Allocate(static_cast<std::size_t>(q_len) * qr * 2U, error)) {
+  if (!sc->d_q.Allocate(static_cast<std::size_t>(q_len) * qr * 2U, error) ||
+      !sc->d_k.Allocate(static_cast<std::size_t>(kv_len) * kr * 2U, error) ||
+      !sc->d_v.Allocate(static_cast<std::size_t>(kv_len) * vr * 2U, error) ||
+      !sc->d_attn.Allocate(static_cast<std::size_t>(q_len) * qr * 2U, error)) {
     return false;
   }
-  if (!LinearBf16(handle, q_in, w_q.As<std::uint16_t>(),
-                  b_q.As<std::uint16_t>(), d_q.As<std::uint16_t>(), q_len, qr,
-                  qc, stream, error) ||
-      !LinearBf16(handle, kv_in, w_k.As<std::uint16_t>(),
-                  b_k.As<std::uint16_t>(), d_k.As<std::uint16_t>(), kv_len, kr,
-                  kc, stream, error) ||
-      !LinearBf16(handle, kv_in, w_v.As<std::uint16_t>(),
-                  b_v.As<std::uint16_t>(), d_v.As<std::uint16_t>(), kv_len, vr,
-                  vc, stream, error)) {
+  if (!LinearBf16(handle, q_in, sc->w_q.As<std::uint16_t>(),
+                  has_bias ? sc->b_q.As<std::uint16_t>() : nullptr,
+                  sc->d_q.As<std::uint16_t>(), q_len, qr, qc, stream, error) ||
+      !LinearBf16(handle, kv_in, sc->w_k.As<std::uint16_t>(),
+                  has_bias ? sc->b_k.As<std::uint16_t>() : nullptr,
+                  sc->d_k.As<std::uint16_t>(), kv_len, kr, kc, stream, error) ||
+      !LinearBf16(handle, kv_in, sc->w_v.As<std::uint16_t>(),
+                  has_bias ? sc->b_v.As<std::uint16_t>() : nullptr,
+                  sc->d_v.As<std::uint16_t>(), kv_len, vr, vc, stream, error)) {
     return false;
   }
-  if (norm_q.ptr != nullptr) {
+  if (has_qn) {
     hipLaunchKernelGGL(RmsNormPlainBf16Kernel, dim3(q_len), dim3(256), 0,
-                       stream, d_q.As<std::uint16_t>(),
-                       norm_q.As<std::uint16_t>(), d_q.As<std::uint16_t>(),
-                       q_len, qr, kNormEps);
+                       stream, sc->d_q.As<std::uint16_t>(),
+                       sc->norm_q.As<std::uint16_t>(),
+                       sc->d_q.As<std::uint16_t>(), q_len, qr, kNormEps);
   }
-  if (norm_k.ptr != nullptr) {
+  if (has_kn) {
     hipLaunchKernelGGL(RmsNormPlainBf16Kernel, dim3(kv_len), dim3(256), 0,
-                       stream, d_k.As<std::uint16_t>(),
-                       norm_k.As<std::uint16_t>(), d_k.As<std::uint16_t>(),
-                       kv_len, kr, kNormEps);
+                       stream, sc->d_k.As<std::uint16_t>(),
+                       sc->norm_k.As<std::uint16_t>(),
+                       sc->d_k.As<std::uint16_t>(), kv_len, kr, kNormEps);
   }
   const int inner_hd = qr / kNumHeads;
   const int half_hd = inner_hd / 2;
   if (rope_mode == RopeMode::k3DSplit) {
     hipLaunchKernelGGL(ApplyRope3DSplitKernel,
                        dim3((half_hd + 31) / 32, kNumHeads, q_len), dim3(32), 0,
-                       stream, d_q.As<std::uint16_t>(), t_lat, h_lat, w_lat,
-                       kNumHeads, inner_hd, 10000.0F);
+                       stream, sc->d_q.As<std::uint16_t>(), t_lat, h_lat,
+                       w_lat, kNumHeads, inner_hd, 10000.0F);
     hipLaunchKernelGGL(ApplyRope3DSplitKernel,
                        dim3((half_hd + 31) / 32, kNumHeads, kv_len), dim3(32),
-                       0, stream, d_k.As<std::uint16_t>(), t_lat, h_lat, w_lat,
-                       kNumHeads, inner_hd, 10000.0F);
+                       0, stream, sc->d_k.As<std::uint16_t>(), t_lat, h_lat,
+                       w_lat, kNumHeads, inner_hd, 10000.0F);
   } else if (rope_mode == RopeMode::k1D) {
     hipLaunchKernelGGL(ApplyRope1DKernel,
                        dim3((half_hd + 31) / 32, kNumHeads, q_len), dim3(32), 0,
-                       stream, d_q.As<std::uint16_t>(), q_len, kNumHeads,
+                       stream, sc->d_q.As<std::uint16_t>(), q_len, kNumHeads,
                        inner_hd, 10000.0F);
     hipLaunchKernelGGL(ApplyRope1DKernel,
                        dim3((half_hd + 31) / 32, kNumHeads, kv_len), dim3(32),
-                       0, stream, d_k.As<std::uint16_t>(), kv_len, kNumHeads,
+                       0, stream, sc->d_k.As<std::uint16_t>(), kv_len, kNumHeads,
                        inner_hd, 10000.0F);
   }
 
-  hipLaunchKernelGGL(FullAttentionKernel, dim3(q_len, kNumHeads), dim3(128),
-                     0, stream, d_q.As<std::uint16_t>(),
-                     d_k.As<std::uint16_t>(), d_v.As<std::uint16_t>(),
-                     d_attn.As<std::uint16_t>(), q_len, kv_len, kNumHeads,
+  hipLaunchKernelGGL(FullAttentionKernel, dim3(q_len, kNumHeads), dim3(64),
+                     0, stream, sc->d_q.As<std::uint16_t>(),
+                     sc->d_k.As<std::uint16_t>(), sc->d_v.As<std::uint16_t>(),
+                     sc->d_attn.As<std::uint16_t>(), q_len, kv_len, kNumHeads,
                      inner_hd);
 
   if (const auto* gate_desc = inv.FindTensor(pfx + "to_gate_logits.weight")) {
     int gr = 0, gc = 0;
     if (!UploadAndDequantLinearWeight(inv, *gate_desc, false, lora_map,
-                                      lokr_map, &w_gate, &gr, &gc, stream,
+                                      lokr_map, &sc->w_gate, &gr, &gc, stream,
                                       error)) {
       return false;
     }
-    if (inv.FindTensor(pfx + "to_gate_logits.bias")) {
-      (void)UploadTensorBf16(inv, pfx + "to_gate_logits.bias", &b_gate, stream,
-                             error);
+    const bool has_gb = inv.FindTensor(pfx + "to_gate_logits.bias") != nullptr;
+    if (has_gb) {
+      (void)UploadTensorBf16(inv, pfx + "to_gate_logits.bias", &sc->b_gate,
+                             stream, error);
     }
-    DeviceBuffer d_gate;
-    if (!d_gate.Allocate(static_cast<std::size_t>(q_len) * gr * 2U, error)) {
+    if (!sc->d_gate.Allocate(static_cast<std::size_t>(q_len) * gr * 2U,
+                             error)) {
       return false;
     }
-    if (!LinearBf16(handle, q_in, w_gate.As<std::uint16_t>(),
-                    b_gate.As<std::uint16_t>(), d_gate.As<std::uint16_t>(),
-                    q_len, gr, gc, stream, error)) {
+    if (!LinearBf16(handle, q_in, sc->w_gate.As<std::uint16_t>(),
+                    has_gb ? sc->b_gate.As<std::uint16_t>() : nullptr,
+                    sc->d_gate.As<std::uint16_t>(), q_len, gr, gc, stream,
+                    error)) {
       return false;
     }
     hipLaunchKernelGGL(ApplyHeadGateKernel,
                        dim3((inner_hd + 31) / 32, kNumHeads, q_len), dim3(32),
-                       0, stream, d_attn.As<std::uint16_t>(),
-                       d_gate.As<std::uint16_t>(), q_len, kNumHeads, inner_hd);
-    (void)hipStreamSynchronize(stream);
+                       0, stream, sc->d_attn.As<std::uint16_t>(),
+                       sc->d_gate.As<std::uint16_t>(), q_len, kNumHeads,
+                       inner_hd);
   }
 
   (void)q_dim;
   (void)kv_dim;
   (void)head_dim;
-  const bool ok = LinearBf16(handle, d_attn.As<std::uint16_t>(),
-                             w_o.As<std::uint16_t>(), b_o.As<std::uint16_t>(),
-                             out, q_len, orow, ocol, stream, error);
-  (void)hipStreamSynchronize(stream);
-  return ok;
+  return LinearBf16(handle, sc->d_attn.As<std::uint16_t>(),
+                    sc->w_o.As<std::uint16_t>(),
+                    has_bias ? sc->b_o.As<std::uint16_t>() : nullptr, out,
+                    q_len, orow, ocol, stream, error);
 }
 
 bool RunConnector(const ModelInventory& inv, rocblas_handle handle,
@@ -478,6 +497,7 @@ bool RunConnector(const ModelInventory& inv, rocblas_handle handle,
                      error)) {
     return false;
   }
+  DitScratch sc;
   for (int b = 0; b < inv.dit_config().connector_num_layers; ++b) {
     const std::string bp =
         pfx + "transformer_1d_blocks." + std::to_string(b) + ".";
@@ -488,7 +508,7 @@ bool RunConnector(const ModelInventory& inv, rocblas_handle handle,
                       d_norm.As<std::uint16_t>(), total_len, dim,
                       d_norm.As<std::uint16_t>(), total_len, dim,
                       dim / kNumHeads, RopeMode::k1D, 0, 0, 0,
-                      d_delta.As<std::uint16_t>(), stream, error)) {
+                      d_delta.As<std::uint16_t>(), &sc, stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -567,7 +587,7 @@ bool RunEmbeddingsConnectors(const ModelInventory& inventory,
                     &out->audio_prompt, &out->audio_ctx_len, stream, error)) {
     return false;
   }
-  (void)hipStreamSynchronize(stream);
+  ReleaseUploadCache(stream);
   return true;
 }
 
@@ -752,23 +772,23 @@ bool ForwardDitStep(
     return false;
   }
 
+  DitScratch sc;
   for (int b = 0; b < inventory.dit_config().num_layers; ++b) {
     const std::string bp = p + "transformer_blocks." + std::to_string(b) + ".";
-    DeviceBuffer v_tbl, a_tbl;
-    if (!UploadTensorBf16(inventory, bp + "scale_shift_table", &v_tbl, stream,
-                          error) ||
-        !UploadTensorBf16(inventory, bp + "audio_scale_shift_table", &a_tbl,
+    if (!UploadTensorBf16(inventory, bp + "scale_shift_table", &sc.v_tbl,
+                          stream, error) ||
+        !UploadTensorBf16(inventory, bp + "audio_scale_shift_table", &sc.a_tbl,
                           stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kVideoDim + 255) / 256, 9),
                        dim3(256), 0, stream, v_adaln.As<std::uint16_t>(),
-                       v_tbl.As<std::uint16_t>(), d_vmod.As<std::uint16_t>(), 9,
-                       kVideoDim);
+                       sc.v_tbl.As<std::uint16_t>(),
+                       d_vmod.As<std::uint16_t>(), 9, kVideoDim);
     hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kAudioDim + 255) / 256, 9),
                        dim3(256), 0, stream, a_adaln.As<std::uint16_t>(),
-                       a_tbl.As<std::uint16_t>(), d_amod.As<std::uint16_t>(), 9,
-                       kAudioDim);
+                       sc.a_tbl.As<std::uint16_t>(),
+                       d_amod.As<std::uint16_t>(), 9, kAudioDim);
 
     const std::uint16_t* vm = d_vmod.As<std::uint16_t>();
     const std::uint16_t* am = d_amod.As<std::uint16_t>();
@@ -783,7 +803,7 @@ bool ForwardDitStep(
                       video_tokens, kVideoDim, d_vnorm.As<std::uint16_t>(),
                       video_tokens, kVideoDim, kVideoHeadDim,
                       RopeMode::k3DSplit, t_lat, h_lat, w_lat,
-                      d_vdelta.As<std::uint16_t>(), stream, error)) {
+                      d_vdelta.As<std::uint16_t>(), &sc, stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -800,7 +820,7 @@ bool ForwardDitStep(
                       lokr_map, d_anorm.As<std::uint16_t>(), audio_tokens,
                       kAudioDim, d_anorm.As<std::uint16_t>(), audio_tokens,
                       kAudioDim, kAudioHeadDim, RopeMode::k1D, 0, 0, 0,
-                      d_adelta.As<std::uint16_t>(), stream, error)) {
+                      d_adelta.As<std::uint16_t>(), &sc, stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -815,22 +835,21 @@ bool ForwardDitStep(
     if (has_prompt_adaln &&
         inventory.FindTensor(bp + "prompt_scale_shift_table") &&
         inventory.FindTensor(bp + "audio_prompt_scale_shift_table")) {
-      DeviceBuffer vp_tbl, ap_tbl;
-      if (!UploadTensorBf16(inventory, bp + "prompt_scale_shift_table", &vp_tbl,
-                            stream, error) ||
+      if (!UploadTensorBf16(inventory, bp + "prompt_scale_shift_table",
+                            &sc.vp_tbl, stream, error) ||
           !UploadTensorBf16(inventory, bp + "audio_prompt_scale_shift_table",
-                            &ap_tbl, stream, error)) {
+                            &sc.ap_tbl, stream, error)) {
         return false;
       }
       hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kVideoDim + 255) / 256, 2),
                          dim3(256), 0, stream,
                          v_prompt_adaln.As<std::uint16_t>(),
-                         vp_tbl.As<std::uint16_t>(),
+                         sc.vp_tbl.As<std::uint16_t>(),
                          d_vpmod.As<std::uint16_t>(), 2, kVideoDim);
       hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kAudioDim + 255) / 256, 2),
                          dim3(256), 0, stream,
                          a_prompt_adaln.As<std::uint16_t>(),
-                         ap_tbl.As<std::uint16_t>(),
+                         sc.ap_tbl.As<std::uint16_t>(),
                          d_apmod.As<std::uint16_t>(), 2, kAudioDim);
       const std::uint16_t* vpm = d_vpmod.As<std::uint16_t>();
       const std::uint16_t* apm = d_apmod.As<std::uint16_t>();
@@ -846,7 +865,6 @@ bool ForwardDitStep(
           d_actx_mod.As<std::uint16_t>(), cond.audio_ctx_len, kAudioDim);
       v_kv = d_vctx_mod.As<std::uint16_t>();
       a_kv = d_actx_mod.As<std::uint16_t>();
-      (void)hipStreamSynchronize(stream);
     }
 
     const std::uint16_t* v_attn2_q = d_vx.As<std::uint16_t>();
@@ -863,7 +881,7 @@ bool ForwardDitStep(
                       lokr_map, v_attn2_q, video_tokens, kVideoDim, v_kv,
                       cond.video_ctx_len, kVideoDim, kVideoHeadDim,
                       RopeMode::kNone, 0, 0, 0, d_vdelta.As<std::uint16_t>(),
-                      stream, error)) {
+                      &sc, stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -886,7 +904,7 @@ bool ForwardDitStep(
                       lokr_map, a_attn2_q, audio_tokens, kAudioDim, a_kv,
                       cond.audio_ctx_len, kAudioDim, kAudioHeadDim,
                       RopeMode::kNone, 0, 0, 0, d_adelta.As<std::uint16_t>(),
-                      stream, error)) {
+                      &sc, stream, error)) {
       return false;
     }
     hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -903,19 +921,17 @@ bool ForwardDitStep(
       const std::uint16_t* v2a_aq = d_ax.As<std::uint16_t>();
       const std::uint16_t* v2a_vk = d_vx.As<std::uint16_t>();
       const std::uint16_t* v2a_gate = nullptr;
-      DeviceBuffer d_av_vn2, d_av_an2;
       if (has_av_ca_adaln &&
           inventory.FindTensor(bp + "scale_shift_table_a2v_ca_video") &&
           inventory.FindTensor(bp + "scale_shift_table_a2v_ca_audio")) {
-        DeviceBuffer av_v_tbl, av_a_tbl;
         if (!UploadTensorBf16(inventory, bp + "scale_shift_table_a2v_ca_video",
-                              &av_v_tbl, stream, error) ||
+                              &sc.av_v_tbl, stream, error) ||
             !UploadTensorBf16(inventory, bp + "scale_shift_table_a2v_ca_audio",
-                              &av_a_tbl, stream, error) ||
-            !d_av_vn2.Allocate(
+                              &sc.av_a_tbl, stream, error) ||
+            !sc.d_av_vn2.Allocate(
                 static_cast<std::size_t>(video_tokens) * kVideoDim * 2U,
                 error) ||
-            !d_av_an2.Allocate(
+            !sc.d_av_an2.Allocate(
                 static_cast<std::size_t>(audio_tokens) * kAudioDim * 2U,
                 error)) {
           return false;
@@ -923,22 +939,22 @@ bool ForwardDitStep(
         hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kVideoDim + 255) / 256, 4),
                            dim3(256), 0, stream,
                            av_v_ss_adaln.As<std::uint16_t>(),
-                           av_v_tbl.As<std::uint16_t>(),
+                           sc.av_v_tbl.As<std::uint16_t>(),
                            d_av_vmod.As<std::uint16_t>(), 4, kVideoDim);
         hipLaunchKernelGGL(
             AddAdaLnTableKernel, dim3((kVideoDim + 255) / 256, 1), dim3(256), 0,
             stream, av_a2v_gate_adaln.As<std::uint16_t>(),
-            av_v_tbl.As<std::uint16_t>() + 4 * kVideoDim,
+            sc.av_v_tbl.As<std::uint16_t>() + 4 * kVideoDim,
             d_av_vmod.As<std::uint16_t>() + 4 * kVideoDim, 1, kVideoDim);
         hipLaunchKernelGGL(AddAdaLnTableKernel, dim3((kAudioDim + 255) / 256, 4),
                            dim3(256), 0, stream,
                            av_a_ss_adaln.As<std::uint16_t>(),
-                           av_a_tbl.As<std::uint16_t>(),
+                           sc.av_a_tbl.As<std::uint16_t>(),
                            d_av_amod.As<std::uint16_t>(), 4, kAudioDim);
         hipLaunchKernelGGL(
             AddAdaLnTableKernel, dim3((kAudioDim + 255) / 256, 1), dim3(256), 0,
             stream, av_v2a_gate_adaln.As<std::uint16_t>(),
-            av_a_tbl.As<std::uint16_t>() + 4 * kAudioDim,
+            sc.av_a_tbl.As<std::uint16_t>() + 4 * kAudioDim,
             d_av_amod.As<std::uint16_t>() + 4 * kAudioDim, 1, kAudioDim);
         const std::uint16_t* avm = d_av_vmod.As<std::uint16_t>();
         const std::uint16_t* aam = d_av_amod.As<std::uint16_t>();
@@ -953,30 +969,29 @@ bool ForwardDitStep(
                            audio_tokens, kAudioDim, kNormEps);
         hipLaunchKernelGGL(ModulateNormKernel, dim3(audio_tokens), dim3(256), 0,
                            stream, d_ax.As<std::uint16_t>(), aam,
-                           aam + kAudioDim, d_av_an2.As<std::uint16_t>(),
+                           aam + kAudioDim, sc.d_av_an2.As<std::uint16_t>(),
                            audio_tokens, kAudioDim, kNormEps);
         hipLaunchKernelGGL(ModulateNormKernel, dim3(video_tokens), dim3(256), 0,
                            stream, d_vx.As<std::uint16_t>(), avm + 2 * kVideoDim,
-                           avm + 3 * kVideoDim, d_av_vn2.As<std::uint16_t>(),
+                           avm + 3 * kVideoDim, sc.d_av_vn2.As<std::uint16_t>(),
                            video_tokens, kVideoDim, kNormEps);
         a2v_vq = d_vnorm.As<std::uint16_t>();
         a2v_ak = d_anorm.As<std::uint16_t>();
         a2v_gate = avm + 4 * kVideoDim;
-        v2a_aq = d_av_an2.As<std::uint16_t>();
-        v2a_vk = d_av_vn2.As<std::uint16_t>();
+        v2a_aq = sc.d_av_an2.As<std::uint16_t>();
+        v2a_vk = sc.d_av_vn2.As<std::uint16_t>();
         v2a_gate = aam + 4 * kAudioDim;
-        (void)hipStreamSynchronize(stream);
       }
       if (!RunAttnBlock(inventory, handle, bp + "audio_to_video_attn.", is_im,
                         lora_map, lokr_map, a2v_vq, video_tokens, kVideoDim,
                         a2v_ak, audio_tokens, kAudioDim, kAudioHeadDim,
                         RopeMode::kNone, 0, 0, 0,
-                        d_vdelta.As<std::uint16_t>(), stream, error) ||
+                        d_vdelta.As<std::uint16_t>(), &sc, stream, error) ||
           !RunAttnBlock(inventory, handle, bp + "video_to_audio_attn.", is_im,
                         lora_map, lokr_map, v2a_aq, audio_tokens, kAudioDim,
                         v2a_vk, video_tokens, kVideoDim, kAudioHeadDim,
                         RopeMode::kNone, 0, 0, 0,
-                        d_adelta.As<std::uint16_t>(), stream, error)) {
+                        d_adelta.As<std::uint16_t>(), &sc, stream, error)) {
         return false;
       }
       hipLaunchKernelGGL(GatedResidualAddKernel,
@@ -1001,43 +1016,44 @@ bool ForwardDitStep(
       const auto* f0 = inventory.FindTensor(fp + "net.0.proj.weight");
       const auto* f2 = inventory.FindTensor(fp + "net.2.weight");
       if (!f0 || !f2) return false;
-      DeviceBuffer w0, w2, b0, b2;
       int r0 = 0, c0 = 0, r2 = 0, c2 = 0;
       if (!UploadAndDequantLinearWeight(inventory, *f0, is_im, lora_map,
-                                        lokr_map, &w0, &r0, &c0, stream,
+                                        lokr_map, &sc.w_ff0, &r0, &c0, stream,
                                         error) ||
           !UploadAndDequantLinearWeight(inventory, *f2, is_im, lora_map,
-                                        lokr_map, &w2, &r2, &c2, stream,
+                                        lokr_map, &sc.w_ff2, &r2, &c2, stream,
                                         error)) {
         return false;
       }
-      if (inventory.FindTensor(fp + "net.0.proj.bias")) {
-        (void)UploadTensorBf16(inventory, fp + "net.0.proj.bias", &b0, stream,
+      const bool has_b0 = inventory.FindTensor(fp + "net.0.proj.bias") != nullptr;
+      const bool has_b2 = inventory.FindTensor(fp + "net.2.bias") != nullptr;
+      if (has_b0) {
+        (void)UploadTensorBf16(inventory, fp + "net.0.proj.bias", &sc.b_ff0,
+                               stream, error);
+      }
+      if (has_b2) {
+        (void)UploadTensorBf16(inventory, fp + "net.2.bias", &sc.b_ff2, stream,
                                error);
       }
-      if (inventory.FindTensor(fp + "net.2.bias")) {
-        (void)UploadTensorBf16(inventory, fp + "net.2.bias", &b2, stream,
-                               error);
-      }
-      if (!LinearBf16(handle, norm_buf, w0.As<std::uint16_t>(),
-                      b0.As<std::uint16_t>(), d_ff.As<std::uint16_t>(), toks,
-                      r0, c0, stream, error)) {
+      if (!LinearBf16(handle, norm_buf, sc.w_ff0.As<std::uint16_t>(),
+                      has_b0 ? sc.b_ff0.As<std::uint16_t>() : nullptr,
+                      d_ff.As<std::uint16_t>(), toks, r0, c0, stream, error)) {
         return false;
       }
       const std::size_t elems = static_cast<std::size_t>(toks) * r0;
       hipLaunchKernelGGL(GeluApproxKernel,
                          dim3(static_cast<unsigned>((elems + 255U) / 256U)),
                          dim3(256), 0, stream, d_ff.As<std::uint16_t>(), elems);
-      if (!LinearBf16(handle, d_ff.As<std::uint16_t>(), w2.As<std::uint16_t>(),
-                      b2.As<std::uint16_t>(), delta_buf, toks, r2, c2, stream,
-                      error)) {
+      if (!LinearBf16(handle, d_ff.As<std::uint16_t>(),
+                      sc.w_ff2.As<std::uint16_t>(),
+                      has_b2 ? sc.b_ff2.As<std::uint16_t>() : nullptr,
+                      delta_buf, toks, r2, c2, stream, error)) {
         return false;
       }
       hipLaunchKernelGGL(GatedResidualAddKernel,
                          dim3((dim + 31) / 32, (toks + 7) / 8), dim3(32, 8), 0,
                          stream, x_buf, delta_buf, mod_base + 5 * dim, toks,
                          dim);
-      (void)hipStreamSynchronize(stream);
       return true;
     };
 
@@ -1049,7 +1065,9 @@ bool ForwardDitStep(
                 audio_tokens, kAudioDim)) {
       return false;
     }
-    (void)hipStreamSynchronize(stream);
+    if ((b & 3) == 3) {
+      (void)hipStreamSynchronize(stream);
+    }
   }
 
   // Final proj_out & audio_proj_out

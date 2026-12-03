@@ -161,6 +161,27 @@ bool DenoiserSession::DenoiseWithProgress(std::span<float>, std::span<float>,
   return false;
 }
 
+bool DenoiserSession::DenoiseWithCheckpoints(
+    std::span<float>, std::span<float>, int, const DenoiserCheckpointState*,
+    const CancellationToken*, DenoiserProgress, void*, DenoiserStepCheckpoint,
+    void*, DenoiserTelemetry*, std::string* error,
+    const DenoiserPrefixContext*) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 denoising requires a HIP-enabled build";
+  }
+  return false;
+}
+
+bool DenoiserSession::UpdateConditioning(std::size_t, std::size_t,
+                                         const DenoiserConditioning&,
+                                         const CancellationToken*,
+                                         std::string* error) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 denoising requires a HIP-enabled build";
+  }
+  return false;
+}
+
 const GenerationGeometry& DenoiserSession::geometry() const noexcept {
   static const GenerationGeometry empty;
   return empty;

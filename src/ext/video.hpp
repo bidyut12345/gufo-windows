@@ -37,9 +37,12 @@ struct VideoParameters {
   float hf_detail_start_ratio{0.60f};
   bool face_refine{false};
   float face_refine_denoise{0.35f};
-  int face_refine_steps{8};
-  int face_refine_size{512};
+  int face_refine_steps{2};
+  int face_refine_size{384};
+  float segment_seconds{5.0f};
+  int overlap_latents{7};
   std::vector<int> selected_frames;
+  std::vector<std::string> segment_prompts;
 };
 
 struct VideoLora {

@@ -170,6 +170,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
   }
 
   auto cleanup = [&]() {
+    SetWeightCachingEnabled(false);
+    ReleaseWeightCache(stream);
+    ReleaseUploadCache(stream);
     (void)rocblas_destroy_handle(handle);
     (void)hipStreamDestroy(stream);
   };
@@ -239,6 +242,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
   const int steps = request.parameters.evaluations;
   const std::vector<float> sigmas =
       BuildSigmas(steps, inventory->files().is_distilled);
+  SetWeightCachingEnabled(true);
   for (int step = 0; step < steps; ++step) {
     if (cancellation && cancellation->IsCancelled()) {
       cleanup();
@@ -305,6 +309,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
   }
   if (progress) progress("denoise", steps, steps, progress_opaque);
   if (telemetry) telemetry->denoiser_ms = ElapsedMs(denoise_start);
+  SetWeightCachingEnabled(false);
+  ReleaseWeightCache(stream);
+  ReleaseUploadCache(stream);
 
   const auto vae_start = std::chrono::steady_clock::now();
   std::vector<std::uint8_t> rgb_frames;

@@ -404,10 +404,10 @@ void TestValidation(const std::filesystem::path& root) {
   invalid.seconds = "10";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,
         "job admission rejects seconds/frame mismatch independently of HTTP");
-  invalid.parameters.frames = 1467;
-  invalid.seconds = "61";
+  invalid.parameters.frames = 7230;
+  invalid.seconds = "301";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,
-        "job admission rejects alignment beyond the 60-second limit");
+        "job admission rejects alignment beyond the 300-second limit");
   invalid = Mp4Request();
   invalid.model = "../escape";
   Check(service.Create(invalid).result == VideoJobResult::kInvalid,
@@ -594,6 +594,105 @@ void TestRunnerOutputBoundary(const std::filesystem::path& root) {
         "runner output rejection preserves the external target");
 }
 
+void TestMultiSegmentProgress(const std::filesystem::path& root) {
+  std::mutex gate_mutex;
+  std::condition_variable gate_cv;
+  int gate_stage = 0;
+
+  VideoJobService service({
+      .model_root = root / "model",
+      .source_manifest = root / "manifest.json",
+      .storage_root = root / "storage",
+      .queue_capacity = 2,
+      .artifact_ttl = std::chrono::hours(1),
+      .validate_model_inventory = false,
+      .id_factory = NextId,
+      .now = [] { return 6000; },
+      .runner =
+          [&](const VideoRequest& request, const CancellationCheck&,
+              VideoProgress progress, void* progress_opaque, VideoTelemetry*,
+              std::string*) {
+            progress("seg 1/4 denoiser", 20, 20, progress_opaque);
+            {
+              std::unique_lock<std::mutex> lock(gate_mutex);
+              gate_stage = 1;
+              gate_cv.notify_all();
+              gate_cv.wait(lock, [&] { return gate_stage >= 2; });
+            }
+            progress("seg 1/4 audio_vae", 1, 1, progress_opaque);
+            {
+              std::unique_lock<std::mutex> lock(gate_mutex);
+              gate_stage = 3;
+              gate_cv.notify_all();
+              gate_cv.wait(lock, [&] { return gate_stage >= 4; });
+            }
+            progress("seg 4/4 audio_vae", 1, 1, progress_opaque);
+            {
+              std::unique_lock<std::mutex> lock(gate_mutex);
+              gate_stage = 5;
+              gate_cv.notify_all();
+              gate_cv.wait(lock, [&] { return gate_stage >= 6; });
+            }
+            std::filesystem::create_directories(
+                request.output_path.parent_path());
+            std::ofstream(request.output_path, std::ios::binary)
+                << "multi-seg-mp4";
+            return true;
+          },
+  });
+  Check(service.ready(), service.initialization_error());
+  const auto created = service.Create(Mp4Request("multi-seg progress"));
+  Check(created.job.has_value(), "multi-segment progress job admitted");
+  const std::string job_id = created.job->id;
+
+  {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    gate_cv.wait(lock, [&] { return gate_stage >= 1; });
+  }
+  const auto p1 = service.Get(job_id);
+  Check(p1.job.has_value() && p1.job->progress >= 18 && p1.job->progress <= 25,
+        "seg 1/4 denoiser 20/20 stays near 21% instead of jumping to 80%");
+
+  {
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    gate_stage = 2;
+    gate_cv.notify_all();
+  }
+  {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    gate_cv.wait(lock, [&] { return gate_stage >= 3; });
+  }
+  const auto p2 = service.Get(job_id);
+  Check(p2.job.has_value() && p2.job->progress >= 24 && p2.job->progress <= 30,
+        "seg 1/4 audio_vae 1/1 stays near 26% instead of jumping to 97%");
+
+  {
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    gate_stage = 4;
+    gate_cv.notify_all();
+  }
+  {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    gate_cv.wait(lock, [&] { return gate_stage >= 5; });
+  }
+  const auto p3 = service.Get(job_id);
+  Check(p3.job.has_value() && p3.job->progress >= 95 && p3.job->progress <= 99,
+        "seg 4/4 audio_vae 1/1 reaches ~97% monotonically");
+
+  {
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    gate_stage = 6;
+    gate_cv.notify_all();
+  }
+  WaitUntil(
+      [&] {
+        const auto lookup = service.Get(job_id);
+        return lookup.job.has_value() &&
+               lookup.job->status == VideoJobStatus::kCompleted;
+      },
+      "multi-segment progress job did not complete");
+}
+
 }  // namespace
 
 void minimax_h3_register(gufo::ext::Registry&);
@@ -613,6 +712,7 @@ int main() {
   TestRecoveryHardening(base / "recovery-hardening");
   TestRunnerExceptionRecovery(base / "runner-exception");
   TestRunnerOutputBoundary(base / "runner-output-boundary");
+  TestMultiSegmentProgress(base / "multi-seg-progress");
   std::filesystem::remove_all(base, ignored);
   std::cout << "Video job lifecycle tests passed.\n";
   return 0;

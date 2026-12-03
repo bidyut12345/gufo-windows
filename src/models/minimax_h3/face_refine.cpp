@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <gufo/ext/platform/process.hpp>
+#include <list>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -18,6 +20,7 @@
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/sampling.hpp"
+#include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/tokenizer.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
 #include "src/models/minimax_h3/video_vae_encoder.hpp"
@@ -29,6 +32,74 @@ void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
+}
+
+double Lanczos3Weight(double x) noexcept {
+  constexpr double kPi = 3.14159265358979323846;
+  const double ax = std::abs(x);
+  if (ax >= 3.0) {
+    return 0.0;
+  }
+  if (ax < 1.0e-8) {
+    return 1.0;
+  }
+  const double pix = kPi * ax;
+  return (3.0 * std::sin(pix) * std::sin(pix / 3.0)) / (pix * pix);
+}
+
+struct Lanczos1DPlan {
+  int dst_size{0};
+  std::vector<int> lefts;
+  std::vector<int> rights;
+  std::vector<int> offsets;
+  std::vector<float> weights;
+};
+
+Lanczos1DPlan BuildLanczos1DPlan(int src_size, int dst_size) {
+  Lanczos1DPlan plan;
+  plan.dst_size = dst_size;
+  plan.lefts.resize(static_cast<std::size_t>(dst_size));
+  plan.rights.resize(static_cast<std::size_t>(dst_size));
+  plan.offsets.resize(static_cast<std::size_t>(dst_size) + 1U, 0);
+
+  const double scale = static_cast<double>(src_size) / dst_size;
+  const double inv_scale = src_size > dst_size ? 1.0 / scale : 1.0;
+  const double support = 3.0 / inv_scale;
+
+  std::size_t total_taps = 0;
+  for (int d = 0; d < dst_size; ++d) {
+    const double c = (d + 0.5) * scale - 0.5;
+    const int left = std::max(0, static_cast<int>(std::floor(c - support)));
+    const int right =
+        std::min(src_size - 1, static_cast<int>(std::ceil(c + support)));
+    plan.lefts[static_cast<std::size_t>(d)] = left;
+    plan.rights[static_cast<std::size_t>(d)] = right;
+    plan.offsets[static_cast<std::size_t>(d)] = static_cast<int>(total_taps);
+    total_taps += static_cast<std::size_t>(std::max(0, right - left + 1));
+  }
+  plan.offsets[static_cast<std::size_t>(dst_size)] =
+      static_cast<int>(total_taps);
+  plan.weights.resize(total_taps);
+
+  for (int d = 0; d < dst_size; ++d) {
+    const double c = (d + 0.5) * scale - 0.5;
+    const int left = plan.lefts[static_cast<std::size_t>(d)];
+    const int right = plan.rights[static_cast<std::size_t>(d)];
+    const int base = plan.offsets[static_cast<std::size_t>(d)];
+    double sum_w = 0.0;
+    for (int s = left; s <= right; ++s) {
+      const double w = Lanczos3Weight((c - s) * inv_scale);
+      sum_w += w;
+      plan.weights[static_cast<std::size_t>(base + (s - left))] =
+          static_cast<float>(w);
+    }
+    const double inv = sum_w > 1.0e-8 ? (1.0 / sum_w) : 1.0;
+    for (int s = left; s <= right; ++s) {
+      const std::size_t idx = static_cast<std::size_t>(base + (s - left));
+      plan.weights[idx] = static_cast<float>(plan.weights[idx] * inv);
+    }
+  }
+  return plan;
 }
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -289,92 +360,100 @@ bool DetectAndTrackFaces(const GenerationRequest& request,
   return true;
 }
 
-double Lanczos3Weight(double x) noexcept {
-  constexpr double kPi = 3.14159265358979323846;
-  const double ax = std::abs(x);
-  if (ax >= 3.0) {
-    return 0.0;
-  }
-  if (ax < 1.0e-8) {
-    return 1.0;
-  }
-  const double pix = kPi * ax;
-  return (3.0 * std::sin(pix) * std::sin(pix / 3.0)) / (pix * pix);
-}
-
-void ResizeRgb24Crop(const std::uint8_t* src_frame, int src_stride_w, int x0,
-                     int y0, int src_size, int dst_size,
-                     std::uint8_t* dst_patch) {
-  std::vector<float> tmp(static_cast<std::size_t>(src_size) * dst_size * 3U);
-  const double scale_x = static_cast<double>(src_size) / dst_size;
-  const double inv_scale_x = src_size > dst_size ? 1.0 / scale_x : 1.0;
-  const double support_x = 3.0 / inv_scale_x;
-
-  // Horizontal pass: [src_size, dst_size]
-  for (int dy = 0; dy < src_size; ++dy) {
-    const std::uint8_t* srow =
-        src_frame +
-        (static_cast<std::size_t>(y0 + dy) * src_stride_w + x0) * 3U;
-    float* trow = tmp.data() + static_cast<std::size_t>(dy) * dst_size * 3U;
-    for (int dx = 0; dx < dst_size; ++dx) {
-      const double cx = (dx + 0.5) * scale_x - 0.5;
-      const int left =
-          std::max(0, static_cast<int>(std::floor(cx - support_x)));
-      const int right =
-          std::min(src_size - 1, static_cast<int>(std::ceil(cx + support_x)));
-      double sum_w = 0.0;
-      double acc[3] = {0.0, 0.0, 0.0};
-      for (int sx = left; sx <= right; ++sx) {
-        const double w = Lanczos3Weight((cx - sx) * inv_scale_x);
-        sum_w += w;
-        const std::uint8_t* px = srow + static_cast<std::size_t>(sx) * 3U;
-        acc[0] += w * px[0];
-        acc[1] += w * px[1];
-        acc[2] += w * px[2];
-      }
-      const double inv = sum_w > 1.0e-8 ? (1.0 / sum_w) : 1.0;
-      for (int c = 0; c < 3; ++c) {
-        trow[static_cast<std::size_t>(dx) * 3U + c] =
-            static_cast<float>(acc[c] * inv);
-      }
-    }
-  }
-
-  // Vertical pass: [dst_size, dst_size]
-  const double scale_y = static_cast<double>(src_size) / dst_size;
-  const double inv_scale_y = src_size > dst_size ? 1.0 / scale_y : 1.0;
-  const double support_y = 3.0 / inv_scale_y;
-  for (int dy = 0; dy < dst_size; ++dy) {
-    const double cy = (dy + 0.5) * scale_y - 0.5;
-    const int top = std::max(0, static_cast<int>(std::floor(cy - support_y)));
-    const int bottom =
-        std::min(src_size - 1, static_cast<int>(std::ceil(cy + support_y)));
-    std::uint8_t* drow =
-        dst_patch + static_cast<std::size_t>(dy) * dst_size * 3U;
-    for (int dx = 0; dx < dst_size; ++dx) {
-      double sum_w = 0.0;
-      double acc[3] = {0.0, 0.0, 0.0};
-      for (int sy = top; sy <= bottom; ++sy) {
-        const double w = Lanczos3Weight((cy - sy) * inv_scale_y);
-        sum_w += w;
-        const float* px =
-            tmp.data() + (static_cast<std::size_t>(sy) * dst_size + dx) * 3U;
-        acc[0] += w * px[0];
-        acc[1] += w * px[1];
-        acc[2] += w * px[2];
-      }
-      const double inv = sum_w > 1.0e-8 ? (1.0 / sum_w) : 1.0;
-      for (int c = 0; c < 3; ++c) {
-        drow[static_cast<std::size_t>(dx) * 3U + c] = static_cast<std::uint8_t>(
-            std::clamp(std::lround(acc[c] * inv), 0L, 255L));
-      }
-    }
-  }
-}
-
 void ResizeSquareRgb24(std::span<const std::uint8_t> src, int src_size,
                        int dst_size, std::uint8_t* dst) {
-  ResizeRgb24Crop(src.data(), src_size, 0, 0, src_size, dst_size, dst);
+  ResizeRgb24CropLanczos3(src.data(), src_size, 0, 0, src_size, dst_size, dst);
+}
+
+class FaceRefinePromptCache {
+ public:
+  bool Get(const std::string& key, PromptEmbedding* out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->first == key) {
+        *out = it->second;
+        entries_.splice(entries_.begin(), entries_, it);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void Put(std::string key, PromptEmbedding value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->first == key) {
+        it->second = std::move(value);
+        entries_.splice(entries_.begin(), entries_, it);
+        return;
+      }
+    }
+    entries_.emplace_front(std::move(key), std::move(value));
+    if (entries_.size() > 8U) {
+      entries_.pop_back();
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::list<std::pair<std::string, PromptEmbedding>> entries_;
+};
+
+FaceRefinePromptCache& GetFaceRefinePromptCache() {
+  static FaceRefinePromptCache cache;
+  return cache;
+}
+
+std::string MakePromptCacheKey(std::string_view variant_dir,
+                               std::string_view prompt,
+                               const PreparedKeyframe& ref_kf) {
+  const std::string ref_hash = Sha256(std::span<const unsigned char>(
+      reinterpret_cast<const unsigned char*>(ref_kf.rgb.data()),
+      ref_kf.rgb.size()));
+  std::ostringstream key_stream;
+  key_stream << variant_dir << '|' << prompt << '|' << ref_kf.width << 'x'
+             << ref_kf.height << ':' << ref_hash;
+  const std::string raw = key_stream.str();
+  return Sha256(std::span<const unsigned char>(
+      reinterpret_cast<const unsigned char*>(raw.data()), raw.size()));
+}
+
+struct FaceRefineProgressBridge {
+  GenerationProgress progress{nullptr};
+  void* opaque{nullptr};
+  int completed_chunks{0};
+  int total_chunks{1};
+  int refine_steps{2};
+};
+
+void ForwardFaceRefineStepProgress(int completed_in_chunk, int total_in_chunk,
+                                   void* opaque) {
+  auto* bridge = static_cast<FaceRefineProgressBridge*>(opaque);
+  if (bridge == nullptr || bridge->progress == nullptr || total_in_chunk <= 0) {
+    return;
+  }
+  const int total_steps =
+      std::max(1, bridge->total_chunks * bridge->refine_steps);
+  const int done_steps =
+      bridge->completed_chunks * bridge->refine_steps + completed_in_chunk;
+  const int pct =
+      25 + static_cast<int>(std::lround(60.0 * done_steps / total_steps));
+  bridge->progress("face_refine", std::clamp(pct, 25, 85), 100, bridge->opaque);
+}
+
+int MedianTrackBoxSize(const FaceTrack& tr) {
+  if (tr.boxes.empty()) {
+    return 0;
+  }
+  std::vector<int> sizes;
+  sizes.reserve(tr.boxes.size());
+  for (const FaceCropBox& b : tr.boxes) {
+    sizes.push_back(b.size);
+  }
+  const std::size_t mid = sizes.size() / 2U;
+  std::nth_element(sizes.begin(), sizes.begin() + static_cast<std::ptrdiff_t>(mid),
+                   sizes.end());
+  return sizes[mid];
 }
 
 void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
@@ -490,16 +569,96 @@ struct ChunkWorkItem {
 
 }  // namespace
 
-bool RefineRgb24VideoFaces(const GenerationRequest& request,
-                           const ModelInventory& inventory,
-                           std::span<const core::Image> ref_images,
-                           const std::shared_ptr<const DitLoras>& dit_loras,
-                           const GenerationParameters& parameters,
-                           int frame_count, int width, int height,
-                           std::vector<std::uint8_t>* rgb24,
-                           const CancellationToken* cancellation,
-                           GenerationProgress progress, void* progress_opaque,
-                           double* face_refine_ms, std::string* error) {
+void ResizeRgb24CropLanczos3(const std::uint8_t* src_frame, int src_stride_w,
+                             int x0, int y0, int src_size, int dst_size,
+                             std::uint8_t* dst_patch) {
+  if (src_frame == nullptr || dst_patch == nullptr || src_size <= 0 ||
+      dst_size <= 0) {
+    return;
+  }
+  if (src_size == dst_size) {
+    const std::size_t row_bytes = static_cast<std::size_t>(dst_size) * 3U;
+    for (int dy = 0; dy < dst_size; ++dy) {
+      const std::uint8_t* srow =
+          src_frame +
+          (static_cast<std::size_t>(y0 + dy) * src_stride_w + x0) * 3U;
+      std::copy_n(srow, row_bytes,
+                  dst_patch + static_cast<std::size_t>(dy) * row_bytes);
+    }
+    return;
+  }
+
+  const Lanczos1DPlan plan = BuildLanczos1DPlan(src_size, dst_size);
+  std::vector<float> tmp(static_cast<std::size_t>(src_size) * dst_size * 3U);
+
+  // Horizontal pass: [src_size, dst_size]
+  for (int dy = 0; dy < src_size; ++dy) {
+    const std::uint8_t* srow =
+        src_frame +
+        (static_cast<std::size_t>(y0 + dy) * src_stride_w + x0) * 3U;
+    float* trow = tmp.data() + static_cast<std::size_t>(dy) * dst_size * 3U;
+    for (int dx = 0; dx < dst_size; ++dx) {
+      const std::size_t d_idx = static_cast<std::size_t>(dx);
+      const int left = plan.lefts[d_idx];
+      const int right = plan.rights[d_idx];
+      const float* w_ptr = plan.weights.data() + plan.offsets[d_idx];
+      float acc0 = 0.0F;
+      float acc1 = 0.0F;
+      float acc2 = 0.0F;
+      for (int sx = left; sx <= right; ++sx) {
+        const float w = w_ptr[sx - left];
+        const std::uint8_t* px = srow + static_cast<std::size_t>(sx) * 3U;
+        acc0 += w * static_cast<float>(px[0]);
+        acc1 += w * static_cast<float>(px[1]);
+        acc2 += w * static_cast<float>(px[2]);
+      }
+      trow[d_idx * 3U + 0U] = acc0;
+      trow[d_idx * 3U + 1U] = acc1;
+      trow[d_idx * 3U + 2U] = acc2;
+    }
+  }
+
+  // Vertical pass: [dst_size, dst_size]
+  for (int dy = 0; dy < dst_size; ++dy) {
+    const std::size_t d_idx = static_cast<std::size_t>(dy);
+    const int top = plan.lefts[d_idx];
+    const int bottom = plan.rights[d_idx];
+    const float* w_ptr = plan.weights.data() + plan.offsets[d_idx];
+    std::uint8_t* drow =
+        dst_patch + d_idx * static_cast<std::size_t>(dst_size) * 3U;
+    for (int dx = 0; dx < dst_size; ++dx) {
+      float acc0 = 0.0F;
+      float acc1 = 0.0F;
+      float acc2 = 0.0F;
+      const std::size_t x_off = static_cast<std::size_t>(dx) * 3U;
+      for (int sy = top; sy <= bottom; ++sy) {
+        const float w = w_ptr[sy - top];
+        const float* px =
+            tmp.data() + static_cast<std::size_t>(sy) * dst_size * 3U + x_off;
+        acc0 += w * px[0];
+        acc1 += w * px[1];
+        acc2 += w * px[2];
+      }
+      drow[x_off + 0U] = static_cast<std::uint8_t>(
+          std::clamp(std::lround(acc0), 0L, 255L));
+      drow[x_off + 1U] = static_cast<std::uint8_t>(
+          std::clamp(std::lround(acc1), 0L, 255L));
+      drow[x_off + 2U] = static_cast<std::uint8_t>(
+          std::clamp(std::lround(acc2), 0L, 255L));
+    }
+  }
+}
+
+bool RefineRgb24VideoFaces(
+    const GenerationRequest& request, const ModelInventory& inventory,
+    std::span<const core::Image> ref_images,
+    const std::shared_ptr<const DitLoras>& dit_loras,
+    const GenerationParameters& parameters, int frame_count, int width,
+    int height, std::vector<std::uint8_t>* rgb24,
+    const CancellationToken* cancellation, GenerationProgress progress,
+    void* progress_opaque, double* face_refine_ms, std::string* error,
+    const PromptEmbedding* reusable_single_ref_embedding,
+    FaceRefineTelemetry* detail_telemetry) {
   if (rgb24 == nullptr || frame_count < 1 || width < 32 || height < 32 ||
       rgb24->size() !=
           static_cast<std::size_t>(frame_count) * width * height * 3U) {
@@ -518,6 +677,8 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
   (void)progress;
   (void)progress_opaque;
   (void)face_refine_ms;
+  (void)reusable_single_ref_embedding;
+  (void)detail_telemetry;
   SetError(error, "MiniMax H3 face refinement requires ENGINE_ENABLE_HIP");
   return false;
 #else
@@ -527,22 +688,48 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
     return false;
   }
   const auto total_begin = Clock::now();
+  FaceRefineTelemetry local_telemetry;
+  auto publish_telemetry = [&]() {
+    local_telemetry.total_ms = Milliseconds(total_begin, Clock::now());
+    if (face_refine_ms != nullptr) {
+      *face_refine_ms = local_telemetry.total_ms;
+    }
+    if (detail_telemetry != nullptr) {
+      *detail_telemetry = local_telemetry;
+    }
+  };
   if (progress != nullptr) {
-    progress("face_refine", 0, 4, progress_opaque);
+    progress("face_refine", 0, 100, progress_opaque);
   }
 
-  std::vector<FaceTrack> tracks;
+  const auto track_begin = Clock::now();
+  std::vector<FaceTrack> detected_tracks;
   if (!DetectAndTrackFaces(request, ref_images, frame_count, width, height,
-                           *rgb24, &tracks, error)) {
+                           *rgb24, &detected_tracks, error)) {
     return false;
+  }
+  local_telemetry.track_ms = Milliseconds(track_begin, Clock::now());
+  local_telemetry.tracks_total = static_cast<int>(detected_tracks.size());
+
+  const int max_refine_size =
+      parameters.face_refine_size > 0 ? parameters.face_refine_size : 384;
+  const int closeup_threshold =
+      static_cast<int>(std::lround(0.90 * static_cast<double>(max_refine_size)));
+
+  std::vector<FaceTrack> tracks;
+  tracks.reserve(detected_tracks.size());
+  for (FaceTrack& tr : detected_tracks) {
+    if (MedianTrackBoxSize(tr) >= closeup_threshold) {
+      ++local_telemetry.tracks_skipped_closeup;
+      continue;
+    }
+    tracks.push_back(std::move(tr));
   }
   if (tracks.empty()) {
     if (progress != nullptr) {
-      progress("face_refine", 4, 4, progress_opaque);
+      progress("face_refine", 100, 100, progress_opaque);
     }
-    if (face_refine_ms != nullptr) {
-      *face_refine_ms = Milliseconds(total_begin, Clock::now());
-    }
+    publish_telemetry();
     return true;
   }
   if (IsCancelled(cancellation)) {
@@ -550,8 +737,6 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
     return false;
   }
 
-  const int max_refine_size =
-      parameters.face_refine_size > 0 ? parameters.face_refine_size : 512;
   int max_box_size = 0;
   for (const FaceTrack& tr : tracks) {
     for (const FaceCropBox& box : tr.boxes) {
@@ -565,6 +750,10 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
         kH3CanvasMultiple;
     refine_size = std::clamp(aligned, 128, max_refine_size);
   }
+  const int refine_steps = std::clamp(parameters.face_refine_steps, 2, 32);
+  local_telemetry.refine_size = refine_size;
+  local_telemetry.refine_steps = refine_steps;
+
   constexpr int kMaxFaceRefineChunkFrames = 124;  // 22 + 17 * 6
   int max_track_span = kH3VideoVaeChunkFrames;
   for (const auto& tr : tracks) {
@@ -613,19 +802,20 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
       ref_to_chunks[tr.ref_index].push_back(c_idx);
     }
   }
+  local_telemetry.chunks_processed = static_cast<int>(chunks.size());
 
   if (progress != nullptr) {
-    progress("face_refine", 1, 4, progress_opaque);
+    progress("face_refine", 10, 100, progress_opaque);
   }
 
-  // Stage A: Single VideoVaeEncoder for references + all 512x512x22 face
-  // chunks.
+  // Stage A: Single VideoVaeEncoder for references + all face chunks.
   const std::vector<ReferenceTargetSize> ref_sizes =
       ComputeReferenceTargetSizes(ref_images, false, refine_size,
                                   parameters.ref_max_vision_tokens, refine_size,
                                   refine_size);
   std::map<int, PreparedKeyframe> encoded_refs;
   VideoVaeTelemetry vae_enc_telemetry;
+  const auto vae_enc_begin = Clock::now();
   {
     auto encoder = VideoVaeEncoder::Create(inventory, cancellation,
                                            &vae_enc_telemetry, error);
@@ -660,17 +850,19 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
         return false;
       }
       const FaceTrack& tr = tracks[static_cast<std::size_t>(item.track_index)];
+      const auto resize_begin = Clock::now();
       for (int f = 0; f < chunk_frames; ++f) {
         const int local_f =
             std::min(item.track_frame_start + f,
                      item.track_frame_start + item.valid_frames - 1);
         const int global_f = tr.start_frame + local_f;
         const FaceCropBox& box = tr.boxes[static_cast<std::size_t>(local_f)];
-        ResizeRgb24Crop(
+        ResizeRgb24CropLanczos3(
             rgb24->data() + static_cast<std::size_t>(global_f) * frame_bytes,
             width, box.x, box.y, box.size, refine_size,
             chunk_rgb.data() + static_cast<std::size_t>(f) * patch_bytes);
       }
+      local_telemetry.resize_up_ms += Milliseconds(resize_begin, Clock::now());
       int out_lf = 0;
       if (!EncodeVideoReferenceLatent(
               inventory, chunk_rgb, chunk_frames, refine_size,
@@ -680,29 +872,21 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
       }
     }
   }
+  local_telemetry.vae_enc_ms =
+      std::max(0.0, Milliseconds(vae_enc_begin, Clock::now()) -
+                        local_telemetry.resize_up_ms);
 
   if (progress != nullptr) {
-    progress("face_refine", 2, 4, progress_opaque);
+    progress("face_refine", 25, 100, progress_opaque);
   }
 
-  // Stage B: Single DenoiserSession per unique character reference index.
-  const int refine_steps = std::clamp(parameters.face_refine_steps, 2, 50);
+  // Stage B: Truncated direct schedule + single reused DenoiserSession across
+  // all character references.
   const float denoise =
       std::clamp(parameters.face_refine_denoise, 0.05F, 0.95F);
-  constexpr float kVideoShift = 7.0F;
-  const float base_target =
-      denoise / (kVideoShift - (kVideoShift - 1.0F) * denoise);
-  const int total_evals = std::clamp(
-      static_cast<int>(
-          std::lround(static_cast<double>(refine_steps) /
-                      std::max(0.01, static_cast<double>(base_target)))),
-      refine_steps + 1, kH3MaximumEvaluations);
-  const int start_step = total_evals - refine_steps;
-
-  Tokenizer tokenizer;
-  if (!Tokenizer::Load(request.model_root / inventory.variant_dir() /
-                           "tokenizer/tokenizer.json",
-                       &tokenizer, error)) {
+  auto trunc_schedule = BuildTruncatedServingSchedule(
+      refine_steps, denoise, *chunk_geom, error);
+  if (!trunc_schedule.has_value()) {
     return false;
   }
 
@@ -711,50 +895,95 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
       static_cast<std::size_t>(chunk_geom->temporal.video_latent_frames) *
       static_cast<std::size_t>(chunk_geom->latent_height) *
       static_cast<std::size_t>(chunk_geom->latent_width);
+  const std::size_t target_rows =
+      static_cast<std::size_t>(chunk_geom->temporal.video_latent_frames) *
+          static_cast<std::size_t>(chunk_geom->latent_height / 2) *
+          static_cast<std::size_t>(chunk_geom->latent_width / 2) +
+      2U * static_cast<std::size_t>(chunk_geom->temporal.audio_latent_frames);
 
-  std::size_t chunk_serial = 0;
-  for (const auto& [ref_idx, chunk_indices] : ref_to_chunks) {
+  struct RefConditioningPlan {
+    int ref_idx{0};
+    PromptEmbedding embedding;
+    std::vector<std::uint8_t> tags;
+    std::vector<float> condition_rows;
+    std::vector<ConditionBlock> condition_blocks;
+    std::size_t ref_rows{0};
+    double target_origin{0.0};
+  };
+
+  std::vector<RefConditioningPlan> ref_plans;
+  ref_plans.reserve(ref_to_chunks.size());
+  std::optional<Tokenizer> tokenizer;
+  const bool can_reuse_primary_embedding =
+      ref_images.size() == 1U && reusable_single_ref_embedding != nullptr &&
+      reusable_single_ref_embedding->tokens > 0 && !request.prompt.empty() &&
+      request.reference_videos.empty() && request.first_frame_path.empty() &&
+      request.last_frame_path.empty();
+
+  std::size_t max_cond_rows = 0;
+  std::size_t max_total_rows = 0;
+  const auto prompt_begin = Clock::now();
+  for (const auto& [ref_idx, _] : ref_to_chunks) {
     if (IsCancelled(cancellation)) {
       SetError(error, "MiniMax H3 face refinement cancelled");
       return false;
     }
+    RefConditioningPlan plan;
+    plan.ref_idx = ref_idx;
     const PreparedKeyframe& ref_kf = encoded_refs.at(ref_idx);
-    KeyframeVision vision;
-    if (!image_processor::BuildKeyframeVision(ref_kf.rgb, ref_kf.width,
-                                              ref_kf.height, &vision, error)) {
-      return false;
-    }
-    std::vector<MultimodalBlock> vision_blocks{
-        {.prefix_label = "<Picture 1>: ",
-         .is_video = false,
-         .grid_h = vision.grid_h,
-         .grid_w = vision.grid_w},
-    };
-    std::vector<KeyframeVision> visions{std::move(vision)};
 
-    const std::string track_prompt =
-        (ref_images.size() == 1U && !request.prompt.empty())
-            ? request.prompt
-            : std::string(
-                  "Close-up crisp portrait of @Image1, detailed natural eyes, "
-                  "clear irises and eyelashes, refined lip lines, natural skin "
-                  "texture matching lighting and head pose.");
-    PromptEmbedding embedding;
-    PromptEncoderTelemetry prompt_telemetry;
-    if (!EncodePromptWithVisions(inventory, tokenizer, track_prompt,
-                                 vision_blocks, visions, cancellation,
-                                 &embedding, &prompt_telemetry, error)) {
-      if (error != nullptr && error->empty()) {
-        SetError(error,
-                 "MiniMax H3 face-refine EncodePromptWithVisions failed");
+    if (can_reuse_primary_embedding) {
+      plan.embedding = *reusable_single_ref_embedding;
+    } else {
+      const std::string track_prompt =
+          (ref_images.size() == 1U && !request.prompt.empty())
+              ? request.prompt
+              : std::string(
+                    "Close-up crisp portrait of @Image1, detailed natural eyes, "
+                    "clear irises and eyelashes, refined lip lines, natural "
+                    "skin texture matching lighting and head pose.");
+      const std::string cache_key =
+          MakePromptCacheKey(inventory.variant_dir(), track_prompt, ref_kf);
+      if (!GetFaceRefinePromptCache().Get(cache_key, &plan.embedding)) {
+        if (!tokenizer.has_value()) {
+          tokenizer.emplace();
+          if (!Tokenizer::Load(request.model_root / inventory.variant_dir() /
+                                   "tokenizer/tokenizer.json",
+                               &(*tokenizer), error)) {
+            return false;
+          }
+        }
+        KeyframeVision vision;
+        if (!image_processor::BuildKeyframeVision(
+                ref_kf.rgb, ref_kf.width, ref_kf.height, &vision, error)) {
+          return false;
+        }
+        std::vector<MultimodalBlock> vision_blocks{
+            {.prefix_label = "<Picture 1>: ",
+             .is_video = false,
+             .grid_h = vision.grid_h,
+             .grid_w = vision.grid_w},
+        };
+        std::vector<KeyframeVision> visions{std::move(vision)};
+        PromptEncoderTelemetry prompt_telemetry;
+        if (!EncodePromptWithVisions(inventory, *tokenizer, track_prompt,
+                                     vision_blocks, visions, cancellation,
+                                     &plan.embedding, &prompt_telemetry,
+                                     error)) {
+          if (error != nullptr && error->empty()) {
+            SetError(error,
+                     "MiniMax H3 face-refine EncodePromptWithVisions failed");
+          }
+          return false;
+        }
+        GetFaceRefinePromptCache().Put(cache_key, plan.embedding);
       }
-      return false;
     }
 
     const int ref_lh = ref_kf.height / kH3VaeSpatialRatio;
     const int ref_lw = ref_kf.width / kH3VaeSpatialRatio;
-    const std::size_t ref_rows = static_cast<std::size_t>(ref_lh / 2) *
-                                 static_cast<std::size_t>(ref_lw / 2);
+    plan.ref_rows = static_cast<std::size_t>(ref_lh / 2) *
+                    static_cast<std::size_t>(ref_lw / 2);
     const std::vector<std::size_t> cond_sizes{
         static_cast<std::size_t>(kH3VideoVaeLatentChannels) * ref_lh * ref_lw};
     auto ref_noise = BuildInitialNoise(
@@ -769,62 +998,95 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
                           error)) {
       return false;
     }
-    std::vector<float> condition_rows(ref_rows * kH3VideoPatchWidth);
+    plan.condition_rows.resize(plan.ref_rows * kH3VideoPatchWidth);
     if (!PatchifyVideo(mixed_ref, kH3VideoLatentChannels, 1, ref_lh, ref_lw,
-                       condition_rows, error)) {
+                       plan.condition_rows, error)) {
       return false;
     }
 
     const double ref_stride = VideoConditionRotarySpan(1) * 4.0;
-    const double ref_time = static_cast<double>(embedding.tokens) + ref_stride;
-    std::vector<ConditionBlock> condition_blocks{{ref_lh, ref_lw, ref_time, 1}};
-    const double target_origin = ref_time + ref_stride;
+    const double ref_time =
+        static_cast<double>(plan.embedding.tokens) + ref_stride;
+    plan.condition_blocks.push_back({ref_lh, ref_lw, ref_time, 1});
+    plan.target_origin = ref_time + ref_stride;
+    plan.tags = !plan.embedding.tags.empty()
+                    ? plan.embedding.tags
+                    : std::vector<std::uint8_t>(plan.embedding.tokens, 1);
 
-    std::vector<std::uint8_t> tags =
-        !embedding.tags.empty()
-            ? embedding.tags
-            : std::vector<std::uint8_t>(embedding.tokens, 1);
+    max_cond_rows = std::max(max_cond_rows, plan.ref_rows);
+    max_total_rows = std::max(
+        max_total_rows, plan.embedding.tokens + plan.ref_rows + target_rows);
+    ref_plans.push_back(std::move(plan));
+  }
+  local_telemetry.prompt_ms = Milliseconds(prompt_begin, Clock::now());
 
-    DenoiserTelemetry denoiser_telemetry;
-    auto denoiser = DenoiserSession::Create(
-        inventory,
-        {.geometry = *chunk_geom,
-         .evaluations = total_evals,
-         .text_rows = embedding.tokens,
-         .active_blocks =
-             parameters.active_blocks > 0 ? parameters.active_blocks : 50,
-         .reuse_interval =
-             parameters.disable_teacache
-                 ? std::max(1, parameters.reuse_interval)
-                 : std::max(2, parameters.reuse_interval),
-         .row_parallel_attention = parameters.row_parallel_attention,
-         .condition_video_rows = ref_rows,
-         .cfg_scale = 1.0F,
-         .uncond_text_rows = 0,
-         .disable_teacache = parameters.disable_teacache,
-         .dense_attention = parameters.dense_attention,
-         .hf_detail_boost = parameters.hf_detail_boost,
-         .hf_detail_start_ratio = parameters.hf_detail_start_ratio,
-         .loras = dit_loras},
-        {.layer50 = embedding.values,
-         .tags = tags,
-         .uncond_layer50 = {},
-         .uncond_tags = {},
-         .condition_rows = condition_rows,
-         .anchor_temporal = {},
-         .uncond_anchor_temporal = {},
-         .condition_blocks = condition_blocks,
-         .uncond_condition_blocks = {},
-         .target_temporal_origin = target_origin,
-         .uncond_target_temporal_origin = 0.0},
-        cancellation, &denoiser_telemetry, error);
-    if (denoiser == nullptr) {
+  std::unique_ptr<DenoiserSession> denoiser;
+  DenoiserTelemetry denoiser_telemetry;
+  FaceRefineProgressBridge progress_bridge{
+      .progress = progress,
+      .opaque = progress_opaque,
+      .completed_chunks = 0,
+      .total_chunks = static_cast<int>(chunks.size()),
+      .refine_steps = refine_steps};
+
+  std::size_t chunk_serial = 0;
+  for (std::size_t pi = 0; pi < ref_plans.size(); ++pi) {
+    if (IsCancelled(cancellation)) {
+      SetError(error, "MiniMax H3 face refinement cancelled");
       return false;
     }
+    const RefConditioningPlan& plan = ref_plans[pi];
+    const auto& chunk_indices = ref_to_chunks.at(plan.ref_idx);
+    const DenoiserConditioning cond{
+        .layer50 = plan.embedding.values,
+        .tags = plan.tags,
+        .uncond_layer50 = {},
+        .uncond_tags = {},
+        .condition_rows = plan.condition_rows,
+        .anchor_temporal = {},
+        .uncond_anchor_temporal = {},
+        .condition_blocks = plan.condition_blocks,
+        .uncond_condition_blocks = {},
+        .target_temporal_origin = plan.target_origin,
+        .uncond_target_temporal_origin = 0.0};
 
-    const float sigma =
-        denoiser->schedule().video[static_cast<std::size_t>(start_step)];
+    const auto setup_begin = Clock::now();
+    if (denoiser == nullptr) {
+      denoiser = DenoiserSession::Create(
+          inventory,
+          {.geometry = *chunk_geom,
+           .evaluations = refine_steps,
+           .text_rows = plan.embedding.tokens,
+           .active_blocks =
+               parameters.active_blocks > 0 ? parameters.active_blocks : 50,
+           .reuse_interval = 1,
+           .row_parallel_attention = parameters.row_parallel_attention,
+           .condition_video_rows = plan.ref_rows,
+           .cfg_scale = 1.0F,
+           .uncond_text_rows = 0,
+           .disable_teacache = true,
+           .dense_attention = parameters.dense_attention,
+           .hf_detail_boost = parameters.hf_detail_boost,
+           .hf_detail_start_ratio = parameters.hf_detail_start_ratio,
+           .custom_schedule = *trunc_schedule,
+           .max_rows_capacity = max_total_rows,
+           .max_condition_rows_capacity = max_cond_rows,
+           .loras = dit_loras},
+          cond, cancellation, &denoiser_telemetry, error);
+      if (denoiser == nullptr) {
+        return false;
+      }
+    } else {
+      if (!denoiser->UpdateConditioning(plan.embedding.tokens, plan.ref_rows,
+                                        cond, cancellation, error)) {
+        return false;
+      }
+    }
+    local_telemetry.dit_setup_ms += Milliseconds(setup_begin, Clock::now());
+
+    const float sigma = denoiser->schedule().video[0];
     const float clean_w = 1.0F - sigma;
+    const auto denoise_begin = Clock::now();
     for (const std::size_t c_idx : chunk_indices) {
       if (IsCancelled(cancellation)) {
         SetError(error, "MiniMax H3 face refinement cancelled");
@@ -844,21 +1106,26 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
         item.latent[e] =
             clean_w * item.latent[e] + sigma * chunk_noise->video[e];
       }
-      if (!denoiser->DenoiseWithCheckpoints(item.latent, chunk_noise->audio,
-                                            start_step, nullptr, cancellation,
-                                            nullptr, nullptr, nullptr, nullptr,
-                                            &denoiser_telemetry, error)) {
+      if (!denoiser->DenoiseWithCheckpoints(
+              item.latent, chunk_noise->audio, 0, nullptr, cancellation,
+              ForwardFaceRefineStepProgress, &progress_bridge, nullptr,
+              nullptr, &denoiser_telemetry, error)) {
         return false;
       }
+      ++progress_bridge.completed_chunks;
     }
+    local_telemetry.dit_denoise_ms +=
+        Milliseconds(denoise_begin, Clock::now());
   }
+  denoiser.reset();
 
   if (progress != nullptr) {
-    progress("face_refine", 3, 4, progress_opaque);
+    progress("face_refine", 85, 100, progress_opaque);
   }
 
-  // Stage C: Single VideoVaeDecoder across all refined 512x512x22 chunks.
+  // Stage C: Single VideoVaeDecoder across all refined face chunks.
   VideoVaeTelemetry vae_dec_telemetry;
+  const auto vae_dec_begin = Clock::now();
   {
     auto decoder = VideoVaeDecoder::Create(
         inventory, {.geometry = *chunk_geom, .fp32 = parameters.vae_fp32},
@@ -879,9 +1146,15 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
       item.latent.shrink_to_fit();
     }
   }
+  local_telemetry.vae_dec_ms = Milliseconds(vae_dec_begin, Clock::now());
+
+  if (progress != nullptr) {
+    progress("face_refine", 95, 100, progress_opaque);
+  }
 
   // Stage D: Temporal overlap stitching per track + feathered color-matched
   // blend.
+  const auto blend_begin = Clock::now();
   const std::size_t frame_bytes = static_cast<std::size_t>(width) * height * 3U;
   const std::size_t patch_bytes =
       static_cast<std::size_t>(refine_size) * refine_size * 3U;
@@ -892,7 +1165,7 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
         ci);
   }
 
-  std::vector<std::uint8_t> blended_512(patch_bytes);
+  std::vector<std::uint8_t> blended_patch(patch_bytes);
   std::vector<std::uint8_t> downscaled;
   std::vector<float> acc(patch_bytes, 0.0F);
   for (std::size_t ti = 0; ti < tracks.size(); ++ti) {
@@ -935,14 +1208,14 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
       }
       const float inv_w = 1.0F / weight_sum;
       for (std::size_t p = 0; p < patch_bytes; ++p) {
-        blended_512[p] = static_cast<std::uint8_t>(
+        blended_patch[p] = static_cast<std::uint8_t>(
             std::clamp(std::lround(acc[p] * inv_w), 0L, 255L));
       }
       const FaceCropBox& box = tr.boxes[static_cast<std::size_t>(f)];
-      const std::uint8_t* final_patch = blended_512.data();
+      const std::uint8_t* final_patch = blended_patch.data();
       if (box.size != refine_size) {
         downscaled.resize(static_cast<std::size_t>(box.size) * box.size * 3U);
-        ResizeSquareRgb24(blended_512, refine_size, box.size,
+        ResizeSquareRgb24(blended_patch, refine_size, box.size,
                           downscaled.data());
         final_patch = downscaled.data();
       }
@@ -954,13 +1227,12 @@ bool RefineRgb24VideoFaces(const GenerationRequest& request,
           rgb24->data() + static_cast<std::size_t>(global_f) * frame_bytes);
     }
   }
+  local_telemetry.blend_ms = Milliseconds(blend_begin, Clock::now());
 
   if (progress != nullptr) {
-    progress("face_refine", 4, 4, progress_opaque);
+    progress("face_refine", 100, 100, progress_opaque);
   }
-  if (face_refine_ms != nullptr) {
-    *face_refine_ms = Milliseconds(total_begin, Clock::now());
-  }
+  publish_telemetry();
   return true;
 #endif
 }

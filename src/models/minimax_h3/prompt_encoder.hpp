@@ -72,6 +72,7 @@ struct KeyframePresentation {
   std::vector<std::uint8_t> tags;         // 1 = text (label/prompt), 0 = vision
   std::vector<std::uint32_t> image_rows;  // rows receiving tower embeddings
   std::vector<std::int32_t> rope_positions;  // [rows][3] (t, h, w)
+  std::vector<std::size_t> block_order;   // input block index per emitted vision block
 };
 
 struct MultimodalBlock {

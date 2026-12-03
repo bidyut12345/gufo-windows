@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -368,33 +370,122 @@ std::string SnapshotJson(const VideoJobSnapshot& snapshot) {
   return root.dump() + "\n";
 }
 
-int ProgressPercent(std::string_view phase, int completed, int total) {
-  const auto scaled = [completed, total](int begin, int end) {
+bool ParseSegmentPhase(std::string_view phase, int* seg_index, int* seg_count,
+                       std::string_view* subphase) {
+  *seg_index = 1;
+  *seg_count = 1;
+  *subphase = phase;
+  if (!phase.starts_with("seg ")) {
+    return false;
+  }
+  const std::string_view rest = phase.substr(4);
+  const std::size_t slash = rest.find('/');
+  const std::size_t space = rest.find(' ');
+  if (slash == std::string_view::npos || space == std::string_view::npos ||
+      slash == 0 || space <= slash + 1) {
+    return false;
+  }
+  int k = 0;
+  int n = 0;
+  const auto [k_end, k_ec] =
+      std::from_chars(rest.data(), rest.data() + slash, k);
+  const auto [n_end, n_ec] =
+      std::from_chars(rest.data() + slash + 1, rest.data() + space, n);
+  if (k_ec != std::errc{} || k_end != rest.data() + slash ||
+      n_ec != std::errc{} || n_end != rest.data() + space || n <= 1 || k < 1 ||
+      k > n) {
+    return false;
+  }
+  *seg_index = k;
+  *seg_count = n;
+  *subphase = rest.substr(space + 1);
+  return true;
+}
+
+double ProgressFraction(std::string_view phase, int completed, int total) {
+  int seg_index = 1;
+  int seg_count = 1;
+  std::string_view subphase = phase;
+  const bool multi_seg =
+      ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
+  const auto scaled = [completed, total](double begin, double end) {
     if (total <= 0) {
       return begin;
     }
     const int bounded = std::clamp(completed, 0, total);
-    return begin + ((end - begin) * bounded) / total;
+    return begin + (end - begin) *
+                       (static_cast<double>(bounded) /
+                        static_cast<double>(total));
   };
-  if (phase == "inventory") {
-    return scaled(1, 3);
+  if (multi_seg) {
+    double f = 0.0;
+    if (subphase == "prompt" || subphase == "video_ref_vae") {
+      f = scaled(0.00, 0.06);
+    } else if (subphase == "denoiser") {
+      f = scaled(0.06, 0.82);
+    } else if (subphase == "video_vae") {
+      f = scaled(0.82, 0.94);
+    } else if (subphase == "audio_vae") {
+      f = scaled(0.94, 1.00);
+    } else if (subphase == "face_refine") {
+      f = scaled(0.96, 1.00);
+    }
+    return 0.02 + 0.95 *
+                      (static_cast<double>(seg_index - 1) + f) /
+                      static_cast<double>(seg_count);
   }
-  if (phase == "prompt") {
-    return scaled(3, 10);
+  if (subphase == "inventory") {
+    return scaled(0.01, 0.03);
   }
-  if (phase == "denoiser") {
-    return scaled(10, 80);
+  if (subphase == "prompt" || subphase == "video_ref_vae") {
+    return scaled(0.03, 0.10);
   }
-  if (phase == "video_vae") {
-    return scaled(80, 90);
+  if (subphase == "denoiser") {
+    return scaled(0.10, 0.80);
   }
-  if (phase == "audio_vae") {
-    return scaled(90, 97);
+  if (subphase == "video_vae") {
+    return scaled(0.80, 0.90);
   }
-  if (phase == "media") {
-    return scaled(97, 99);
+  if (subphase == "audio_vae") {
+    return scaled(0.90, 0.97);
   }
-  return 1;
+  if (subphase == "face_refine") {
+    return scaled(0.97, 0.985);
+  }
+  if (subphase == "media" || subphase == "latents") {
+    return scaled(0.97, 0.99);
+  }
+  return 0.01;
+}
+
+std::string FormatDuration(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0.0) {
+    return "--";
+  }
+  if (seconds < 60.0) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << seconds << 's';
+    return out.str();
+  }
+  const long long total_sec = static_cast<long long>(std::llround(seconds));
+  const long long hours = total_sec / 3600;
+  const long long mins = (total_sec % 3600) / 60;
+  const long long secs = total_sec % 60;
+  std::ostringstream out;
+  if (hours > 0) {
+    out << hours << 'h' << std::setw(2) << std::setfill('0') << mins << 'm'
+        << std::setw(2) << std::setfill('0') << secs << 's';
+  } else {
+    out << mins << 'm' << std::setw(2) << std::setfill('0') << secs << 's';
+  }
+  return out.str();
+}
+
+std::string FormatPercent1(double pct) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(1)
+      << std::clamp(pct, 0.0, 100.0) << '%';
+  return out.str();
 }
 
 }  // namespace
@@ -437,6 +528,8 @@ struct VideoJobService::Impl {
     bool deleted{false};
     std::string logged_phase;
     int logged_bucket{-1};
+    std::chrono::steady_clock::time_point started_at{};
+    double progress_frac{0.0};
   };
 
   explicit Impl(VideoJobServiceOptions supplied)
@@ -704,19 +797,58 @@ struct VideoJobService::Impl {
     job->snapshot.checkpoint_stage = std::string(phase);
     job->snapshot.checkpoint_step = completed;
     job->snapshot.checkpoint_total = total;
-    job->snapshot.progress =
-        std::max(job->snapshot.progress,
-                 std::clamp(ProgressPercent(phase, completed, total), 1, 99));
-    const int bucket =
-        total > 0 ? static_cast<int>(10LL * completed / total) : 0;
-    if (job->logged_phase != phase || bucket > job->logged_bucket) {
-      job->logged_phase = phase;
-      job->logged_bucket = bucket;
-      Logger::Info("video", "job=" + job->snapshot.id +
-                                " event=progress phase=" + std::string(phase) +
-                                " completed=" + std::to_string(completed) +
-                                " total=" + std::to_string(total) + " " +
-                                Logger::MemoryStatus());
+    job->progress_frac =
+        std::max(job->progress_frac,
+                 std::clamp(ProgressFraction(phase, completed, total), 0.01,
+                            0.99));
+    job->snapshot.progress = std::max(
+        job->snapshot.progress,
+        std::clamp(static_cast<int>(std::lround(job->progress_frac * 100.0)),
+                   1, 99));
+
+    int seg_index = 1;
+    int seg_count = 1;
+    std::string_view subphase = phase;
+    const bool multi_seg =
+        ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
+    if (job->logged_phase != phase) {
+      job->logged_bucket = -1;
+    }
+    const bool is_denoiser = (subphase == "denoiser");
+    const int step_marker =
+        is_denoiser ? completed
+                    : (total > 0 ? static_cast<int>(10LL * completed / total)
+                                 : 0);
+    if (job->logged_phase != phase || step_marker > job->logged_bucket) {
+      job->logged_phase = std::string(phase);
+      job->logged_bucket = step_marker;
+      const double elapsed_sec =
+          job->started_at.time_since_epoch().count() > 0
+              ? std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - job->started_at)
+                    .count()
+              : 0.0;
+      const double done_pct = job->progress_frac * 100.0;
+      const double rem_pct = std::max(0.0, 100.0 - done_pct);
+      const std::string eta_str =
+          (job->progress_frac >= 0.015 && elapsed_sec >= 0.5)
+              ? FormatDuration(elapsed_sec * (1.0 - job->progress_frac) /
+                               job->progress_frac)
+              : "--";
+      std::string seg_tag;
+      if (multi_seg) {
+        seg_tag = " seg=" + std::to_string(seg_index) + "/" +
+                  std::to_string(seg_count);
+      }
+      Logger::Info("video",
+                   "job=" + job->snapshot.id + " event=progress" + seg_tag +
+                       " phase=" + std::string(subphase) +
+                       " completed=" + std::to_string(completed) +
+                       " total=" + std::to_string(total) +
+                       " done=" + FormatPercent1(done_pct) +
+                       " remaining=" + FormatPercent1(rem_pct) +
+                       " elapsed=" + FormatDuration(elapsed_sec) +
+                       " eta=" + eta_str + " " + Logger::MemoryStatus());
     }
   }
 
@@ -772,6 +904,13 @@ struct VideoJobService::Impl {
       }
 
       const auto start_time = std::chrono::steady_clock::now();
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        job->started_at = start_time;
+        job->progress_frac = 0.01;
+        job->logged_phase.clear();
+        job->logged_bucket = -1;
+      }
       Logger::Info(
           "video",
           "job=" + job->snapshot.id + " event=started preset=" +

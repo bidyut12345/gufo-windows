@@ -419,6 +419,7 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
                     "face_refine": True,
                     "face_refine_denoise": 0.35,
                     "face_refine_steps": 8,
+                    "face_refine_size": 512,
                 },
                 "job": {
                     "id": "job_hist_1",
@@ -465,6 +466,7 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
                 "face_refine": True,
                 "face_refine_denoise": 0.4,
                 "face_refine_steps": 10,
+                "face_refine_size": 256,
                 "keep_files": True,
                 "use_last_frame": True,
             }
@@ -496,6 +498,7 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
             self.assertTrue(q["face_refine"])
             self.assertAlmostEqual(q["face_refine_denoise"], 0.4, places=3)
             self.assertEqual(q["face_refine_steps"], 10)
+            self.assertEqual(q["face_refine_size"], 256)
 
             with self.webui._SHARED_QUEUE_LOCK:
                 raw_q = self.webui._SHARED_QUEUE[0]
@@ -679,6 +682,241 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
             ui_srv.server_close()
             backend.shutdown()
             backend.server_close()
+
+    def test_face_refine_defaults_and_track_faces_sparse_feats(self):
+        pub = self.webui._public_queue_item({
+            "id": "job_def",
+            "name": "default-check",
+            "tab": "gen",
+            "model": "minimax-h3",
+            "prompt": "Portrait test",
+            "size": "1024x576",
+            "seconds": "5",
+            "steps": 50,
+            "step_reuse": False,
+            "status": "queued",
+            "gufo_opts": {"preset": "exact", "steps": 50},
+        })
+        self.assertFalse(pub["face_refine"])
+        self.assertEqual(pub["face_refine_steps"], 2)
+        self.assertEqual(pub["face_refine_size"], 384)
+
+        ok, err, norm = self.webui._normalize_gen_params(
+            {"prompt": "Portrait test", "face_refine": True},
+            {},
+            {},
+        )
+        self.assertTrue(ok, err)
+        self.assertTrue(norm["gufo"]["face_refine"])
+        self.assertEqual(norm["gufo"]["face_refine_steps"], 2)
+        self.assertEqual(norm["gufo"]["face_refine_size"], 384)
+
+        spec = importlib.util.spec_from_file_location("track_faces", os.path.join(_REPO_ROOT, "tools", "vision", "track_faces.py"))
+        track_faces = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(track_faces)
+        import numpy as np
+
+        feat_a = track_faces._l2_normalize(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+        tr = {
+            "dets": {
+                0: {"cx": 100.0, "cy": 100.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": feat_a, "score": 0.9},
+                2: {"cx": 104.0, "cy": 102.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": None, "score": 0.9},
+                4: {"cx": 108.0, "cy": 104.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": None, "score": 0.9},
+            },
+            "mean_feat": feat_a,
+        }
+        assigned = track_faces._assign_references([tr], [[feat_a]])
+        self.assertEqual(len(assigned), 1)
+        self.assertEqual(assigned[0][1], 0)
+        start_f, end_f, boxes = track_faces._smooth_track_boxes(tr, 640, 480)
+        self.assertEqual((start_f, end_f), (0, 4))
+        self.assertEqual(len(boxes), 5)
+
+
+class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self.tmpdir.name, "video_webui_state.json")
+        self.prev_env = os.environ.get("GUFO_VIDEO_WEBUI_STATE_PATH")
+        os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.state_path
+        self.webui = _load_webui()
+        self.webui._QUEUE_WORKER_STARTED = True
+        self.webui._QUEUE_ACTIVE = False
+        self.webui._PAUSE_AFTER_CURRENT = False
+        with self.webui._SHARED_QUEUE_LOCK:
+            self.webui._QUEUE_SEQ = 1
+            self.webui._RESULTS_SEQ = 1
+            self.webui._SHARED_QUEUE.clear()
+            self.webui._SHARED_RESULTS.clear()
+
+    def tearDown(self) -> None:
+        self.webui._stop_queue()
+        if self.prev_env is None:
+            os.environ.pop("GUFO_VIDEO_WEBUI_STATE_PATH", None)
+        else:
+            os.environ["GUFO_VIDEO_WEBUI_STATE_PATH"] = self.prev_env
+        self.tmpdir.cleanup()
+
+    def _encode_multipart(self, fields: dict[str, str], files: list[tuple[str, str, bytes]]) -> tuple[str, bytes]:
+        boundary = "----GufoTestBoundary7890"
+        chunks: list[bytes] = []
+        for k, v in fields.items():
+            chunks.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+            )
+        for field, filename, data in files:
+            chunks.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: image/png\r\n\r\n".encode("utf-8") + data + b"\r\n"
+            )
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+    def test_queue_stores_serves_and_edits_reference_first_last_images_and_options(self) -> None:
+        handler_cls = self.webui.make_handler("http://127.0.0.1:19999", "minimax-h3", save_dir=self.tmpdir.name)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Queue a job with first_frame, last_frame, reference_0, reference_1, and full Create Video options
+            ff_bytes = b"\x89PNG_FIRST_FRAME"
+            lf_bytes = b"\x89PNG_LAST_FRAME"
+            ref0_bytes = b"\x89PNG_REF_ZERO"
+            ref1_bytes = b"\x89PNG_REF_ONE"
+            ref2_bytes = b"\x89PNG_REF_TWO"
+            ctype, body = self._encode_multipart(
+                {
+                    "tab": "gen",
+                    "model": "minimax-h3",
+                    "prompt": "Initial prompt",
+                    "size": "1024x576",
+                    "seconds": "5",
+                    "steps": "25",
+                    "auto_storyboard": "0",
+                    "post_upscale_target": "1080p",
+                    "post_upscale_mode": "seedvr2-3b",
+                    "loras": json.dumps([{"name": "style.safetensors", "scale": 0.75}]),
+                    "gufo": json.dumps({"preset": "exact", "steps": 25, "seed": 77}),
+                },
+                [
+                    ("first_frame", "ff.png", ff_bytes),
+                    ("last_frame", "lf.png", lf_bytes),
+                    ("reference_0", "alice.png", ref0_bytes),
+                    ("reference_1", "bob.png", ref1_bytes),
+                ],
+            )
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/queue",
+                data=body,
+                headers={"Content-Type": ctype},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                snap = json.loads(resp.read().decode("utf-8"))
+
+            q_item = snap["queue"][0]
+            self.assertEqual(q_item["auto_storyboard"], False)
+            self.assertEqual(q_item["post_upscale_target"], "1080p")
+            self.assertEqual(q_item["post_upscale_mode"], "seedvr2-3b")
+            self.assertEqual(q_item["loras"], [{"name": "style.safetensors", "scale": 0.75}])
+            attached = q_item["attached_files"]
+            self.assertEqual(
+                [(a["field"], a["name"]) for a in attached],
+                [
+                    ("first_frame", "ff.png"),
+                    ("last_frame", "lf.png"),
+                    ("reference_0", "alice.png"),
+                    ("reference_1", "bob.png"),
+                ],
+            )
+
+            # Verify stored queue files are served via GET /api/queue/<id>/files/<idx>
+            for entry, expected in zip(attached, [ff_bytes, lf_bytes, ref0_bytes, ref1_bytes]):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{entry['url']}") as fresp:
+                    self.assertEqual(fresp.status, 200)
+                    self.assertEqual(fresp.read(), expected)
+
+            # 2. Edit queued item: remove last_frame, drop reference_0, reorder reference_1 -> reference_0,
+            #    add a new reference_0 -> reference_1, and update Create Video options
+            edit_payload = {
+                "prompt": "Edited prompt",
+                "steps": 30,
+                "auto_storyboard": True,
+                "post_upscale_target": "1440p",
+                "post_upscale_mode": "quality",
+                "loras": [{"name": "style.safetensors", "scale": 1.2}],
+                "remove_last_frame": True,
+                "reference_order": ["existing:reference_1", "new:0"],
+            }
+            u_ctype, u_body = self._encode_multipart(
+                {"payload": json.dumps(edit_payload)},
+                [("reference_0", "carol.png", ref2_bytes)],
+            )
+            u_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/queue/{q_item['id']}/update",
+                data=u_body,
+                headers={"Content-Type": u_ctype},
+                method="POST",
+            )
+            with urllib.request.urlopen(u_req) as uresp:
+                u_snap = json.loads(uresp.read().decode("utf-8"))
+
+            edited = u_snap["queue"][0]
+            self.assertEqual(edited["prompt"], "Edited prompt")
+            self.assertEqual(edited["steps"], "30")
+            self.assertTrue(edited["auto_storyboard"])
+            self.assertEqual(edited["post_upscale_target"], "1440p")
+            self.assertEqual(edited["post_upscale_mode"], "quality")
+            self.assertEqual(edited["loras"], [{"name": "style.safetensors", "scale": 1.2}])
+            self.assertEqual(
+                [(a["field"], a["name"]) for a in edited["attached_files"]],
+                [
+                    ("first_frame", "ff.png"),
+                    ("reference_0", "bob.png"),
+                    ("reference_1", "carol.png"),
+                ],
+            )
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{edited['attached_files'][1]['url']}") as r0:
+                self.assertEqual(r0.read(), ref1_bytes)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{edited['attached_files'][2]['url']}") as r1:
+                self.assertEqual(r1.read(), ref2_bytes)
+
+            # 3. Active (running) item cannot be updated via API
+            with self.webui._SHARED_QUEUE_LOCK:
+                self.webui._SHARED_QUEUE[0]["status"] = "running"
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/queue/{q_item['id']}/update",
+                data=json.dumps({"prompt": "Should fail"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req)
+            self.assertEqual(ctx.exception.code, 400)
+
+            # 4. Verify HTML dialog includes all Create Video controls and active read-only behavior
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as hresp:
+                html = hresp.read().decode("utf-8")
+            for required_id in (
+                "editQAutoStoryboard",
+                "editQFirstFrame",
+                "editQChainPrevLastFrame",
+                "editQLastFrame",
+                "editQRefPicker",
+                "editQAddRefBtn",
+                "editQClearRefBtn",
+                "editQRefList",
+                "editQLoraSection",
+                "editQPostUpscaleTarget",
+                "editQPostUpscaleMode",
+            ):
+                self.assertIn(f'id="{required_id}"', html)
+            self.assertIn("setEditModalReadOnly(readOnly)", html)
+            self.assertIn("Active Job (Read-Only)", html)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

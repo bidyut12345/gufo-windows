@@ -362,6 +362,10 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
     return false;
   }
 
+  DeviceBuffer w_in_norm, w_post_attn_norm, w_pre_ff_norm, w_post_ff_norm;
+  DeviceBuffer w_q_norm, w_k_norm;
+  DeviceBuffer w_q, w_k, w_v, w_o, w_gate, w_up, w_down;
+
   for (int layer = 0; layer < kNumLayers; ++layer) {
     const std::string pfx = "model.layers." + std::to_string(layer) + ".";
     const bool is_full = (layer % 6) == 5;
@@ -371,8 +375,6 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
     const float rope_theta = is_full ? 1000000.0F : 10000.0F;
     const int window = is_full ? 0 : kSlidingWindow;
 
-    DeviceBuffer w_in_norm, w_post_attn_norm, w_pre_ff_norm, w_post_ff_norm;
-    DeviceBuffer w_q_norm, w_k_norm;
     if (!UploadTensorBf16(inventory, pfx + "input_layernorm.weight", &w_in_norm,
                           stream, error) ||
         !UploadTensorBf16(inventory, pfx + "post_attention_layernorm.weight",
@@ -393,7 +395,6 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
         d_hidden.As<std::uint16_t>(), w_in_norm.As<std::uint16_t>(),
         d_normed.As<std::uint16_t>(), seq_len, kHiddenSize, kRmsEps);
 
-    DeviceBuffer w_q, w_k, w_v, w_o;
     int q_rows = 0, q_cols = 0, k_rows = 0, k_cols = 0, o_rows = 0, o_cols = 0;
     const auto* q_desc = inventory.FindTensor(pfx + "self_attn.q_proj.weight");
     const auto* k_desc = inventory.FindTensor(pfx + "self_attn.k_proj.weight");
@@ -503,7 +504,6 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
         d_hidden.As<std::uint16_t>(), w_pre_ff_norm.As<std::uint16_t>(),
         d_normed.As<std::uint16_t>(), seq_len, kHiddenSize, kRmsEps);
 
-    DeviceBuffer w_gate, w_up, w_down;
     int g_r = 0, g_c = 0, u_r = 0, u_c = 0, d_r = 0, d_c = 0;
     const auto* g_desc = inventory.FindTensor(pfx + "mlp.gate_proj.weight");
     const auto* u_desc = inventory.FindTensor(pfx + "mlp.up_proj.weight");
@@ -585,10 +585,26 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
         PackLayerHiddenPerTokenRmsKernel, dim3(seq_len), dim3(256), 0, stream,
         d_hidden.As<std::uint16_t>(), d_packed_hidden.As<std::uint16_t>(),
         seq_len, layer + 1, kNumLayers + 1, kHiddenSize, kRmsEps);
-    (void)hipStreamSynchronize(stream);
+    if ((layer & 3) == 3) {
+      (void)hipStreamSynchronize(stream);
+    }
   }
+  (void)hipStreamSynchronize(stream);
 
   // Free layer scratch buffers before allocating final projection buffers.
+  w_in_norm.Reset();
+  w_post_attn_norm.Reset();
+  w_pre_ff_norm.Reset();
+  w_post_ff_norm.Reset();
+  w_q_norm.Reset();
+  w_k_norm.Reset();
+  w_q.Reset();
+  w_k.Reset();
+  w_v.Reset();
+  w_o.Reset();
+  w_gate.Reset();
+  w_up.Reset();
+  w_down.Reset();
   d_q.Reset();
   d_k.Reset();
   d_v.Reset();
@@ -649,7 +665,7 @@ bool EncodePromptGemma4(const ModelInventory& inventory, rocblas_handle handle,
                     ap_c, stream, error)) {
       return false;
     }
-    (void)hipStreamSynchronize(stream);
+    ReleaseUploadCache(stream);
   }
   return true;
 }

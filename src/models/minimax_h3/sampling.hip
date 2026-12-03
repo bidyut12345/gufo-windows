@@ -138,6 +138,73 @@ __global__ void BoostHighFreqVelocityKernel(const float* src, float* dst,
   dst[idx] = center + boost * clamped_high;
 }
 
+__device__ __forceinline__ float PrefixFeatherWeight(int t, int prefix_frames,
+                                                     int feather_frames) {
+  if (feather_frames <= 0) {
+    return 1.0F;
+  }
+  const int core = prefix_frames - feather_frames;
+  if (t < core) {
+    return 1.0F;
+  }
+  const float u = static_cast<float>(t - core + 1) /
+                  static_cast<float>(feather_frames + 1);
+  return 0.5F * (1.0F + cosf(3.14159265358979323846F * u));
+}
+
+__global__ void VideoPrefixInpaintKernel(float* sample,
+                                           const float* clean_prefix,
+                                           const float* init_noise_prefix,
+                                           int prefix_frames,
+                                           int feather_frames,
+                                           std::size_t floats_per_frame,
+                                           float sigma_next) {
+  const std::size_t total =
+      static_cast<std::size_t>(prefix_frames) * floats_per_frame;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int t = static_cast<int>(idx / floats_per_frame);
+  const float weight = PrefixFeatherWeight(t, prefix_frames, feather_frames);
+  const float known =
+      (1.0F - sigma_next) * clean_prefix[idx] +
+      sigma_next * init_noise_prefix[idx];
+  sample[idx] = weight * known + (1.0F - weight) * sample[idx];
+}
+
+__global__ void AudioPrefixInpaintKernel(float* sample,
+                                           const float* clean_prefix,
+                                           const float* init_noise_prefix,
+                                           int total_time_frames,
+                                           int prefix_frames,
+                                           int feather_frames, int channels,
+                                           float sigma_next) {
+  const std::size_t per_stream =
+      static_cast<std::size_t>(prefix_frames) * channels;
+  const std::size_t total = 2U * per_stream;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const std::size_t stream_idx = idx / per_stream;
+  const std::size_t rem = idx % per_stream;
+  const int t = static_cast<int>(rem / static_cast<std::size_t>(channels));
+  const std::size_t c = rem % static_cast<std::size_t>(channels);
+  const float weight = PrefixFeatherWeight(t, prefix_frames, feather_frames);
+  const std::size_t dst_idx =
+      (stream_idx * static_cast<std::size_t>(total_time_frames) +
+       static_cast<std::size_t>(t)) *
+          static_cast<std::size_t>(channels) +
+      c;
+  const float known =
+      (1.0F - sigma_next) * clean_prefix[idx] +
+      sigma_next * init_noise_prefix[idx];
+  sample[dst_idx] = weight * known + (1.0F - weight) * sample[dst_idx];
+}
+
 }  // namespace
 
 bool HipEulerUpdate(void* sample_f32, std::size_t sample_elements,
@@ -238,6 +305,85 @@ bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 HF boost kernel launch: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
+bool HipApplyVideoPrefixInpaint(void* sample_f32, const void* clean_prefix_f32,
+                                const void* init_noise_prefix_f32,
+                                int prefix_frames, int feather_frames,
+                                std::size_t floats_per_frame, float sigma_next,
+                                void* stream, std::string* error) {
+  if (prefix_frames <= 0) {
+    return true;
+  }
+  if (sample_f32 == nullptr || clean_prefix_f32 == nullptr ||
+      init_noise_prefix_f32 == nullptr || floats_per_frame == 0 ||
+      feather_frames < 0 || feather_frames > prefix_frames ||
+      !std::isfinite(sigma_next) || sigma_next < 0.0F || sigma_next > 1.0F) {
+    SetError(error, "invalid MiniMax H3 HIP video prefix inpaint");
+    return false;
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  const std::size_t elements =
+      static_cast<std::size_t>(prefix_frames) * floats_per_frame;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(VideoPrefixInpaintKernel, dim3(blocks), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream),
+                     static_cast<float*>(sample_f32),
+                     static_cast<const float*>(clean_prefix_f32),
+                     static_cast<const float*>(init_noise_prefix_f32),
+                     prefix_frames, feather_frames, floats_per_frame,
+                     sigma_next);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 video prefix inpaint kernel: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
+bool HipApplyAudioPrefixInpaint(void* sample_f32, const void* clean_prefix_f32,
+                                const void* init_noise_prefix_f32,
+                                int total_time_frames, int prefix_frames,
+                                int feather_frames, int channels,
+                                float sigma_next, void* stream,
+                                std::string* error) {
+  if (prefix_frames <= 0) {
+    return true;
+  }
+  if (sample_f32 == nullptr || clean_prefix_f32 == nullptr ||
+      init_noise_prefix_f32 == nullptr || total_time_frames < prefix_frames ||
+      channels < 1 || feather_frames < 0 || feather_frames > prefix_frames ||
+      !std::isfinite(sigma_next) || sigma_next < 0.0F || sigma_next > 1.0F) {
+    SetError(error, "invalid MiniMax H3 HIP audio prefix inpaint");
+    return false;
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  const std::size_t elements =
+      2U * static_cast<std::size_t>(prefix_frames) * channels;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(AudioPrefixInpaintKernel, dim3(blocks), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream),
+                     static_cast<float*>(sample_f32),
+                     static_cast<const float*>(clean_prefix_f32),
+                     static_cast<const float*>(init_noise_prefix_f32),
+                     total_time_frames, prefix_frames, feather_frames, channels,
+                     sigma_next);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 audio prefix inpaint kernel: ") +
                         hipGetErrorString(status));
     return false;
   }

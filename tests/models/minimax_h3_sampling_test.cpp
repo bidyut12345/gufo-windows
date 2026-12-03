@@ -739,15 +739,16 @@ void TestRef2vaScheduleAndSeparation() {
     CHECK(long_sched->video[10] > base_sched->video[10]);
   }
 
-  // Separated Ref2VA reference blocks keep distinct rotary times well apart
-  // and well before target_temporal_origin.
-  const double stride = gufo::minimax_h3::VideoConditionRotarySpan(1) * 4.0;
-  const double t0 = 30.0 + stride;
-  const double t1 = t0 + stride;
-  const double target_origin = t1 + stride;
+  // Separated Ref2VA reference blocks keep distinct 1.0-stride rotary times
+  // starting at text_rows and ending cleanly before target_temporal_origin.
+  const double t0 = 30.0;
+  const double t1 = t0 + 1.0;
+  const double t2 = t1 + 1.0;
+  const double target_origin = t2 + 1.0;
   const std::vector<gufo::minimax_h3::ConditionBlock> blocks{
       {32, 32, t0, 1},
       {32, 48, t1, 1},
+      {48, 64, t2, 1},
   };
   auto ref_layout =
       BuildReferenceLayout(30, base_geom, blocks, target_origin, &error);
@@ -755,13 +756,16 @@ void TestRef2vaScheduleAndSeparation() {
   if (ref_layout.has_value()) {
     const std::size_t cond_begin = ref_layout->segments[1].begin;
     const std::size_t blk0_rows = 16U * 16U;
+    const std::size_t blk1_rows = 16U * 24U;
     const std::size_t target_video_begin = ref_layout->segments[3].begin;
     CHECK(ref_layout->positions[cond_begin].temporal == t0);
     CHECK(ref_layout->positions[cond_begin + blk0_rows].temporal == t1);
+    CHECK(ref_layout->positions[cond_begin + blk0_rows + blk1_rows].temporal ==
+          t2);
     CHECK(ref_layout->positions[target_video_begin].temporal == target_origin);
     CHECK(ref_layout->positions[cond_begin + blk0_rows].temporal -
-              ref_layout->positions[cond_begin].temporal >=
-          4.0 * gufo::minimax_h3::VideoConditionRotarySpan(1) - 1.0e-9);
+              ref_layout->positions[cond_begin].temporal ==
+          1.0);
   }
 }
 
