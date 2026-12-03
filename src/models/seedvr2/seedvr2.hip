@@ -539,14 +539,38 @@ bool UpscaleVideo(const GenerationRequest& request,
   if (request.parameters.preset.find("3x") != std::string::npos) scale = 3;
   else if (request.parameters.preset.find("4x") != std::string::npos) scale = 4;
 
-  int target_w = request.parameters.output_width > 0
-                     ? request.parameters.output_width
-                     : (media_info.width * scale);
-  int target_h = request.parameters.output_height > 0
-                     ? request.parameters.output_height
-                     : (media_info.height * scale);
+  int target_w = 0;
+  int target_h = 0;
+  if (request.parameters.output_width > 0 &&
+      request.parameters.output_height > 0) {
+    target_w = request.parameters.output_width;
+    target_h = request.parameters.output_height;
+  } else if (request.parameters.output_width > 0) {
+    target_w = request.parameters.output_width;
+    target_h =
+        static_cast<int>(std::lround(static_cast<double>(media_info.height) *
+                                     target_w / std::max(1, media_info.width)));
+  } else if (request.parameters.output_height > 0) {
+    target_h = request.parameters.output_height;
+    target_w = static_cast<int>(
+        std::lround(static_cast<double>(media_info.width) * target_h /
+                    std::max(1, media_info.height)));
+  } else {
+    target_w = media_info.width * scale;
+    target_h = media_info.height * scale;
+  }
   target_w = std::max(16, (target_w + 15) & ~15);
   target_h = std::max(16, (target_h + 15) & ~15);
+
+  constexpr std::size_t kMaxSingleFramePixels = 2050000000ULL / 256ULL;
+  if (static_cast<std::size_t>(target_w) * target_h > kMaxSingleFramePixels) {
+    if (error) {
+      *error = "SeedVR2 target resolution " + std::to_string(target_w) + "x" +
+               std::to_string(target_h) +
+               " exceeds single-pass VAE limit (~8 MP)";
+    }
+    return false;
+  }
 
   double media_ms = 0.0;
   double vae_ms = 0.0;
@@ -1008,10 +1032,17 @@ bool UpscaleVideo(const GenerationRequest& request,
 
   if (progress) progress("media_encode", 92, 100, progress_opaque);
   const auto t_media_enc0 = std::chrono::steady_clock::now();
-  if (!EncodeVideoRgb24WithAudio(request.reference_videos[0],
-                                 request.output_path, target_w, target_h, fps,
-                                 out_rgb, error)) {
-    return false;
+  if (IsImageOutputPath(request.output_path)) {
+    if (!EncodeImageRgb24(request.output_path, target_w, target_h, out_rgb,
+                          error)) {
+      return false;
+    }
+  } else {
+    if (!EncodeVideoRgb24WithAudio(request.reference_videos[0],
+                                   request.output_path, target_w, target_h, fps,
+                                   out_rgb, error)) {
+      return false;
+    }
   }
   media_ms += std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - t_media_enc0)

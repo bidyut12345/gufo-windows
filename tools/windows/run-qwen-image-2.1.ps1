@@ -11,6 +11,9 @@ param(
   [int]$Port = 8080,
   [int]$BackendPort = 8081,
   [int]$MaxRequestBytes = 33554432,
+  [string]$SeedVr2Dir = "",
+  [string]$UpscaleCacheDir = "",
+  [string]$DefaultUpscaler = "quality",
   [switch]$NoWebUi,
   [switch]$NoBrowser
 )
@@ -25,6 +28,9 @@ $ErrorActionPreference = "Stop"
   -Port $Port `
   -BackendPort $BackendPort `
   -MaxRequestBytes $MaxRequestBytes `
+  -SeedVr2Dir $SeedVr2Dir `
+  -UpscaleCacheDir $UpscaleCacheDir `
+  -DefaultUpscaler $DefaultUpscaler `
   -NoWebUi:$NoWebUi `
   -NoBrowser:$NoBrowser
 

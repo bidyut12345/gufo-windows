@@ -1,5 +1,7 @@
 #include "src/models/seedvr2/media.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -181,6 +183,54 @@ bool EncodeVideoRgb24WithAudio(const std::filesystem::path& src_video,
   const int rc = ClosePipe(fp);
   if (written != rgb24.size() || rc != 0) {
     if (error) *error = "ffmpeg encode failed";
+    return false;
+  }
+  return true;
+}
+
+bool IsImageOutputPath(const std::filesystem::path& path) {
+  std::string ext = path.extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
+         ext == ".bmp" || ext == ".tif" || ext == ".tiff";
+}
+
+bool EncodeImageRgb24(const std::filesystem::path& out_image, int width,
+                      int height, const std::vector<std::uint8_t>& rgb24,
+                      std::string* error) {
+  if (width <= 0 || height <= 0) {
+    if (error)
+      *error = "invalid image output dimensions";
+    return false;
+  }
+  const std::size_t frame_bytes =
+      static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3;
+  if (rgb24.size() < frame_bytes) {
+    if (error)
+      *error = "insufficient RGB24 bytes for image output";
+    return false;
+  }
+  std::error_code ec;
+  if (!out_image.parent_path().empty()) {
+    std::filesystem::create_directories(out_image.parent_path(), ec);
+  }
+  std::ostringstream cmd;
+  cmd << "ffmpeg -y -v error -f rawvideo -vcodec rawvideo -pix_fmt rgb24"
+      << " -s " << width << "x" << height << " -i - -frames:v 1 "
+      << QuoteArg(out_image.string());
+  FILE* fp = OpenPipeWrite(cmd.str());
+  if (!fp) {
+    if (error)
+      *error = "failed to launch ffmpeg image encoder";
+    return false;
+  }
+  const std::size_t written = std::fwrite(rgb24.data(), 1, frame_bytes, fp);
+  const int rc = ClosePipe(fp);
+  if (written != frame_bytes || rc != 0) {
+    if (error)
+      *error = "ffmpeg image encode failed";
     return false;
   }
   return true;

@@ -28,4 +28,11 @@ struct VideoMediaInfo {
     const std::filesystem::path& out_mp4, int width, int height, double fps,
     const std::vector<std::uint8_t>& rgb24, std::string* error = nullptr);
 
+[[nodiscard]] bool IsImageOutputPath(const std::filesystem::path& path);
+
+[[nodiscard]] bool EncodeImageRgb24(const std::filesystem::path& out_image,
+                                    int width, int height,
+                                    const std::vector<std::uint8_t>& rgb24,
+                                    std::string* error = nullptr);
+
 }  // namespace gufo::seedvr2

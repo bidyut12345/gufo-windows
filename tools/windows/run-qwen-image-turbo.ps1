@@ -12,6 +12,9 @@ param(
   [int]$Port = 8080,
   [int]$BackendPort = 8081,
   [int]$MaxRequestBytes = 33554432,
+  [string]$SeedVr2Dir = "",
+  [string]$UpscaleCacheDir = "",
+  [string]$DefaultUpscaler = "quality",
   [switch]$NoWebUi,
   [switch]$NoBrowser
 )
@@ -43,6 +46,36 @@ $modelCandidates = @(
 $modelDir = $modelCandidates | Where-Object { Test-Path (Join-Path $_ "model_index.json") } | Select-Object -First 1
 if (-not $modelDir) {
   throw "Image model '$ModelName' (with model_index.json) not found under '$ModelLocation'."
+}
+
+# Ensure ffmpeg.exe is on PATH for SeedVR2 image/video probing and encoding.
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+  $ffCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\ffmpeg.exe")
+  ) + @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*") -Recurse -Filter "ffmpeg.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+  $ffExe = $ffCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if ($ffExe) {
+    $env:PATH = "$(Split-Path $ffExe);$env:PATH"
+  }
+}
+
+$resolvedSeedVr2Dir = ""
+if ($SeedVr2Dir) {
+  $resolvedSeedVr2Dir = $SeedVr2Dir
+} else {
+  $seedVr2Candidates = @()
+  if ($env:GUFO_SEEDVR2_DIR) { $seedVr2Candidates += $env:GUFO_SEEDVR2_DIR }
+  $seedVr2Candidates += @(
+    "C:\AI\gufo-upscaler-seedvr",
+    (Join-Path $ModelLocation "upscalers\seedvr2")
+  )
+  $foundSeedVr2 = $seedVr2Candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+  if ($foundSeedVr2) {
+    $resolvedSeedVr2Dir = $foundSeedVr2
+  }
+}
+if ($resolvedSeedVr2Dir) {
+  Write-Host "SeedVR2 upscaler weights: $resolvedSeedVr2Dir"
 }
 
 function Get-FreePort {
@@ -114,8 +147,16 @@ try {
       "--port", "$Port",
       "--backend", "http://${BindHost}:${gufoPort}",
       "--model", $ModelName,
+      "--gufo-exe", $gufoExe,
+      "--default-upscaler", $DefaultUpscaler,
       "--parent-pid", "$($gufoProc.Id)"
     )
+    if ($resolvedSeedVr2Dir) {
+      $webArgs += @("--seedvr2-dir", $resolvedSeedVr2Dir)
+    }
+    if ($UpscaleCacheDir) {
+      $webArgs += @("--upscale-cache-dir", $UpscaleCacheDir)
+    }
     $webProc = Start-Process -FilePath $pythonCmd.Source -ArgumentList $webArgs -NoNewWindow -PassThru
     $webUrl = "http://127.0.0.1:${Port}/"
     Show-WebUiUrls -WebHost $WebHost -Port $Port -Label "Image WebUI"
