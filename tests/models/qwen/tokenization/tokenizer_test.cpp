@@ -361,6 +361,39 @@ void TestCorpusConformance() {
   }
 }
 
+void TestQwen4PreTokenizer() {
+  GgufTokenizerBuilder builder;
+  builder.AddMetadataString("tokenizer.ggml.model", "gpt2");
+  builder.AddMetadataString("tokenizer.ggml.pre", "qwen4");
+
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i) {
+    vocab.emplace_back(1, static_cast<char>(i));
+  }
+  const auto digits_id =
+      static_cast<gufo::tokenization::TokenId>(vocab.size());
+  vocab.emplace_back("12");
+  vocab.emplace_back(kImStart);
+  vocab.emplace_back(kImEnd);
+  vocab.emplace_back(kEndOfText);
+
+  builder.AddMetadataStringArray("tokenizer.ggml.tokens", vocab);
+  builder.AddMetadataStringArray("tokenizer.ggml.merges", {"1 2"});
+  auto bytes = builder.Build();
+  std::string err;
+  auto reader =
+      gufo::core::GgufReader::OpenMemory(bytes.data(), bytes.size(), &err);
+  Expect(reader != nullptr, "GgufReader opened for qwen4 pre-tokenizer test");
+  auto tok = gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &err);
+  Expect(tok != nullptr, "QwenTokenizer loaded with tokenizer.ggml.pre=qwen4");
+
+  // Qwen4 splits digits one per token (\p{N}), so "12" must not merge into
+  // the "12" vocabulary entry.
+  const auto encoded = tok->Encode("12");
+  Expect(encoded.size() == 2 && encoded[0] != digits_id,
+         "qwen4 pre-tokenizer must split digits individually");
+}
+
 }  // namespace
 
 int main() {
@@ -371,6 +404,7 @@ int main() {
   TestUnicodeContractionBoundary();
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
+  TestQwen4PreTokenizer();
   std::cout << "All QwenTokenizer tests passed successfully!\n";
   return 0;
 }

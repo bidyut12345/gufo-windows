@@ -96,6 +96,34 @@ __global__ void ReencodeIQ4XSToQ8_0Kernel(
   WriteQ8_0Block(x, dst[idx]);
 }
 
+__global__ void ReencodeQ4KToQ8_0Kernel(
+    const quant::block_q4_K* __restrict__ src,
+    quant::block_q8_0* __restrict__ dst, std::size_t superblocks) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t sb = idx / 8U;
+  if (sb >= superblocks) {
+    return;
+  }
+  const std::uint32_t ib = static_cast<std::uint32_t>(idx % 8U);
+  const quant::block_q4_K& b = src[sb];
+  std::uint8_t sc = 0;
+  std::uint8_t m = 0;
+  GetQ4ScaleMin(ib, b.scales, sc, m);
+  const float d_sc = HalfBitsToFloat(b.d) * static_cast<float>(sc);
+  const float dm_m = HalfBitsToFloat(b.dmin) * static_cast<float>(m);
+  const std::uint32_t gg = ib / 2U;
+  const bool hihalf = (ib % 2U) != 0U;
+  const std::uint32_t qs_base = gg * 32U;
+  float x[32];
+  for (std::uint32_t lane = 0; lane < 32U; ++lane) {
+    const std::uint8_t qb = b.qs[qs_base + lane];
+    const std::uint8_t quant4 = hihalf ? (qb >> 4U) : (qb & 0x0FU);
+    x[lane] = d_sc * static_cast<float>(quant4) - dm_m;
+  }
+  WriteQ8_0Block(x, dst[idx]);
+}
+
 __global__ void ReencodeQ5KToQ8_0Kernel(
     const quant::block_q5_K* __restrict__ src,
     quant::block_q8_0* __restrict__ dst, std::size_t superblocks) {
@@ -182,6 +210,12 @@ bool ReencodeToQ8_0(gufo::core::GgmlType src_type, const void* src, void* dst,
       hipLaunchKernelGGL(
           ReencodeIQ4XSToQ8_0Kernel, grid, block, 0, stream,
           static_cast<const quant::block_iq4_xs*>(src),
+          static_cast<quant::block_q8_0*>(dst), elements / 256U);
+      return true;
+    case gufo::core::GgmlType::kQ4_K:
+      hipLaunchKernelGGL(
+          ReencodeQ4KToQ8_0Kernel, grid, block, 0, stream,
+          static_cast<const quant::block_q4_K*>(src),
           static_cast<quant::block_q8_0*>(dst), elements / 256U);
       return true;
     case gufo::core::GgmlType::kQ5_K:

@@ -355,9 +355,7 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
   if (!state.IsValid() || state.pending || state.at_boundary)
     throw std::logic_error(
         "Flash-Next slot is not ready for checkpoint planning");
-  if (boundary <= state.session->Position() || boundary > context_ ||
-      !state.session->PrefillCheckpointBytes(
-          static_cast<std::uint32_t>(boundary)))
+  if (boundary <= state.session->Position() || boundary > context_)
     throw std::invalid_argument("unsupported Flash-Next in-pass boundary");
   const auto& native = *state.session->session_;
   const auto& config = model_->config();

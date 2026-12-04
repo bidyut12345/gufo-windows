@@ -138,6 +138,20 @@
         "flash-next-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--lora",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "LoRA adapter GGUF path (optional :SCALE suffix)"
     }
   ],
   "targets": {

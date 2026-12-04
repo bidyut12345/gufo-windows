@@ -604,6 +604,14 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
     const auto path = directory / "mmproj-BF16.gguf";
     if (std::filesystem::is_regular_file(path))
       return std::make_shared<Encoder>(path, width);
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+      if (!entry.is_regular_file(ec))
+        continue;
+      const auto name = entry.path().filename().string();
+      if (name.starts_with("mmproj-") && name.ends_with("BF16.gguf"))
+        return std::make_shared<Encoder>(entry.path(), width);
+    }
     directory = directory.parent_path();
   }
   return {};

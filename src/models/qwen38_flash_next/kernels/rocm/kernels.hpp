@@ -733,6 +733,28 @@ void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
 /// Number of IDs in each of the two selection buffers.
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 
+/// Adds `scale * (a[token_id, :] @ b^T)` to the first stream of `res`.
+void LoraEmbed(const float* a, const float* b, const std::int32_t* tokens,
+               float* res, std::uint32_t n_tokens, std::uint32_t hidden,
+               std::uint32_t hc_count, std::uint32_t rank, float scale,
+               hipStream_t stream);
+
+/// Adds `scale * (B @ (A @ x))` to `y` for `n_tokens` rows.
+/// `scratch` must hold at least `n_tokens * rank` floats.
+void LoraAddDense(const float* a, const float* b, const float* x, float* y,
+                  float* scratch, std::uint32_t n_tokens, std::uint32_t k,
+                  std::uint32_t m, std::uint32_t rank, float scale,
+                  hipStream_t stream);
+
+/// Adds `scale * (B[e] @ (A[e] @ x))` to `y` for `slots` routed expert rows.
+/// `half_io` selects `__half` (`wmma_experts`) vs `float` buffers.
+/// `scratch` must hold at least `slots * rank` floats.
+void LoraAddExperts(const float* a, const float* b, const void* x, void* y,
+                    const std::int32_t* ids, float* scratch,
+                    std::uint32_t slots, std::uint32_t k, std::uint32_t m,
+                    std::uint32_t rank, float scale, bool half_io,
+                    hipStream_t stream);
+
 /// Exact MTP top-64 selection, descending score with lowest-token-ID ties.
 /// Nonfinite scores become -infinity. Both ID buffers have room for
 /// MtpCandidateWorkspaceSize(vocab); scores receives min(vocab, 64) values.

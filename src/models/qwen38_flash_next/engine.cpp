@@ -1,4 +1,5 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen38_flash_next/lora.hpp"
 
 #include <algorithm>
 #include <array>
@@ -148,9 +149,16 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
-  m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
-                                         m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg);
+  std::optional<LoraWeights> lora;
+  if (!options.lora_path.empty()) {
+    lora = LoraWeights::Load(options.lora_path, c, error_msg);
+    if (!lora) {
+      return nullptr;
+    }
+  }
+  m->device_ = rocm::DeviceModel::Upload(
+      *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+      error_msg, lora ? &*lora : nullptr);
   if (!m->device_) {
     return nullptr;
   }

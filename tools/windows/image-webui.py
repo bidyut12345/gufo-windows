@@ -536,8 +536,8 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
       <div id="genParamsWrap">
         <div class="row-3">
           <div>
-            <label for="guidance">Guidance</label>
-            <input id="guidance" type="number" min="0" max="100" step="0.5" value="1">
+            <label for="guidance" title="1 = default for Qwen-Image-2.1 (higher values without negative prompt can soften faces/details)">Guidance (1 = default)</label>
+            <input id="guidance" type="number" min="0" max="100" step="0.5" value="1" title="1 = default for Qwen-Image-2.1 (higher values without negative prompt can soften faces/details)">
           </div>
           <div>
             <label for="strength">Strength (1 = ref edit)</label>
@@ -691,6 +691,10 @@ function setMode(next) {
   $("editSection").style.display = mode === "edit" ? "block" : "none";
   $("genInitSection").style.display = mode === "generate" ? "block" : "none";
   $("upscaleSection").style.display = mode === "upscale" ? "block" : "none";
+  if (mode === "edit" && !$("sizePreset").dataset.touched) {
+    $("sizePreset").value = "auto";
+    $("customSizeWrap").style.display = "none";
+  }
   if (busy) {
     $("runBtn").textContent = mode === "edit" ? "Editing..." : (mode === "upscale" ? "Upscaling..." : "Generating...");
   } else {
@@ -709,6 +713,7 @@ $("upscaleMode").onchange = () => {
 $("upscaleTarget").onchange = () => updateUpscaleTargetHint();
 
 $("sizePreset").onchange = () => {
+  $("sizePreset").dataset.touched = "1";
   $("customSizeWrap").style.display = $("sizePreset").value === "custom" ? "block" : "none";
 };
 
@@ -1075,7 +1080,10 @@ async function pollHealth() {
   }
 }
 $("steps").oninput = () => { $("steps").dataset.touched = "1"; };
-$("modelName").oninput = () => { $("modelName").dataset.touched = "1"; };
+$("modelName").oninput = () => {
+  $("modelName").dataset.touched = "1";
+  syncDefaultSteps($("modelName").value);
+};
 loadUpscalerCapabilities();
 pollHealth();
 setInterval(pollHealth, 3000);

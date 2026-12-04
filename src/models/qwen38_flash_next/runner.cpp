@@ -880,6 +880,8 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
       *error = "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model";
     return nullptr;
   }
+  const auto* lora_opt =
+      ext::FindOption<std::string>(options.provider_options, "--lora");
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -888,6 +890,7 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
           .mtp_model_path =
               use_mtp ? options.speculative.draft_model_path : std::string{},
           .vision_model_path = options.vision_model_path,
+          .lora_path = lora_opt != nullptr ? *lora_opt : std::string{},
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,

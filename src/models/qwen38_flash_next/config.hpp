@@ -15,7 +15,8 @@ namespace gufo::models::qwen38_flash_next {
 
 /// Architecture parameters of a `qwen4exp` GGUF artifact. Every value is read
 /// from the file; the fixed limits below only bound what this runtime was
-/// written and validated for (Qwen3.8-Flash-Next, 48 trunk layers).
+/// written and validated for (Qwen3.8-Flash-Next, 48 trunk layers; and
+/// Qwen4-35B-A3B, 40 trunk layers).
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;

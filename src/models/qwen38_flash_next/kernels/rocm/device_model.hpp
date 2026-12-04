@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/lora.hpp"
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -92,6 +93,36 @@ enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16, kWidenF16 };
 void WidenBF16(const std::uint16_t* src, float* dst,
                std::size_t count) noexcept;
 
+struct DeviceLoraPair {
+  const float* a{nullptr};
+  const float* b{nullptr};
+  std::uint32_t k{0};
+  std::uint32_t m{0};
+  std::uint32_t experts{1};
+  std::uint32_t rank{0};
+  float scale{1.0F};
+
+  [[nodiscard]] bool empty() const noexcept {
+    return a == nullptr || b == nullptr;
+  }
+};
+
+struct DeviceLayerLora {
+  DeviceLoraPair attn_output;
+  DeviceLoraPair ssm_out;
+  DeviceLoraPair ple_value;
+  DeviceLoraPair shexp_down;
+  DeviceLoraPair ffn_down_exps;
+};
+
+struct DeviceLora {
+  std::uint32_t max_rank{0};
+  DeviceLoraPair token_embd;
+  std::vector<DeviceLayerLora> layers;
+
+  [[nodiscard]] bool empty() const noexcept { return max_rank == 0; }
+};
+
 /// The trunk (and optionally the MTP draft block) uploaded to the GPU. The
 /// n-gram table is never uploaded: it is read from disk per token.
 class DeviceModel {
@@ -104,7 +135,7 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr, const LoraWeights* lora = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -135,6 +166,7 @@ public:
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
+  const DeviceLora& lora() const noexcept { return lora_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
   /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
@@ -159,6 +191,7 @@ private:
   std::vector<DeviceLayer> layers_;
   DeviceLayer mtp_;
   bool has_mtp_{false};
+  DeviceLora lora_;
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};

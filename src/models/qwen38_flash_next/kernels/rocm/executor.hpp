@@ -646,6 +646,10 @@ private:
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  [[nodiscard]] const DeviceLayerLora* LayerLoraFor(
+      const DeviceLayer& l) const noexcept;
+  void ApplyLoraDense(const DeviceLoraPair& p, const float* x, float* y,
+                      float* scratch, std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;
@@ -818,6 +822,9 @@ private:
     /// Shared-expert SwiGLU rows narrowed for the F16 down projection, so
     /// s_.x_half keeps the routed experts' token rows.
     __half* shexp_half;
+    // lora
+    float* lora_hidden;
+    float* lora_shexp;
     // head and hidden rows kept for the draft block
     float* logits;
     // mtp

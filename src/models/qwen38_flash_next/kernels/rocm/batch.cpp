@@ -798,10 +798,15 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
+  const auto* lora = LayerLoraFor(l);
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
                        error) ||
       !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
     return false;
+  if (lora != nullptr) {
+    ApplyLoraDense(lora->shexp_down, base.shexp_up, base.shexp_out,
+                   base.lora_shexp, rows);
+  }
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     // Share expert weights across request boundaries while retaining the
@@ -816,6 +821,12 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
             base.gate_e, base.ids, base.down_e, c.hidden_size, c.expert_ff,
             rows * c.num_experts_used, c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
+    if (lora != nullptr && !lora->ffn_down_exps.empty()) {
+      const auto& lp = lora->ffn_down_exps;
+      LoraAddExperts(lp.a, lp.b, base.gate_e, base.down_e, base.ids,
+                     base.lora_hidden, rows * c.num_experts_used, lp.k, lp.m,
+                     lp.rank, lp.scale, false, stream_);
+    }
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
@@ -1071,6 +1082,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     EmbedTokens(model_->token_embd().data,
                 EmbeddingType(model_->token_embd().type), base.tokens, base.res,
                 rows, c.hidden_size, c.hc_count, stream_);
+    if (const auto& emb_lora = model_->lora().token_embd; !emb_lora.empty()) {
+      LoraEmbed(emb_lora.a, emb_lora.b, base.tokens, base.res, rows,
+                c.hidden_size, c.hc_count, emb_lora.rank, emb_lora.scale,
+                stream_);
+    }
     for (std::size_t i = 0; i < items.size(); ++i) {
       items[i].session->vision_input_.Inject(
           base.res + std::size_t{offsets[i]} * c.HcDim(),
@@ -1259,6 +1275,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       l.linear ? base.gdn_out : base.ctx, base.block_out, rows,
                       error)) {
         return false;
+      }
+      if (const auto* lora = LayerLoraFor(l)) {
+        ApplyLoraDense(l.linear ? lora->ssm_out : lora->attn_output,
+                       l.linear ? base.gdn_out : base.ctx, base.block_out,
+                       base.lora_hidden, rows);
       }
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;

@@ -29,15 +29,22 @@ namespace {
 constexpr std::size_t kTailMargin = 4096;
 
 [[nodiscard]] constexpr bool NeedsQ8Reencode(const TensorRef& t) noexcept {
-  return (t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K ||
+  if ((t.cols % 32) != 0) {
+    return false;
+  }
+  if (t.type == core::GgmlType::kQ6_K) {
+    return true;
+  }
+  return (t.type == core::GgmlType::kQ5_K ||
+          t.type == core::GgmlType::kQ4_K ||
           t.type == core::GgmlType::kIQ4_NL ||
           t.type == core::GgmlType::kIQ4_XS) &&
-         t.experts == 1 && (t.cols % 32) == 0;
+         t.experts == 1;
 }
 
 [[nodiscard]] inline std::size_t DeviceBytesOf(const TensorRef& t) noexcept {
   if (NeedsQ8Reencode(t)) {
-    return t.rows * (t.cols / 32) * 34;
+    return t.rows * t.experts * (t.cols / 32) * 34;
   }
   return t.SizeBytes();
 }
@@ -193,7 +200,7 @@ struct Uploader {
       return false;
     }
     pending_reencodes.push_back(
-        {t.type, src, dst, static_cast<std::size_t>(t.cols * t.rows)});
+        {t.type, src, dst, static_cast<std::size_t>(t.cols * t.rows * t.experts)});
     pending_reencode_bytes += src_bytes;
     return true;
   }
@@ -627,26 +634,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg) {
-  // One-expert Q6_K/IQ4_XS matrices (dense, embedding, output) are re-encoded
-  // to Q8_0 on upload; routed experts reject Q6_K because only the tuned MMQ
-  // and IQ expert kernels are implemented for multi-expert tensors.
-  const auto supported = [&](const TensorRef& t) {
-    if (t.type != core::GgmlType::kQ6_K || t.experts <= 1)
-      return true;
-    if (error_msg != nullptr)
-      *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
-    return false;
-  };
-  const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
-  };
-  if (!supported(w.token_embd) || !supported(w.output) ||
-      !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
-      (mtp != nullptr && !layer_supported(mtp->block))) {
-    return nullptr;
-  }
+    std::string* error_msg, const LoraWeights* lora) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   const auto regions = reader.GetMappedRegions();
@@ -741,6 +729,89 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   for (const auto& region : shards) {
     platform::ReleaseMappedPages(region.data, region.size);
+  }
+  if (lora != nullptr && lora->max_rank > 0) {
+    const auto upload_f32 = [&](const TensorRef& t) -> const float* {
+      if (t.empty()) {
+        return nullptr;
+      }
+      const std::size_t count = t.ElementCount();
+      const std::size_t bytes = count * sizeof(float);
+      void* ptr = nullptr;
+      if (const hipError_t err = hipMalloc(&ptr, bytes); err != hipSuccess) {
+        if (error_msg != nullptr) {
+          *error_msg = "LoRA device allocation failed: " +
+                       std::string(hipGetErrorString(err));
+        }
+        return nullptr;
+      }
+      m->allocations_.push_back(ptr);
+      m->bytes_ += bytes;
+      const void* src = t.data;
+      std::vector<float> host;
+      if (t.type == core::GgmlType::kBF16) {
+        host.resize(count);
+        WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(),
+                  count);
+        src = host.data();
+      } else if (t.type == core::GgmlType::kF16) {
+        host.resize(count);
+        (void)gufo::quant::DequantizeRow(core::GgmlType::kF16, t.data,
+                                         host.data(), count);
+        src = host.data();
+      }
+      if (const hipError_t err =
+              hipMemcpy(ptr, src, bytes, hipMemcpyHostToDevice);
+          err != hipSuccess) {
+        if (error_msg != nullptr) {
+          *error_msg = "LoRA upload failed: " +
+                       std::string(hipGetErrorString(err));
+        }
+        return nullptr;
+      }
+      return static_cast<const float*>(ptr);
+    };
+    const auto upload_pair = [&](const LoraPair& src, std::uint32_t k,
+                                 std::uint32_t m_dim, std::uint32_t experts,
+                                 DeviceLoraPair* dst) -> bool {
+      if (src.empty()) {
+        return true;
+      }
+      dst->a = upload_f32(src.a);
+      dst->b = dst->a != nullptr ? upload_f32(src.b) : nullptr;
+      if (dst->empty()) {
+        return false;
+      }
+      dst->k = k;
+      dst->m = m_dim;
+      dst->experts = experts;
+      dst->rank = src.rank;
+      dst->scale = src.scale;
+      return true;
+    };
+    const Config& c = w.config;
+    m->lora_.max_rank = lora->max_rank;
+    m->lora_.layers.resize(c.num_layers);
+    if (!upload_pair(lora->token_embd, c.vocab_size, c.hidden_size, 1,
+                     &m->lora_.token_embd)) {
+      return nullptr;
+    }
+    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+      const LayerLora& src = lora->layers[il];
+      DeviceLayerLora& dst = m->lora_.layers[il];
+      if (!upload_pair(src.attn_output, c.AttentionQDim(), c.hidden_size, 1,
+                       &dst.attn_output) ||
+          !upload_pair(src.ssm_out, c.SsmValueDim(), c.hidden_size, 1,
+                       &dst.ssm_out) ||
+          !upload_pair(src.ple_value, c.PleEmbeddingDim(), c.hidden_size, 1,
+                       &dst.ple_value) ||
+          !upload_pair(src.shexp_down, c.shared_expert_ff, c.hidden_size, 1,
+                       &dst.shexp_down) ||
+          !upload_pair(src.ffn_down_exps, c.expert_ff, c.hidden_size,
+                       c.num_experts, &dst.ffn_down_exps)) {
+        return nullptr;
+      }
+    }
   }
   return m;
 }

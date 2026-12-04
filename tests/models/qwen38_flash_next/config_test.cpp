@@ -262,11 +262,78 @@ void CheckScaledContext() {
           "keys today)");
 }
 
+void CheckQwen4_35BProfile() {
+  Metadata fields{{"general.architecture", std::string{"qwen4exp"}}};
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"block_count", 41},
+           {"nextn_predict_layers", 1},
+           {"embedding_length", 2048},
+           {"context_length", 1048576},
+           {"hyper_connection.count", 4},
+           {"hyper_connection.low_rank", 256},
+           {"full_attention_interval", 4},
+           {"attention.head_count", 16},
+           {"attention.head_count_kv", 2},
+           {"attention.key_length", 256},
+           {"rope.dimension_count", 64},
+           {"attention.indexer.head_count", 4},
+           {"attention.indexer.key_length", 128},
+           {"attention.indexer.top_k", 2048},
+           {"ssm.conv_kernel", 4},
+           {"ssm.state_size", 128},
+           {"ssm.group_count", 16},
+           {"ssm.time_step_rank", 32},
+           {"ssm.inner_size", 4096},
+           {"expert_count", 256},
+           {"expert_used_count", 8},
+           {"expert_feed_forward_length", 512},
+           {"expert_shared_feed_forward_length", 512},
+           {"ple.ngram_size", 3},
+           {"ple.heads_per_ngram", 8},
+           {"ple.conv_kernel", 4},
+           {"ple.eos_token_id", 248044},
+           {"embedding_length_per_layer_input", 128}}) {
+    fields.emplace(std::string{"qwen4exp."} + key, value);
+  }
+  fields.emplace("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6F);
+  fields.emplace("qwen4exp.rope.freq_base", 1e7F);
+  fields.emplace("qwen4exp.rope.dimension_sections",
+                 std::vector<std::uint64_t>{11, 11, 10, 0});
+  std::vector<std::uint64_t> ratios(41, 0);
+  for (std::size_t i = 3; i < 40; i += 4) {
+    ratios[i] = 4;
+  }
+  fields.emplace("qwen4exp.attention.compress_ratios", std::move(ratios));
+  fields.emplace("qwen4exp.ple.layers", std::vector<std::uint64_t>{1});
+  fields.emplace("qwen4exp.ple.layer_multipliers",
+                 std::vector<std::uint64_t>{23703573157769ULL,
+                                            20109073645365ULL,
+                                            8052911324071ULL});
+  fields.emplace("qwen4exp.ple.head_offsets",
+                 std::vector<std::uint64_t>(16, 0));
+  fields.emplace("qwen4exp.ple.head_vocab_sizes",
+                 std::vector<std::uint64_t>(16, 10000019));
+
+  const auto parsed = Parse(fields);
+  Require(parsed.has_value(), "Qwen4-35B-A3B qwen4exp metadata must parse");
+  Require(parsed->num_layers == 40 && parsed->hidden_size == 2048 &&
+              parsed->num_heads == 16 && parsed->num_experts == 256 &&
+              parsed->ple_head_dim == 128,
+          "Qwen4-35B-A3B parsed fields mismatch");
+
+  auto wrong_ple = fields;
+  wrong_ple["qwen4exp.embedding_length_per_layer_input"] = std::uint32_t{160};
+  Require(!Parse(wrong_ple).has_value(),
+          "Qwen4-35B-A3B must reject Flash-Next PLE head dim");
+}
+
 }  // namespace
 
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
   CheckScaledContext();
+  CheckQwen4_35BProfile();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

@@ -9557,6 +9557,149 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
       logits, penalties, source, out, vocab, stride);
 }
 
+__global__ void LoraEmbedKernel(const float* __restrict__ a,
+                                const float* __restrict__ b,
+                                const std::int32_t* __restrict__ tokens,
+                                float* __restrict__ res, std::uint32_t hidden,
+                                std::uint32_t hc_dim, std::uint32_t rank,
+                                float scale) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  if (i >= hidden) {
+    return;
+  }
+  const std::size_t tok = static_cast<std::size_t>(tokens[t]);
+  const float* a_row = a + tok * rank;
+  const float* b_row = b + static_cast<std::size_t>(i) * rank;
+  float sum = 0.0F;
+  for (std::uint32_t r = 0; r < rank; ++r) {
+    sum += a_row[r] * b_row[r];
+  }
+  res[static_cast<std::size_t>(t) * hc_dim + i] += scale * sum;
+}
+
+template<typename InT>
+__global__ void LoraDownKernel(const float* __restrict__ a,
+                               const InT* __restrict__ x,
+                               const std::int32_t* __restrict__ ids,
+                               float* __restrict__ hidden_out, std::uint32_t k,
+                               std::uint32_t rank, float scale) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t r = blockIdx.y;
+  const std::size_t expert =
+      ids != nullptr ? static_cast<std::size_t>(ids[row]) : 0;
+  const float* a_row =
+      a + (expert * rank + r) * static_cast<std::size_t>(k);
+  const InT* x_row = x + static_cast<std::size_t>(row) * k;
+  float acc = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < k; i += kThreads) {
+    float xv;
+    if constexpr (std::is_same_v<InT, __half>) {
+      xv = __half2float(x_row[i]);
+    } else {
+      xv = x_row[i];
+    }
+    acc += a_row[i] * xv;
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += XorLane(acc, offset);
+  }
+  __shared__ float wave_sums[kThreads / 32];
+  if ((threadIdx.x & 31U) == 0) {
+    wave_sums[threadIdx.x >> 5] = acc;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0F;
+    for (unsigned w = 0; w < kThreads / 32; ++w) {
+      total += wave_sums[w];
+    }
+    hidden_out[static_cast<std::size_t>(row) * rank + r] = scale * total;
+  }
+}
+
+template<typename OutT>
+__global__ void LoraUpKernel(const float* __restrict__ b,
+                             const float* __restrict__ hidden_in,
+                             const std::int32_t* __restrict__ ids,
+                             OutT* __restrict__ y, std::uint32_t m,
+                             std::uint32_t rank) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  if (i >= m) {
+    return;
+  }
+  const std::size_t expert =
+      ids != nullptr ? static_cast<std::size_t>(ids[row]) : 0;
+  const float* b_row =
+      b + (expert * m + i) * static_cast<std::size_t>(rank);
+  const float* h_row = hidden_in + static_cast<std::size_t>(row) * rank;
+  float sum = 0.0F;
+  for (std::uint32_t r = 0; r < rank; ++r) {
+    sum += b_row[r] * h_row[r];
+  }
+  const std::size_t idx = static_cast<std::size_t>(row) * m + i;
+  if constexpr (std::is_same_v<OutT, __half>) {
+    y[idx] = __float2half(__half2float(y[idx]) + sum);
+  } else {
+    y[idx] += sum;
+  }
+}
+
+void LoraEmbed(const float* a, const float* b, const std::int32_t* tokens,
+               float* res, std::uint32_t n_tokens, std::uint32_t hidden,
+               std::uint32_t hc_count, std::uint32_t rank, float scale,
+               hipStream_t stream) {
+  if (n_tokens == 0 || hidden == 0 || rank == 0) {
+    return;
+  }
+  hipLaunchKernelGGL(LoraEmbedKernel, dim3(n_tokens, Blocks(hidden)),
+                     dim3(kThreads), 0, stream, a, b, tokens, res, hidden,
+                     hidden * hc_count, rank, scale);
+}
+
+void LoraAddDense(const float* a, const float* b, const float* x, float* y,
+                  float* scratch, std::uint32_t n_tokens, std::uint32_t k,
+                  std::uint32_t m, std::uint32_t rank, float scale,
+                  hipStream_t stream) {
+  if (n_tokens == 0 || k == 0 || m == 0 || rank == 0) {
+    return;
+  }
+  hipLaunchKernelGGL(LoraDownKernel<float>, dim3(n_tokens, rank),
+                     dim3(kThreads), 0, stream, a, x, nullptr, scratch, k,
+                     rank, scale);
+  hipLaunchKernelGGL(LoraUpKernel<float>, dim3(n_tokens, Blocks(m)),
+                     dim3(kThreads), 0, stream, b, scratch, nullptr, y, m,
+                     rank);
+}
+
+void LoraAddExperts(const float* a, const float* b, const void* x, void* y,
+                    const std::int32_t* ids, float* scratch,
+                    std::uint32_t slots, std::uint32_t k, std::uint32_t m,
+                    std::uint32_t rank, float scale, bool half_io,
+                    hipStream_t stream) {
+  if (slots == 0 || k == 0 || m == 0 || rank == 0) {
+    return;
+  }
+  if (half_io) {
+    hipLaunchKernelGGL(LoraDownKernel<__half>, dim3(slots, rank),
+                       dim3(kThreads), 0, stream, a,
+                       static_cast<const __half*>(x), ids, scratch, k, rank,
+                       scale);
+    hipLaunchKernelGGL(LoraUpKernel<__half>, dim3(slots, Blocks(m)),
+                       dim3(kThreads), 0, stream, b, scratch, ids,
+                       static_cast<__half*>(y), m, rank);
+  } else {
+    hipLaunchKernelGGL(LoraDownKernel<float>, dim3(slots, rank),
+                       dim3(kThreads), 0, stream, a,
+                       static_cast<const float*>(x), ids, scratch, k, rank,
+                       scale);
+    hipLaunchKernelGGL(LoraUpKernel<float>, dim3(slots, Blocks(m)),
+                       dim3(kThreads), 0, stream, b, scratch, ids,
+                       static_cast<float*>(y), m, rank);
+  }
+}
+
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream) {

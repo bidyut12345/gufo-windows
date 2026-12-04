@@ -1389,7 +1389,7 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
         recycle(std::move(target.raw));
       }
     } else if (w.dtype == WeightDType::kI8 || w.dtype == WeightDType::kF8E4M3) {
-      Matrix scale_dev;
+      Matrix scale_dev, scale_raw;
       std::size_t scale_count = 0;
       if (name.ends_with(".weight")) {
         const std::string base(name.substr(0, name.size() - 7));
@@ -1400,12 +1400,41 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
           scale_key = base + ".weight_scale";
         if (!scale_key.empty()) {
           const auto& sw = weights_.Get(scale_key);
-          if (sw.dtype == WeightDType::kF32 && sw.bytes >= 4 &&
-              (sw.bytes / 4U == 1U ||
-               sw.bytes / 4U == static_cast<std::size_t>(rows))) {
+          if (sw.dtype != WeightDType::kF32 && sw.dtype != WeightDType::kBf16)
+            throw std::runtime_error(
+                "unsupported Qwen-Image scale dtype for " + scale_key);
+          const std::size_t elem_bytes = sw.dtype == WeightDType::kF32 ? 4U : 2U;
+          const std::size_t count_elems = sw.bytes / elem_bytes;
+          if (sw.bytes < elem_bytes ||
+              (count_elems != 1U &&
+               count_elems != static_cast<std::size_t>(rows)))
+            throw std::runtime_error(
+                "unsupported Qwen-Image scale shape for " + scale_key);
+          if (sw.dtype == WeightDType::kF32) {
             scale_dev = Raw(sw.bytes);
             UploadMapped(scale_dev.data, sw.data, sw.bytes);
-            scale_count = sw.bytes / 4U;
+          } else {
+            scale_raw = Raw(sw.bytes);
+            UploadMapped(scale_raw.data, sw.data, sw.bytes);
+            scale_dev = Raw(count_elems * 4U);
+            Bf16ToFloat<<<Blocks(count_elems), 256, 0, stream_>>>(
+                Ptr(scale_raw), reinterpret_cast<float*>(scale_dev.data),
+                count_elems);
+            Check(hipGetLastError());
+          }
+          scale_count = count_elems;
+        }
+        if (w.dtype == WeightDType::kI8 &&
+            weights_.Contains(base + "._weight_zero_point")) {
+          const auto& zp = weights_.Get(base + "._weight_zero_point");
+          if (zp.dtype != WeightDType::kI8)
+            throw std::runtime_error(
+                "unsupported Qwen-Image zero point dtype for " + base);
+          const auto* zp_bytes = static_cast<const std::int8_t*>(zp.data);
+          for (std::size_t zi = 0; zi < zp.bytes; ++zi) {
+            if (zp_bytes[zi] != 0)
+              throw std::runtime_error(
+                  "unsupported non-zero Qwen-Image zero point for " + base);
           }
         }
       }
@@ -1430,11 +1459,15 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
         }
         Check(hipGetLastError());
       } else {
+        if (ConvrotGroupSize(weights_, name, cols) != 0U)
+          throw std::runtime_error("unsupported convrot on FP8 weight: " +
+                                   std::string(name));
         Fp8E4M3ToBf16<<<Blocks(count), 256, 0, stream_>>>(
             reinterpret_cast<const std::uint8_t*>(target.raw.data), scale_ptr,
             Ptr(m), count, cols, scale_count);
         Check(hipGetLastError());
       }
+      recycle(std::move(scale_raw));
       recycle(std::move(scale_dev));
       recycle(std::move(target.raw));
       if (has_loras)
