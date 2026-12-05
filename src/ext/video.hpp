@@ -33,16 +33,13 @@ struct VideoParameters {
   int ref_max_vision_tokens{4096};
   bool disable_teacache{false};
   bool dense_attention{false};
-  float hf_detail_boost{0.0f};
-  float hf_detail_start_ratio{0.60f};
+  float hf_detail_boost{0.18f};
+  float hf_detail_start_ratio{0.70f};
   bool face_refine{false};
-  float face_refine_denoise{0.35f};
-  int face_refine_steps{2};
+  float face_refine_denoise{0.45f};
+  int face_refine_steps{6};
   int face_refine_size{384};
-  float segment_seconds{5.0f};
-  int overlap_latents{7};
   std::vector<int> selected_frames;
-  std::vector<std::string> segment_prompts;
 };
 
 struct VideoLora {

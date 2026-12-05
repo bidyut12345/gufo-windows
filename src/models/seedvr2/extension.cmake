@@ -1,4 +1,4 @@
-# SeedVR2 3B/7B Q8_0 video upscaler extension.
+# SeedVR2 3B/7B FP16/BF16 video upscaler extension.
 
 gufo_extension_target(
   NAME gufo_seedvr2

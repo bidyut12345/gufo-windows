@@ -164,8 +164,7 @@ bool DenoiserSession::DenoiseWithProgress(std::span<float>, std::span<float>,
 bool DenoiserSession::DenoiseWithCheckpoints(
     std::span<float>, std::span<float>, int, const DenoiserCheckpointState*,
     const CancellationToken*, DenoiserProgress, void*, DenoiserStepCheckpoint,
-    void*, DenoiserTelemetry*, std::string* error,
-    const DenoiserPrefixContext*) {
+    void*, DenoiserTelemetry*, std::string* error) {
   if (error != nullptr) {
     *error = "MiniMax H3 denoising requires a HIP-enabled build";
   }

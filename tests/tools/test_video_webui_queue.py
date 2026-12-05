@@ -698,17 +698,21 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
             "gufo_opts": {"preset": "exact", "steps": 50},
         })
         self.assertFalse(pub["face_refine"])
-        self.assertEqual(pub["face_refine_steps"], 2)
+        self.assertEqual(pub["face_refine_steps"], 6)
+        self.assertAlmostEqual(pub["face_refine_denoise"], 0.45, places=3)
+        self.assertAlmostEqual(pub["hf_detail_boost"], 0.18, places=3)
         self.assertEqual(pub["face_refine_size"], 384)
 
         ok, err, norm = self.webui._normalize_gen_params(
-            {"prompt": "Portrait test", "face_refine": True},
+            {"prompt": "Portrait test", "face_refine": True, "hf_detail_boost": 0.0},
             {},
             {},
         )
         self.assertTrue(ok, err)
         self.assertTrue(norm["gufo"]["face_refine"])
-        self.assertEqual(norm["gufo"]["face_refine_steps"], 2)
+        self.assertEqual(norm["gufo"]["face_refine_steps"], 6)
+        self.assertAlmostEqual(norm["gufo"]["face_refine_denoise"], 0.45, places=3)
+        self.assertAlmostEqual(norm["gufo"]["hf_detail_boost"], 0.0, places=3)
         self.assertEqual(norm["gufo"]["face_refine_size"], 384)
 
         spec = importlib.util.spec_from_file_location("track_faces", os.path.join(_REPO_ROOT, "tools", "vision", "track_faces.py"))
@@ -793,7 +797,6 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
                     "size": "1024x576",
                     "seconds": "5",
                     "steps": "25",
-                    "auto_storyboard": "0",
                     "post_upscale_target": "1080p",
                     "post_upscale_mode": "seedvr2-3b",
                     "loras": json.dumps([{"name": "style.safetensors", "scale": 0.75}]),
@@ -816,7 +819,6 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
                 snap = json.loads(resp.read().decode("utf-8"))
 
             q_item = snap["queue"][0]
-            self.assertEqual(q_item["auto_storyboard"], False)
             self.assertEqual(q_item["post_upscale_target"], "1080p")
             self.assertEqual(q_item["post_upscale_mode"], "seedvr2-3b")
             self.assertEqual(q_item["loras"], [{"name": "style.safetensors", "scale": 0.75}])
@@ -842,7 +844,6 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
             edit_payload = {
                 "prompt": "Edited prompt",
                 "steps": 30,
-                "auto_storyboard": True,
                 "post_upscale_target": "1440p",
                 "post_upscale_mode": "quality",
                 "loras": [{"name": "style.safetensors", "scale": 1.2}],
@@ -865,7 +866,6 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
             edited = u_snap["queue"][0]
             self.assertEqual(edited["prompt"], "Edited prompt")
             self.assertEqual(edited["steps"], "30")
-            self.assertTrue(edited["auto_storyboard"])
             self.assertEqual(edited["post_upscale_target"], "1440p")
             self.assertEqual(edited["post_upscale_mode"], "quality")
             self.assertEqual(edited["loras"], [{"name": "style.safetensors", "scale": 1.2}])
@@ -899,7 +899,6 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as hresp:
                 html = hresp.read().decode("utf-8")
             for required_id in (
-                "editQAutoStoryboard",
                 "editQFirstFrame",
                 "editQChainPrevLastFrame",
                 "editQLastFrame",

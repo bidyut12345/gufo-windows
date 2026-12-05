@@ -90,6 +90,61 @@ __global__ void CfgCombineKernel(float* cond, const float* uncond,
   cond[index] = u + cfg_scale * (c - u);
 }
 
+__global__ void CfgNormAccumKernel(const float* cond, const float* uncond,
+                                   std::size_t elements, float cfg_scale,
+                                   float* sums) {
+  __shared__ float s_cond[256];
+  __shared__ float s_guided[256];
+  const std::size_t tid = threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  float local_c = 0.0F;
+  float local_g = 0.0F;
+  for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + tid;
+       idx < elements; idx += stride) {
+    const float c = cond[idx];
+    const float u = uncond[idx];
+    const float g = u + cfg_scale * (c - u);
+    local_c += c * c;
+    local_g += g * g;
+  }
+  s_cond[tid] = local_c;
+  s_guided[tid] = local_g;
+  __syncthreads();
+  for (std::size_t s = 128U; s > 0U; s >>= 1U) {
+    if (tid < s) {
+      s_cond[tid] += s_cond[tid + s];
+      s_guided[tid] += s_guided[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0U) {
+    atomicAdd(&sums[0], s_cond[0]);
+    atomicAdd(&sums[1], s_guided[0]);
+  }
+}
+
+__global__ void CfgCombineRescaledKernel(float* cond, const float* uncond,
+                                         std::size_t elements, float cfg_scale,
+                                         float rescale_phi,
+                                         const float* sums) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= elements) {
+    return;
+  }
+  const float sum_c = sums[0];
+  const float sum_g = sums[1];
+  float final_scale = 1.0F;
+  if (sum_g > 1.0e-12F && sum_c > 1.0e-12F) {
+    const float ratio = sqrtf(sum_c / sum_g);
+    final_scale = rescale_phi * ratio + (1.0F - rescale_phi);
+  }
+  const float u = uncond[index];
+  const float c = cond[index];
+  cond[index] = (u + cfg_scale * (c - u)) * final_scale;
+}
+
 __global__ void BoostHighFreqVelocityKernel(const float* src, float* dst,
                                             int latent_frames, int patch_rows,
                                             int patch_cols, int patch_width,
@@ -136,73 +191,6 @@ __global__ void BoostHighFreqVelocityKernel(const float* src, float* dst,
   const float max_delta = 0.5F * fmaxf(1.0F, fabsf(low));
   const float clamped_high = fmaxf(-max_delta, fminf(max_delta, high));
   dst[idx] = center + boost * clamped_high;
-}
-
-__device__ __forceinline__ float PrefixFeatherWeight(int t, int prefix_frames,
-                                                     int feather_frames) {
-  if (feather_frames <= 0) {
-    return 1.0F;
-  }
-  const int core = prefix_frames - feather_frames;
-  if (t < core) {
-    return 1.0F;
-  }
-  const float u = static_cast<float>(t - core + 1) /
-                  static_cast<float>(feather_frames + 1);
-  return 0.5F * (1.0F + cosf(3.14159265358979323846F * u));
-}
-
-__global__ void VideoPrefixInpaintKernel(float* sample,
-                                           const float* clean_prefix,
-                                           const float* init_noise_prefix,
-                                           int prefix_frames,
-                                           int feather_frames,
-                                           std::size_t floats_per_frame,
-                                           float sigma_next) {
-  const std::size_t total =
-      static_cast<std::size_t>(prefix_frames) * floats_per_frame;
-  const std::size_t idx =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) {
-    return;
-  }
-  const int t = static_cast<int>(idx / floats_per_frame);
-  const float weight = PrefixFeatherWeight(t, prefix_frames, feather_frames);
-  const float known =
-      (1.0F - sigma_next) * clean_prefix[idx] +
-      sigma_next * init_noise_prefix[idx];
-  sample[idx] = weight * known + (1.0F - weight) * sample[idx];
-}
-
-__global__ void AudioPrefixInpaintKernel(float* sample,
-                                           const float* clean_prefix,
-                                           const float* init_noise_prefix,
-                                           int total_time_frames,
-                                           int prefix_frames,
-                                           int feather_frames, int channels,
-                                           float sigma_next) {
-  const std::size_t per_stream =
-      static_cast<std::size_t>(prefix_frames) * channels;
-  const std::size_t total = 2U * per_stream;
-  const std::size_t idx =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) {
-    return;
-  }
-  const std::size_t stream_idx = idx / per_stream;
-  const std::size_t rem = idx % per_stream;
-  const int t = static_cast<int>(rem / static_cast<std::size_t>(channels));
-  const std::size_t c = rem % static_cast<std::size_t>(channels);
-  const float weight = PrefixFeatherWeight(t, prefix_frames, feather_frames);
-  const std::size_t dst_idx =
-      (stream_idx * static_cast<std::size_t>(total_time_frames) +
-       static_cast<std::size_t>(t)) *
-          static_cast<std::size_t>(channels) +
-      c;
-  const float known =
-      (1.0F - sigma_next) * clean_prefix[idx] +
-      sigma_next * init_noise_prefix[idx];
-  sample[dst_idx] = weight * known + (1.0F - weight) * sample[dst_idx];
 }
 
 }  // namespace
@@ -275,6 +263,57 @@ bool HipCfgCombine(void* cond_f32, const void* uncond_f32, std::size_t elements,
   return true;
 }
 
+bool HipCfgCombineRescaled(void* cond_f32, const void* uncond_f32,
+                           std::size_t elements, float cfg_scale,
+                           float rescale_phi, void* scratch_f32, void* stream,
+                           std::string* error) {
+  if (cond_f32 == nullptr || uncond_f32 == nullptr || elements == 0 ||
+      elements >
+          static_cast<std::size_t>(std::numeric_limits<unsigned int>::max()) *
+              256ULL ||
+      !std::isfinite(cfg_scale) || cfg_scale < 1.0F || cfg_scale > 20.0F ||
+      !std::isfinite(rescale_phi) || rescale_phi < 0.0F ||
+      rescale_phi > 1.0F) {
+    SetError(error, "invalid MiniMax H3 HIP rescaled CFG combine");
+    return false;
+  }
+  if (scratch_f32 == nullptr || rescale_phi <= 0.0F) {
+    return HipCfgCombine(cond_f32, uncond_f32, elements, cfg_scale, stream,
+                         error);
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  const hipError_t zero_status =
+      hipMemsetAsync(scratch_f32, 0, 2U * sizeof(float), hip_stream);
+  if (zero_status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 rescaled CFG memset: ") +
+                        hipGetErrorString(zero_status));
+    return false;
+  }
+  constexpr unsigned int kThreads = 256;
+  const unsigned int raw_blocks =
+      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
+  const unsigned int norm_blocks = std::min(raw_blocks, 1024U);
+  hipLaunchKernelGGL(
+      CfgNormAccumKernel, dim3(norm_blocks), dim3(kThreads), 0, hip_stream,
+      static_cast<const float*>(cond_f32),
+      static_cast<const float*>(uncond_f32), elements, cfg_scale,
+      static_cast<float*>(scratch_f32));
+  hipLaunchKernelGGL(
+      CfgCombineRescaledKernel, dim3(raw_blocks), dim3(kThreads), 0, hip_stream,
+      static_cast<float*>(cond_f32), static_cast<const float*>(uncond_f32),
+      elements, cfg_scale, rescale_phi, static_cast<const float*>(scratch_f32));
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 rescaled CFG kernel launch: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
 bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
                               int latent_frames, int patch_rows, int patch_cols,
                               int patch_width, float boost, void* stream,
@@ -305,85 +344,6 @@ bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 HF boost kernel launch: ") +
-                        hipGetErrorString(status));
-    return false;
-  }
-  return true;
-}
-
-bool HipApplyVideoPrefixInpaint(void* sample_f32, const void* clean_prefix_f32,
-                                const void* init_noise_prefix_f32,
-                                int prefix_frames, int feather_frames,
-                                std::size_t floats_per_frame, float sigma_next,
-                                void* stream, std::string* error) {
-  if (prefix_frames <= 0) {
-    return true;
-  }
-  if (sample_f32 == nullptr || clean_prefix_f32 == nullptr ||
-      init_noise_prefix_f32 == nullptr || floats_per_frame == 0 ||
-      feather_frames < 0 || feather_frames > prefix_frames ||
-      !std::isfinite(sigma_next) || sigma_next < 0.0F || sigma_next > 1.0F) {
-    SetError(error, "invalid MiniMax H3 HIP video prefix inpaint");
-    return false;
-  }
-  if (!ValidateTarget(error)) {
-    return false;
-  }
-  const std::size_t elements =
-      static_cast<std::size_t>(prefix_frames) * floats_per_frame;
-  constexpr unsigned int kThreads = 256;
-  const unsigned int blocks =
-      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
-  hipLaunchKernelGGL(VideoPrefixInpaintKernel, dim3(blocks), dim3(kThreads), 0,
-                     static_cast<hipStream_t>(stream),
-                     static_cast<float*>(sample_f32),
-                     static_cast<const float*>(clean_prefix_f32),
-                     static_cast<const float*>(init_noise_prefix_f32),
-                     prefix_frames, feather_frames, floats_per_frame,
-                     sigma_next);
-  const hipError_t status = hipGetLastError();
-  if (status != hipSuccess) {
-    SetError(error, std::string("MiniMax H3 video prefix inpaint kernel: ") +
-                        hipGetErrorString(status));
-    return false;
-  }
-  return true;
-}
-
-bool HipApplyAudioPrefixInpaint(void* sample_f32, const void* clean_prefix_f32,
-                                const void* init_noise_prefix_f32,
-                                int total_time_frames, int prefix_frames,
-                                int feather_frames, int channels,
-                                float sigma_next, void* stream,
-                                std::string* error) {
-  if (prefix_frames <= 0) {
-    return true;
-  }
-  if (sample_f32 == nullptr || clean_prefix_f32 == nullptr ||
-      init_noise_prefix_f32 == nullptr || total_time_frames < prefix_frames ||
-      channels < 1 || feather_frames < 0 || feather_frames > prefix_frames ||
-      !std::isfinite(sigma_next) || sigma_next < 0.0F || sigma_next > 1.0F) {
-    SetError(error, "invalid MiniMax H3 HIP audio prefix inpaint");
-    return false;
-  }
-  if (!ValidateTarget(error)) {
-    return false;
-  }
-  const std::size_t elements =
-      2U * static_cast<std::size_t>(prefix_frames) * channels;
-  constexpr unsigned int kThreads = 256;
-  const unsigned int blocks =
-      static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
-  hipLaunchKernelGGL(AudioPrefixInpaintKernel, dim3(blocks), dim3(kThreads), 0,
-                     static_cast<hipStream_t>(stream),
-                     static_cast<float*>(sample_f32),
-                     static_cast<const float*>(clean_prefix_f32),
-                     static_cast<const float*>(init_noise_prefix_f32),
-                     total_time_frames, prefix_frames, feather_frames, channels,
-                     sigma_next);
-  const hipError_t status = hipGetLastError();
-  if (status != hipSuccess) {
-    SetError(error, std::string("MiniMax H3 audio prefix inpaint kernel: ") +
                         hipGetErrorString(status));
     return false;
   }

@@ -529,6 +529,7 @@ struct VideoJobService::Impl {
     std::string logged_phase;
     int logged_bucket{-1};
     std::chrono::steady_clock::time_point started_at{};
+    std::chrono::steady_clock::time_point last_step_at{};
     double progress_frac{0.0};
   };
 
@@ -813,6 +814,7 @@ struct VideoJobService::Impl {
         ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
     if (job->logged_phase != phase) {
       job->logged_bucket = -1;
+      job->last_step_at = {};
     }
     const bool is_denoiser = (subphase == "denoiser");
     const int step_marker =
@@ -820,13 +822,24 @@ struct VideoJobService::Impl {
                     : (total > 0 ? static_cast<int>(10LL * completed / total)
                                  : 0);
     if (job->logged_phase != phase || step_marker > job->logged_bucket) {
+      const auto now = std::chrono::steady_clock::now();
+      std::string step_tag;
+      if (is_denoiser) {
+        if (completed > 0 && job->last_step_at.time_since_epoch().count() > 0) {
+          const double step_sec =
+              std::chrono::duration<double>(now - job->last_step_at).count();
+          step_tag = " step=" + FormatDuration(step_sec);
+          if (step_sec < 2.0) {
+            step_tag += " cached=1";
+          }
+        }
+        job->last_step_at = now;
+      }
       job->logged_phase = std::string(phase);
       job->logged_bucket = step_marker;
       const double elapsed_sec =
           job->started_at.time_since_epoch().count() > 0
-              ? std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - job->started_at)
-                    .count()
+              ? std::chrono::duration<double>(now - job->started_at).count()
               : 0.0;
       const double done_pct = job->progress_frac * 100.0;
       const double rem_pct = std::max(0.0, 100.0 - done_pct);
@@ -848,7 +861,8 @@ struct VideoJobService::Impl {
                        " done=" + FormatPercent1(done_pct) +
                        " remaining=" + FormatPercent1(rem_pct) +
                        " elapsed=" + FormatDuration(elapsed_sec) +
-                       " eta=" + eta_str + " " + Logger::MemoryStatus());
+                       " eta=" + eta_str + step_tag + " " +
+                       Logger::MemoryStatus());
     }
   }
 

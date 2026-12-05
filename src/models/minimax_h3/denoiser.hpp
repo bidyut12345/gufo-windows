@@ -92,6 +92,7 @@ struct DenoiserTelemetry {
   std::uint64_t major_page_faults{0};
   std::uint64_t swap_bytes{0};
   std::uint64_t dispatches{0};
+  std::uint64_t teacache_skips{0};
   std::uintptr_t scratch_address{0};
   bool row_parallel_attention{true};
   std::string first_non_finite;
@@ -113,17 +114,6 @@ struct DenoiserCheckpointState {
 
 using DenoiserStepCheckpoint = bool (*)(const DenoiserCheckpointState& state,
                                         void* opaque, std::string* error);
-
-struct DenoiserPrefixContext {
-  // Clean prefix latents in standard [C, T, ...] layout matching the tail of
-  // the previous segment.
-  std::span<const float> video_latent;
-  int video_prefix_latents{0};
-  int video_feather_latents{2};
-  std::span<const float> audio_latent;
-  int audio_prefix_latents{0};
-  int audio_feather_latents{5};
-};
 
 class DenoiserSession {
 public:
@@ -167,8 +157,7 @@ public:
       const CancellationToken* cancellation, DenoiserProgress progress,
       void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
       void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-      std::string* error = nullptr,
-      const DenoiserPrefixContext* prefix_context = nullptr);
+      std::string* error = nullptr);
 
   [[nodiscard]] bool UpdateConditioning(
       std::size_t text_rows, std::size_t condition_video_rows,

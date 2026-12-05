@@ -24,9 +24,6 @@
 namespace gufo::seedvr2 {
 namespace {
 
-constexpr int kQ8_0BlockSize = 32;
-constexpr int kQ8_0BlockBytes = 34;
-
 struct HipBuf {
   hip_bfloat16* ptr{nullptr};
   std::size_t elems{0};
@@ -219,8 +216,8 @@ bool BuildSwinPlan(int t, int h, int w, bool shifted, SwinPlan* plan,
   const int resized_w = std::max(1, static_cast<int>(std::lround(w * scale)));
   const int wh = std::max(1, static_cast<int>(std::ceil(resized_h / 3.0)));
   const int ww = std::max(1, static_cast<int>(std::ceil(resized_w / 3.0)));
-  const int wt =
-      std::max(1, static_cast<int>(std::ceil(std::min(t, 30) / 4.0)));
+  const int wt = std::min(
+      t, std::max(4, static_cast<int>(std::ceil(std::min(t, 30) / 4.0))));
 
   double st = 0.0, sh = 0.0, sw = 0.0;
   int nt = 1, nh = 1, nw = 1;
@@ -316,24 +313,6 @@ __global__ void Fp32ToBf16Kernel(const float* __restrict__ src,
   if (idx >= n)
     return;
   dst[idx] = hip_bfloat16(src[idx]);
-}
-
-__global__ void DequantQ8_0Kernel(const std::uint8_t* __restrict__ src,
-                                  hip_bfloat16* __restrict__ dst,
-                                  std::size_t num_blocks) {
-  const std::size_t blk =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (blk >= num_blocks)
-    return;
-  const std::uint8_t* p = src + blk * kQ8_0BlockBytes;
-  __half scale_h;
-  __builtin_memcpy(&scale_h, p, sizeof(__half));
-  const float scale = __half2float(scale_h);
-  const std::int8_t* q = reinterpret_cast<const std::int8_t*>(p + 2);
-  hip_bfloat16* out = dst + blk * kQ8_0BlockSize;
-  for (int i = 0; i < kQ8_0BlockSize; ++i) {
-    out[i] = hip_bfloat16(scale * static_cast<float>(q[i]));
-  }
 }
 
 __global__ void Patchify3dKernel(const hip_bfloat16* __restrict__ z_noise,
@@ -442,7 +421,7 @@ __global__ void AdaLayerNormKernel(const hip_bfloat16* __restrict__ x,
   }
   s_sq[threadIdx.x] = l_sq;
   __syncthreads();
-  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+  for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
     if (threadIdx.x < s) {
       s_sq[threadIdx.x] += s_sq[threadIdx.x + s];
     }
@@ -803,35 +782,47 @@ __global__ void GatedResidualKernel(hip_bfloat16* __restrict__ x,
                         g * static_cast<float>(delta[idx]));
 }
 
-bool LoadGgufBf16(const ModelInventory& inv, const std::string& name,
-                  HipBuf* out, std::string* error,
-                  HipRawBuf* scratch_buf = nullptr) {
-  const auto* t = inv.gguf()->FindTensor(name);
-  if (!t) {
+bool LoadDitBf16(const ModelInventory& inv, const std::string& name,
+                 HipBuf* out, std::string* error,
+                 HipRawBuf* scratch_buf = nullptr) {
+  const auto* e = inv.FindDitTensor(name);
+  if (!e) {
     if (error)
-      *error = "missing GGUF tensor: " + name;
+      *error = "missing SeedVR2 DiT tensor: " + name;
     return false;
   }
-  if (!t->data) {
+  if (!inv.dit_data_base()) {
     if (error)
-      *error = "null GGUF tensor data: " + name;
+      *error = "null SeedVR2 DiT tensor data: " + name;
     return false;
   }
-  const std::uint8_t* src = static_cast<const std::uint8_t*>(t->data);
-  if (t->type == core::GgmlType::kBF16) {
-    const std::size_t n = t->size_bytes / sizeof(hip_bfloat16);
+  const std::uint8_t* src = inv.dit_data_base() + e->data_offset;
+  if (e->dtype == "BF16") {
+    const std::size_t n = e->data_bytes / sizeof(hip_bfloat16);
     if (!out->Alloc(n, error))
       return false;
-    (void)hipMemcpy(out->ptr, src, t->size_bytes, hipMemcpyHostToDevice);
+    const hipError_t err =
+        hipMemcpy(out->ptr, src, e->data_bytes, hipMemcpyHostToDevice);
+    if (err != hipSuccess) {
+      if (error)
+        *error = std::string("hipMemcpy: ") + hipGetErrorString(err);
+      return false;
+    }
     return true;
   }
-  if (t->type == core::GgmlType::kF16) {
-    const std::size_t n = t->size_bytes / sizeof(__half);
+  if (e->dtype == "F16") {
+    const std::size_t n = e->data_bytes / sizeof(__half);
     HipRawBuf local_sc;
     HipRawBuf* scratch = scratch_buf ? scratch_buf : &local_sc;
-    if (!scratch->Ensure(t->size_bytes, error))
+    if (!scratch->Ensure(e->data_bytes, error))
       return false;
-    (void)hipMemcpy(scratch->ptr, src, t->size_bytes, hipMemcpyHostToDevice);
+    const hipError_t err =
+        hipMemcpy(scratch->ptr, src, e->data_bytes, hipMemcpyHostToDevice);
+    if (err != hipSuccess) {
+      if (error)
+        *error = std::string("hipMemcpy: ") + hipGetErrorString(err);
+      return false;
+    }
     if (!out->Alloc(n, error))
       return false;
     hipLaunchKernelGGL(
@@ -839,13 +830,19 @@ bool LoadGgufBf16(const ModelInventory& inv, const std::string& name,
         0, reinterpret_cast<const __half*>(scratch->ptr), out->ptr, n);
     return true;
   }
-  if (t->type == core::GgmlType::kF32) {
-    const std::size_t n = t->size_bytes / sizeof(float);
+  if (e->dtype == "F32") {
+    const std::size_t n = e->data_bytes / sizeof(float);
     HipRawBuf local_sc;
     HipRawBuf* scratch = scratch_buf ? scratch_buf : &local_sc;
-    if (!scratch->Ensure(t->size_bytes, error))
+    if (!scratch->Ensure(e->data_bytes, error))
       return false;
-    (void)hipMemcpy(scratch->ptr, src, t->size_bytes, hipMemcpyHostToDevice);
+    const hipError_t err =
+        hipMemcpy(scratch->ptr, src, e->data_bytes, hipMemcpyHostToDevice);
+    if (err != hipSuccess) {
+      if (error)
+        *error = std::string("hipMemcpy: ") + hipGetErrorString(err);
+      return false;
+    }
     if (!out->Alloc(n, error))
       return false;
     hipLaunchKernelGGL(
@@ -853,54 +850,43 @@ bool LoadGgufBf16(const ModelInventory& inv, const std::string& name,
         0, reinterpret_cast<const float*>(scratch->ptr), out->ptr, n);
     return true;
   }
-  if (t->type == core::GgmlType::kQ8_0) {
-    const std::size_t blocks = t->size_bytes / kQ8_0BlockBytes;
-    const std::size_t n = blocks * kQ8_0BlockSize;
-    HipRawBuf local_q8;
-    HipRawBuf* scratch = scratch_buf ? scratch_buf : &local_q8;
-    if (!scratch->Ensure(t->size_bytes, error))
-      return false;
-    (void)hipMemcpy(scratch->ptr, src, t->size_bytes, hipMemcpyHostToDevice);
-    if (!out->Alloc(n, error))
-      return false;
-    hipLaunchKernelGGL(DequantQ8_0Kernel,
-                       dim3(static_cast<int>((blocks + 255) / 256)), dim3(256),
-                       0, 0, scratch->ptr, out->ptr, blocks);
-    return true;
+  if (error) {
+    *error = "unsupported SeedVR2 DiT tensor dtype: " + e->dtype + " (" + name +
+             "); expected BF16, F16, or F32";
   }
-  if (error)
-    *error = "unsupported GGUF dtype for " + name;
   return false;
 }
 
-bool LoadGgufFloatArray(const ModelInventory& inv, const std::string& name,
-                        HipFloatBuf* out, int* count_out, std::string* error) {
-  const auto* t = inv.gguf()->FindTensor(name);
-  if (!t || !t->data) {
+bool LoadDitFloatArray(const ModelInventory& inv, const std::string& name,
+                       HipFloatBuf* out, int* count_out, std::string* error) {
+  const auto* e = inv.FindDitTensor(name);
+  if (!e || !inv.dit_data_base()) {
     if (error)
-      *error = "missing GGUF tensor: " + name;
+      *error = "missing SeedVR2 DiT tensor: " + name;
     return false;
   }
+  const std::uint8_t* src = inv.dit_data_base() + e->data_offset;
   std::vector<float> host;
-  if (t->type == core::GgmlType::kF32) {
-    const std::size_t n = t->size_bytes / sizeof(float);
+  if (e->dtype == "F32") {
+    const std::size_t n = e->data_bytes / sizeof(float);
     host.resize(n);
-    std::memcpy(host.data(), t->data, t->size_bytes);
-  } else if (t->type == core::GgmlType::kF16) {
-    const std::size_t n = t->size_bytes / sizeof(__half);
+    std::memcpy(host.data(), src, e->data_bytes);
+  } else if (e->dtype == "F16") {
+    const std::size_t n = e->data_bytes / sizeof(__half);
     host.resize(n);
-    const __half* src = static_cast<const __half*>(t->data);
+    const __half* h_src = reinterpret_cast<const __half*>(src);
     for (std::size_t i = 0; i < n; ++i)
-      host[i] = __half2float(src[i]);
-  } else if (t->type == core::GgmlType::kBF16) {
-    const std::size_t n = t->size_bytes / sizeof(hip_bfloat16);
+      host[i] = __half2float(h_src[i]);
+  } else if (e->dtype == "BF16") {
+    const std::size_t n = e->data_bytes / sizeof(hip_bfloat16);
     host.resize(n);
-    const hip_bfloat16* src = static_cast<const hip_bfloat16*>(t->data);
+    const hip_bfloat16* bf_src = reinterpret_cast<const hip_bfloat16*>(src);
     for (std::size_t i = 0; i < n; ++i)
-      host[i] = static_cast<float>(src[i]);
+      host[i] = static_cast<float>(bf_src[i]);
   } else {
     if (error)
-      *error = "unsupported GGUF float array dtype for " + name;
+      *error = "unsupported SeedVR2 DiT float array dtype: " + e->dtype + " (" +
+               name + ")";
     return false;
   }
   if (!out->Alloc(host.size(), error))
@@ -917,15 +903,15 @@ bool LoadGgufFloatArray(const ModelInventory& inv, const std::string& name,
 }
 
 // Computes Y[n_tok, out_dim] = X[n_tok, in_dim] * W[in_dim, out_dim] + bias
-// Note: GGUF stores weights with shape (in_dim, out_dim) where in_dim is
-// fastest-moving (col-major W[in_dim, out_dim] == row-major W^T[out_dim,
-// in_dim]).
-bool LinearGguf(const ModelInventory& inv, rocblas_handle blas,
-                const std::string& w_name, const std::string& b_name,
-                const HipBuf& x, int n_tok, int in_dim, int out_dim, HipBuf* y,
-                std::string* error) {
+// Note: PyTorch/safetensors stores weights row-major [out_dim, in_dim] where
+// in_dim is fastest-moving (col-major W[in_dim, out_dim] == row-major
+// W^T[out_dim, in_dim]).
+bool LinearDit(const ModelInventory& inv, rocblas_handle blas,
+               const std::string& w_name, const std::string& b_name,
+               const HipBuf& x, int n_tok, int in_dim, int out_dim, HipBuf* y,
+               std::string* error) {
   HipBuf w;
-  if (!LoadGgufBf16(inv, w_name, &w, error))
+  if (!LoadDitBf16(inv, w_name, &w, error))
     return false;
   if (!y->Alloc(static_cast<std::size_t>(n_tok) * out_dim, error))
     return false;
@@ -945,9 +931,9 @@ bool LinearGguf(const ModelInventory& inv, rocblas_handle blas,
       *error = "rocblas_gemm_ex failed for " + w_name;
     return false;
   }
-  if (!b_name.empty() && inv.gguf()->HasTensor(b_name)) {
+  if (!b_name.empty() && inv.HasDitTensor(b_name)) {
     HipBuf b;
-    if (!LoadGgufBf16(inv, b_name, &b, error))
+    if (!LoadDitBf16(inv, b_name, &b, error))
       return false;
     const std::size_t total = static_cast<std::size_t>(n_tok) * out_dim;
     hipLaunchKernelGGL(AddBiasRowKernel,
@@ -1097,9 +1083,29 @@ bool UpscaleVideo(const GenerationRequest& request,
   if (progress)
     progress("inventory", 0, 100, progress_opaque);
   const auto t_inv0 = std::chrono::steady_clock::now();
+  const auto contains_ci = [](std::string_view hay, std::string_view needle) {
+    if (needle.size() > hay.size())
+      return false;
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+      bool ok = true;
+      for (std::size_t j = 0; j < needle.size(); ++j) {
+        const unsigned char a = static_cast<unsigned char>(hay[i + j]);
+        const unsigned char b = static_cast<unsigned char>(needle[j]);
+        const unsigned char la = (a >= 'A' && a <= 'Z') ? (a + 32) : a;
+        const unsigned char lb = (b >= 'A' && b <= 'Z') ? (b + 32) : b;
+        if (la != lb) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok)
+        return true;
+    }
+    return false;
+  };
   const std::string variant_hint =
-      (request.prompt.find("7b") != std::string::npos ||
-       request.parameters.preset.find("7b") != std::string::npos)
+      (contains_ci(request.prompt, "7b") ||
+       contains_ci(request.parameters.preset, "7b"))
           ? "7b"
           : "3b";
   auto inv =
@@ -1182,12 +1188,20 @@ bool UpscaleVideo(const GenerationRequest& request,
   const int dim = cfg.hidden_dim;
   const int num_heads = cfg.num_heads;
   const int head_dim = cfg.head_dim;
-  const int mlp_dim = (dim == 3072) ? 12288 : 6912;
+  int mlp_dim = (dim == 3072) ? 12288 : 6912;
+  if (const auto* mlp_w = inv->FindDitTensor("blocks.0.mlp.vid.proj_in.weight");
+      mlp_w != nullptr && !mlp_w->shape.empty()) {
+    mlp_dim = static_cast<int>(mlp_w->shape[0]);
+  } else if (const auto* mlp_all_w =
+                 inv->FindDitTensor("blocks.0.mlp.all.proj_in.weight");
+             mlp_all_w != nullptr && !mlp_all_w->shape.empty()) {
+    mlp_dim = static_cast<int>(mlp_all_w->shape[0]);
+  }
 
   HipFloatBuf d_rope_freqs;
   int n_freqs = 0;
-  if (!LoadGgufFloatArray(*inv, "blocks.0.attn.rope.rope.freqs", &d_rope_freqs,
-                          &n_freqs, error)) {
+  if (!LoadDitFloatArray(*inv, "blocks.0.attn.rope.rope.freqs", &d_rope_freqs,
+                         &n_freqs, error)) {
     rocblas_destroy_handle(blas);
     return false;
   }
@@ -1226,22 +1240,22 @@ bool UpscaleVideo(const GenerationRequest& request,
   }
   (void)hipMemcpy(d_temb.ptr, t_emb_bf.data(), 256 * sizeof(hip_bfloat16),
                   hipMemcpyHostToDevice);
-  if (!LinearGguf(*inv, blas, "emb_in.proj_in.weight", "emb_in.proj_in.bias",
-                  d_temb, 1, 256, dim, &d_t1, error)) {
+  if (!LinearDit(*inv, blas, "emb_in.proj_in.weight", "emb_in.proj_in.bias",
+                 d_temb, 1, 256, dim, &d_t1, error)) {
     rocblas_destroy_handle(blas);
     return false;
   }
   hipLaunchKernelGGL(SiluInPlaceKernel, dim3((dim + 255) / 256), dim3(256), 0,
                      0, d_t1.ptr, dim);
-  if (!LinearGguf(*inv, blas, "emb_in.proj_hid.weight", "emb_in.proj_hid.bias",
-                  d_t1, 1, dim, dim, &d_t2, error)) {
+  if (!LinearDit(*inv, blas, "emb_in.proj_hid.weight", "emb_in.proj_hid.bias",
+                 d_t1, 1, dim, dim, &d_t2, error)) {
     rocblas_destroy_handle(blas);
     return false;
   }
   hipLaunchKernelGGL(SiluInPlaceKernel, dim3((dim + 255) / 256), dim3(256), 0,
                      0, d_t2.ptr, dim);
-  if (!LinearGguf(*inv, blas, "emb_in.proj_out.weight", "emb_in.proj_out.bias",
-                  d_t2, 1, dim, 6 * dim, &d_ada_base, error)) {
+  if (!LinearDit(*inv, blas, "emb_in.proj_out.weight", "emb_in.proj_out.bias",
+                 d_t2, 1, dim, 6 * dim, &d_ada_base, error)) {
     rocblas_destroy_handle(blas);
     return false;
   }
@@ -1252,7 +1266,8 @@ bool UpscaleVideo(const GenerationRequest& request,
   HipBuf d_txt_init;
   {
     std::vector<std::filesystem::path> pos_candidates;
-    const auto dit_dir_pos = inv->files().dit_gguf.parent_path() / "pos_emb.pt";
+    const auto dit_dir_pos =
+        inv->files().dit_safetensors.parent_path() / "pos_emb.pt";
     pos_candidates.push_back(dit_dir_pos);
     std::error_code ec;
     if (std::filesystem::is_directory(request.model_root, ec)) {
@@ -1262,7 +1277,7 @@ bool UpscaleVideo(const GenerationRequest& request,
       }
     }
     bool loaded_pos = false;
-    if (inv->gguf()->HasTensor("txt_in.weight")) {
+    if (inv->HasDitTensor("txt_in.weight")) {
       for (const auto& cand : pos_candidates) {
         if (!std::filesystem::is_regular_file(cand, ec))
           continue;
@@ -1281,8 +1296,8 @@ bool UpscaleVideo(const GenerationRequest& request,
             rocblas_destroy_handle(blas);
             return false;
           }
-          if (!LinearGguf(*inv, blas, "txt_in.weight", "txt_in.bias", d_pos_raw,
-                          loaded_txt_len, 5120, dim, &d_txt_init, error)) {
+          if (!LinearDit(*inv, blas, "txt_in.weight", "txt_in.bias", d_pos_raw,
+                         loaded_txt_len, 5120, dim, &d_txt_init, error)) {
             rocblas_destroy_handle(blas);
             return false;
           }
@@ -1293,8 +1308,8 @@ bool UpscaleVideo(const GenerationRequest& request,
       }
     }
     if (!loaded_pos) {
-      if (inv->gguf()->HasTensor("txt_in.bias")) {
-        if (!LoadGgufBf16(*inv, "txt_in.bias", &d_txt_init, error)) {
+      if (inv->HasDitTensor("txt_in.bias")) {
+        if (!LoadDitBf16(*inv, "txt_in.bias", &d_txt_init, error)) {
           rocblas_destroy_handle(blas);
           return false;
         }
@@ -1308,11 +1323,12 @@ bool UpscaleVideo(const GenerationRequest& request,
     }
   }
 
-  // Pre-load and run VAE encode + patchify for all chunks first so each
-  // NaDiT transformer block's Q8_0 weights are only uploaded & dequantized
-  // ONCE.
+  // Group overlapping video chunks into GPU super-batches so each NaDiT block
+  // is loaded/converted ONCE per super-batch while bounding peak device VRAM.
   struct ChunkState {
+    int start_f{0};
     int cur_t{0};
+    int overlap_prev{0};
     int t_lat{0};
     int h_lat{0};
     int w_lat{0};
@@ -1324,133 +1340,52 @@ bool UpscaleVideo(const GenerationRequest& request,
     SwinPlan swin_odd;
   };
   const std::size_t out_pixels = static_cast<std::size_t>(target_w) * target_h;
-  // Cap chunk_frames so the largest VAE decoder tensor (256 * t * H * W)
-  // stays below INT32_MAX (2.147B elements) for 32-bit rocBLAS indexing.
-  constexpr std::size_t kMaxVaeElems = 2050000000ULL;
-  const std::size_t max_t_raw =
-      kMaxVaeElems / std::max<std::size_t>(1, 256ULL * out_pixels);
   int chunk_frames = 1;
-  if (max_t_raw >= 17)
-    chunk_frames = 17;
-  else if (max_t_raw >= 13)
-    chunk_frames = 13;
-  else if (max_t_raw >= 9)
-    chunk_frames = 9;
-  else if (max_t_raw >= 5)
-    chunk_frames = 5;
-  else
-    chunk_frames = 1;
+  int chunk_overlap = 0;
+  if (total_frames > 1) {
+    if (out_pixels <= 1000000ULL) {  // <= ~720p
+      chunk_frames = 13;
+      chunk_overlap = 4;
+    } else if (out_pixels <= 5000000ULL) {  // <= ~1440p (covers 1080p 2x & 3x)
+      chunk_frames = 9;
+      chunk_overlap = 2;
+    } else {
+      chunk_frames = 5;
+      chunk_overlap = 1;
+    }
+  }
+  chunk_overlap = std::min(chunk_overlap, std::max(0, chunk_frames - 1));
+  const int chunk_step = std::max(1, chunk_frames - chunk_overlap);
+  constexpr std::size_t kMaxSuperBatchVidBytes = 2560ULL * 1024 * 1024;
+
   const std::size_t frame_bytes =
       static_cast<std::size_t>(target_w) * target_h * 3;
-  std::vector<ChunkState> chunks;
+  std::vector<std::uint8_t> out_rgb;
+  out_rgb.reserve(static_cast<std::size_t>(total_frames) * frame_bytes);
+
+  const bool has_out_ada = inv->HasDitTensor("vid_out_ada.out_scale") &&
+                           inv->HasDitTensor("vid_out_ada.out_shift");
+  HipBuf out_scale, out_shift, out_norm_w;
+  if (has_out_ada) {
+    if (!LoadDitBf16(*inv, "vid_out_ada.out_scale", &out_scale, error) ||
+        !LoadDitBf16(*inv, "vid_out_ada.out_shift", &out_shift, error)) {
+      rocblas_destroy_handle(blas);
+      return false;
+    }
+    if (inv->HasDitTensor("vid_out_norm.weight")) {
+      if (!LoadDitBf16(*inv, "vid_out_norm.weight", &out_norm_w, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+    }
+  }
 
   std::mt19937_64 rng(request.seed);
   std::normal_distribution<float> norm_dist(0.0f, 1.0f);
   std::unique_ptr<VaeWeightCache, decltype(&DestroyVaeWeightCache)> vae_cache(
       CreateVaeWeightCache(), DestroyVaeWeightCache);
 
-  for (int start_f = 0; start_f < total_frames; start_f += chunk_frames) {
-    if (token && token->IsCancelled()) {
-      rocblas_destroy_handle(blas);
-      if (error)
-        *error = "cancelled";
-      return false;
-    }
-    const int cur_t = std::min(chunk_frames, total_frames - start_f);
-    if (progress) {
-      const int pct = 12 + (8 * start_f) / std::max(1, total_frames);
-      progress("vae_encode", pct, 100, progress_opaque);
-    }
-
-    std::vector<std::uint8_t> chunk_rgb(
-        src_rgb.begin() + static_cast<std::size_t>(start_f) * frame_bytes,
-        src_rgb.begin() +
-            static_cast<std::size_t>(start_f + cur_t) * frame_bytes);
-    const int padded_t = (cur_t <= 1) ? 1 : (1 + ((cur_t - 1 + 3) / 4) * 4);
-    if (padded_t > cur_t) {
-      chunk_rgb.reserve(static_cast<std::size_t>(padded_t) * frame_bytes);
-      const std::size_t last_off =
-          static_cast<std::size_t>(cur_t - 1) * frame_bytes;
-      for (int p = cur_t; p < padded_t; ++p) {
-        chunk_rgb.insert(chunk_rgb.end(), chunk_rgb.begin() + last_off,
-                         chunk_rgb.begin() + last_off + frame_bytes);
-      }
-    }
-
-    hip_bfloat16* d_cond_raw = nullptr;
-    int t_lat = 0, h_lat = 0, w_lat = 0;
-    const auto t_ve0 = std::chrono::steady_clock::now();
-    if (!VaeEncodeVideoHip(*inv, blas, chunk_rgb, padded_t, target_h, target_w,
-                           &d_cond_raw, &t_lat, &h_lat, &w_lat, error,
-                           vae_cache.get())) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    (void)hipDeviceSynchronize();
-    vae_ms += std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t_ve0)
-                  .count();
-    HipBuf d_cond;
-    d_cond.ptr = d_cond_raw;
-    d_cond.elems = static_cast<std::size_t>(16) * t_lat * h_lat * w_lat;
-
-    ChunkState cs;
-    cs.cur_t = cur_t;
-    cs.t_lat = t_lat;
-    cs.h_lat = h_lat;
-    cs.w_lat = w_lat;
-    cs.n_vid = t_lat * (h_lat / 2) * (w_lat / 2);
-
-    std::vector<hip_bfloat16> h_noise(d_cond.elems);
-    for (std::size_t i = 0; i < h_noise.size(); ++i) {
-      h_noise[i] = hip_bfloat16(norm_dist(rng));
-    }
-    if (!cs.d_noise.Alloc(d_cond.elems, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    (void)hipMemcpy(cs.d_noise.ptr, h_noise.data(),
-                    h_noise.size() * sizeof(hip_bfloat16),
-                    hipMemcpyHostToDevice);
-
-    HipBuf d_patch;
-    if (!d_patch.Alloc(static_cast<std::size_t>(cs.n_vid) * 132, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    hipLaunchKernelGGL(Patchify3dKernel,
-                       dim3(static_cast<int>((d_patch.elems + 255) / 256)),
-                       dim3(256), 0, 0, cs.d_noise.ptr, d_cond.ptr, d_patch.ptr,
-                       t_lat, h_lat, w_lat);
-    if (!LinearGguf(*inv, blas, "vid_in.proj.weight", "vid_in.proj.bias",
-                    d_patch, cs.n_vid, 132, dim, &cs.d_vid, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    if (!cs.d_txt.Alloc(static_cast<std::size_t>(txt_len) * dim, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    (void)hipMemcpy(
-        cs.d_txt.ptr, d_txt_init.ptr,
-        static_cast<std::size_t>(txt_len) * dim * sizeof(hip_bfloat16),
-        hipMemcpyDeviceToDevice);
-    if (!BuildSwinPlan(t_lat, h_lat / 2, w_lat / 2, false, &cs.swin_even,
-                       error) ||
-        !BuildSwinPlan(t_lat, h_lat / 2, w_lat / 2, true, &cs.swin_odd,
-                       error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    chunks.push_back(std::move(cs));
-  }
-  src_rgb.clear();
-  src_rgb.shrink_to_fit();
-
-  // Outer loop over NaDiT blocks: load/dequantize each block's weights ONCE
-  // across all video chunks, reusing pre-allocated GPU buffers.
-  const auto t_dit0 = std::chrono::steady_clock::now();
-  HipRawBuf q8_scratch;
+  HipRawBuf fp_scratch;
   HipBuf ada_as, ada_asc, ada_ag, ada_ms, ada_msc, ada_mg;
   HipBuf w_qkv, norm_q, norm_k, w_out, b_out;
   HipBuf w_mgate, w_mup, b_mup, w_mout, b_mout;
@@ -1465,510 +1400,675 @@ bool UpscaleVideo(const GenerationRequest& request,
   HipBuf win_qkv, win_out, p_buf;
   HipFloatBuf s_f32, txt_attn_acc;
 
-  for (int b = 0; b < cfg.num_layers; ++b) {
-    if (token && token->IsCancelled()) {
-      rocblas_destroy_handle(blas);
-      if (error)
-        *error = "cancelled";
-      return false;
-    }
-    if (progress) {
-      const int pct = 20 + (60 * b) / std::max(1, cfg.num_layers);
-      progress("upscaling", pct, 100, progress_opaque);
-    }
+  int next_start_f = 0;
+  bool encoded_all = false;
+  while (!encoded_all) {
+    std::vector<ChunkState> chunks;
+    std::size_t batch_vid_bytes = 0;
+    const int batch_start_f = next_start_f;
 
-    const std::string pfx = "blocks." + std::to_string(b);
-    const bool is_all =
-        inv->gguf()->HasTensor(pfx + ".attn.proj_qkv.all.weight");
-    const std::string stream = is_all ? ".all" : ".vid";
-    const std::string mlp_pfx = pfx + ".mlp" + stream;
-    const bool has_gate =
-        inv->gguf()->HasTensor(mlp_pfx + ".proj_in_gate.weight");
-    const bool run_txt_mlp = (b + 1 < cfg.num_layers);
+    while (!encoded_all) {
+      if (token && token->IsCancelled()) {
+        rocblas_destroy_handle(blas);
+        if (error)
+          *error = "cancelled";
+        return false;
+      }
+      const int start_f = next_start_f;
+      const int cur_t = std::min(chunk_frames, total_frames - start_f);
+      const int overlap_prev = (start_f > 0) ? chunk_overlap : 0;
+      if (progress) {
+        const int pct = 12 + (8 * start_f) / std::max(1, total_frames);
+        progress("vae_encode", pct, 100, progress_opaque);
+      }
 
-    if (!LoadGgufBf16(*inv, pfx + ".ada" + stream + ".attn_shift", &ada_as,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".ada" + stream + ".attn_scale", &ada_asc,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".ada" + stream + ".attn_gate", &ada_ag,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".ada" + stream + ".mlp_shift", &ada_ms,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".ada" + stream + ".mlp_scale", &ada_msc,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".ada" + stream + ".mlp_gate", &ada_mg, error,
-                      &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".attn.proj_qkv" + stream + ".weight", &w_qkv,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".attn.norm_q" + stream + ".weight", &norm_q,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".attn.norm_k" + stream + ".weight", &norm_k,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".attn.proj_out" + stream + ".weight", &w_out,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, pfx + ".attn.proj_out" + stream + ".bias", &b_out,
-                      error, &q8_scratch) ||
-        !LoadGgufBf16(*inv, mlp_pfx + ".proj_in.weight", &w_mup, error,
-                      &q8_scratch) ||
-        !LoadGgufBf16(*inv, mlp_pfx + ".proj_out.weight", &w_mout, error,
-                      &q8_scratch)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    if (has_gate && !LoadGgufBf16(*inv, mlp_pfx + ".proj_in_gate.weight",
-                                  &w_mgate, error, &q8_scratch)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    if (!has_gate) {
-      if (inv->gguf()->HasTensor(mlp_pfx + ".proj_in.bias") &&
-          !LoadGgufBf16(*inv, mlp_pfx + ".proj_in.bias", &b_mup, error,
-                        &q8_scratch)) {
+      std::vector<std::uint8_t> chunk_rgb(
+          src_rgb.begin() + static_cast<std::size_t>(start_f) * frame_bytes,
+          src_rgb.begin() +
+              static_cast<std::size_t>(start_f + cur_t) * frame_bytes);
+      const int padded_t = (cur_t <= 1) ? 1 : (1 + ((cur_t - 1 + 3) / 4) * 4);
+      if (padded_t > cur_t) {
+        chunk_rgb.reserve(static_cast<std::size_t>(padded_t) * frame_bytes);
+        const std::size_t last_off =
+            static_cast<std::size_t>(cur_t - 1) * frame_bytes;
+        for (int p = cur_t; p < padded_t; ++p) {
+          chunk_rgb.insert(chunk_rgb.end(), chunk_rgb.begin() + last_off,
+                           chunk_rgb.begin() + last_off + frame_bytes);
+        }
+      }
+
+      hip_bfloat16* d_cond_raw = nullptr;
+      int t_lat = 0, h_lat = 0, w_lat = 0;
+      const auto t_ve0 = std::chrono::steady_clock::now();
+      if (!VaeEncodeVideoHip(*inv, blas, chunk_rgb, padded_t, target_h,
+                             target_w, &d_cond_raw, &t_lat, &h_lat, &w_lat,
+                             error, vae_cache.get())) {
         rocblas_destroy_handle(blas);
         return false;
       }
-      if (inv->gguf()->HasTensor(mlp_pfx + ".proj_out.bias") &&
-          !LoadGgufBf16(*inv, mlp_pfx + ".proj_out.bias", &b_mout, error,
-                        &q8_scratch)) {
+      (void)hipDeviceSynchronize();
+      vae_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_ve0)
+                    .count();
+      HipBuf d_cond;
+      d_cond.ptr = d_cond_raw;
+      d_cond.elems = static_cast<std::size_t>(16) * t_lat * h_lat * w_lat;
+
+      ChunkState cs;
+      cs.start_f = start_f;
+      cs.cur_t = cur_t;
+      cs.overlap_prev = overlap_prev;
+      cs.t_lat = t_lat;
+      cs.h_lat = h_lat;
+      cs.w_lat = w_lat;
+      cs.n_vid = t_lat * (h_lat / 2) * (w_lat / 2);
+
+      std::vector<hip_bfloat16> h_noise(d_cond.elems);
+      for (std::size_t i = 0; i < h_noise.size(); ++i) {
+        h_noise[i] = hip_bfloat16(norm_dist(rng));
+      }
+      if (!cs.d_noise.Alloc(d_cond.elems, error)) {
         rocblas_destroy_handle(blas);
         return false;
+      }
+      (void)hipMemcpy(cs.d_noise.ptr, h_noise.data(),
+                      h_noise.size() * sizeof(hip_bfloat16),
+                      hipMemcpyHostToDevice);
+
+      HipBuf d_patch;
+      if (!d_patch.Alloc(static_cast<std::size_t>(cs.n_vid) * 132, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      hipLaunchKernelGGL(Patchify3dKernel,
+                         dim3(static_cast<int>((d_patch.elems + 255) / 256)),
+                         dim3(256), 0, 0, cs.d_noise.ptr, d_cond.ptr,
+                         d_patch.ptr, t_lat, h_lat, w_lat);
+      if (!LinearDit(*inv, blas, "vid_in.proj.weight", "vid_in.proj.bias",
+                     d_patch, cs.n_vid, 132, dim, &cs.d_vid, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      if (!cs.d_txt.Alloc(static_cast<std::size_t>(txt_len) * dim, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      (void)hipMemcpy(
+          cs.d_txt.ptr, d_txt_init.ptr,
+          static_cast<std::size_t>(txt_len) * dim * sizeof(hip_bfloat16),
+          hipMemcpyDeviceToDevice);
+      if (!BuildSwinPlan(t_lat, h_lat / 2, w_lat / 2, false, &cs.swin_even,
+                         error) ||
+          !BuildSwinPlan(t_lat, h_lat / 2, w_lat / 2, true, &cs.swin_odd,
+                         error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      batch_vid_bytes +=
+          static_cast<std::size_t>(cs.n_vid) * dim * sizeof(hip_bfloat16);
+      chunks.push_back(std::move(cs));
+
+      if (start_f + cur_t >= total_frames) {
+        encoded_all = true;
+        break;
+      }
+      next_start_f = start_f + chunk_step;
+      if (batch_vid_bytes >= kMaxSuperBatchVidBytes) {
+        break;
       }
     }
 
-    if (!is_all) {
-      if (!LoadGgufBf16(*inv, pfx + ".ada.txt.attn_shift", &t_ada_as, error,
-                        &q8_scratch) ||
-          !LoadGgufBf16(*inv, pfx + ".ada.txt.attn_scale", &t_ada_asc, error,
-                        &q8_scratch) ||
-          !LoadGgufBf16(*inv, pfx + ".attn.proj_qkv.txt.weight", &t_w_qkv,
-                        error, &q8_scratch) ||
-          !LoadGgufBf16(*inv, pfx + ".attn.norm_q.txt.weight", &t_norm_q, error,
-                        &q8_scratch) ||
-          !LoadGgufBf16(*inv, pfx + ".attn.norm_k.txt.weight", &t_norm_k, error,
-                        &q8_scratch)) {
+    if (encoded_all) {
+      src_rgb.clear();
+      src_rgb.shrink_to_fit();
+    }
+
+    const int batch_end_f = chunks.empty()
+                                ? total_frames
+                                : (chunks.back().start_f + chunks.back().cur_t);
+    const int batch_prog_base =
+        20 + (60 * batch_start_f) / std::max(1, total_frames);
+    const int batch_prog_span = std::max(
+        1, (60 * (batch_end_f - batch_start_f)) / std::max(1, total_frames));
+
+    const auto t_dit0 = std::chrono::steady_clock::now();
+    for (int b = 0; b < cfg.num_layers; ++b) {
+      if (token && token->IsCancelled()) {
+        rocblas_destroy_handle(blas);
+        if (error)
+          *error = "cancelled";
+        return false;
+      }
+      if (progress) {
+        const int pct = batch_prog_base +
+                        (batch_prog_span * b) / std::max(1, cfg.num_layers);
+        progress("upscaling", pct, 100, progress_opaque);
+      }
+
+      const std::string pfx = "blocks." + std::to_string(b);
+      const bool is_all = inv->HasDitTensor(pfx + ".attn.proj_qkv.all.weight");
+      const std::string stream = is_all ? ".all" : ".vid";
+      const std::string mlp_pfx = pfx + ".mlp" + stream;
+      const bool has_gate = inv->HasDitTensor(mlp_pfx + ".proj_in_gate.weight");
+      const bool run_txt_mlp = (b + 1 < cfg.num_layers);
+
+      if (!LoadDitBf16(*inv, pfx + ".ada" + stream + ".attn_shift", &ada_as,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".ada" + stream + ".attn_scale", &ada_asc,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".ada" + stream + ".attn_gate", &ada_ag,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".ada" + stream + ".mlp_shift", &ada_ms,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".ada" + stream + ".mlp_scale", &ada_msc,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".ada" + stream + ".mlp_gate", &ada_mg,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".attn.proj_qkv" + stream + ".weight",
+                       &w_qkv, error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".attn.norm_q" + stream + ".weight", &norm_q,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".attn.norm_k" + stream + ".weight", &norm_k,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".attn.proj_out" + stream + ".weight",
+                       &w_out, error, &fp_scratch) ||
+          !LoadDitBf16(*inv, pfx + ".attn.proj_out" + stream + ".bias", &b_out,
+                       error, &fp_scratch) ||
+          !LoadDitBf16(*inv, mlp_pfx + ".proj_in.weight", &w_mup, error,
+                       &fp_scratch) ||
+          !LoadDitBf16(*inv, mlp_pfx + ".proj_out.weight", &w_mout, error,
+                       &fp_scratch)) {
         rocblas_destroy_handle(blas);
         return false;
       }
-      if (run_txt_mlp) {
-        const std::string t_mlp_pfx = pfx + ".mlp.txt";
-        if (!LoadGgufBf16(*inv, pfx + ".ada.txt.attn_gate", &t_ada_ag, error,
-                          &q8_scratch) ||
-            !LoadGgufBf16(*inv, pfx + ".ada.txt.mlp_shift", &t_ada_ms, error,
-                          &q8_scratch) ||
-            !LoadGgufBf16(*inv, pfx + ".ada.txt.mlp_scale", &t_ada_msc, error,
-                          &q8_scratch) ||
-            !LoadGgufBf16(*inv, pfx + ".ada.txt.mlp_gate", &t_ada_mg, error,
-                          &q8_scratch) ||
-            !LoadGgufBf16(*inv, pfx + ".attn.proj_out.txt.weight", &t_w_out,
-                          error, &q8_scratch) ||
-            !LoadGgufBf16(*inv, pfx + ".attn.proj_out.txt.bias", &t_b_out,
-                          error, &q8_scratch) ||
-            !LoadGgufBf16(*inv, t_mlp_pfx + ".proj_in.weight", &t_w_mup, error,
-                          &q8_scratch) ||
-            !LoadGgufBf16(*inv, t_mlp_pfx + ".proj_out.weight", &t_w_mout,
-                          error, &q8_scratch)) {
+      if (has_gate && !LoadDitBf16(*inv, mlp_pfx + ".proj_in_gate.weight",
+                                   &w_mgate, error, &fp_scratch)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      if (!has_gate) {
+        if (inv->HasDitTensor(mlp_pfx + ".proj_in.bias") &&
+            !LoadDitBf16(*inv, mlp_pfx + ".proj_in.bias", &b_mup, error,
+                         &fp_scratch)) {
           rocblas_destroy_handle(blas);
           return false;
         }
-        if (has_gate && !LoadGgufBf16(*inv, t_mlp_pfx + ".proj_in_gate.weight",
-                                      &t_w_mgate, error, &q8_scratch)) {
+        if (inv->HasDitTensor(mlp_pfx + ".proj_out.bias") &&
+            !LoadDitBf16(*inv, mlp_pfx + ".proj_out.bias", &b_mout, error,
+                         &fp_scratch)) {
           rocblas_destroy_handle(blas);
           return false;
         }
-        if (!has_gate) {
-          if (inv->gguf()->HasTensor(t_mlp_pfx + ".proj_in.bias") &&
-              !LoadGgufBf16(*inv, t_mlp_pfx + ".proj_in.bias", &t_b_mup, error,
-                            &q8_scratch)) {
+      }
+
+      if (!is_all) {
+        if (!LoadDitBf16(*inv, pfx + ".ada.txt.attn_shift", &t_ada_as, error,
+                         &fp_scratch) ||
+            !LoadDitBf16(*inv, pfx + ".ada.txt.attn_scale", &t_ada_asc, error,
+                         &fp_scratch) ||
+            !LoadDitBf16(*inv, pfx + ".attn.proj_qkv.txt.weight", &t_w_qkv,
+                         error, &fp_scratch) ||
+            !LoadDitBf16(*inv, pfx + ".attn.norm_q.txt.weight", &t_norm_q,
+                         error, &fp_scratch) ||
+            !LoadDitBf16(*inv, pfx + ".attn.norm_k.txt.weight", &t_norm_k,
+                         error, &fp_scratch)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
+        if (run_txt_mlp) {
+          const std::string t_mlp_pfx = pfx + ".mlp.txt";
+          if (!LoadDitBf16(*inv, pfx + ".ada.txt.attn_gate", &t_ada_ag, error,
+                           &fp_scratch) ||
+              !LoadDitBf16(*inv, pfx + ".ada.txt.mlp_shift", &t_ada_ms, error,
+                           &fp_scratch) ||
+              !LoadDitBf16(*inv, pfx + ".ada.txt.mlp_scale", &t_ada_msc, error,
+                           &fp_scratch) ||
+              !LoadDitBf16(*inv, pfx + ".ada.txt.mlp_gate", &t_ada_mg, error,
+                           &fp_scratch) ||
+              !LoadDitBf16(*inv, pfx + ".attn.proj_out.txt.weight", &t_w_out,
+                           error, &fp_scratch) ||
+              !LoadDitBf16(*inv, pfx + ".attn.proj_out.txt.bias", &t_b_out,
+                           error, &fp_scratch) ||
+              !LoadDitBf16(*inv, t_mlp_pfx + ".proj_in.weight", &t_w_mup, error,
+                           &fp_scratch) ||
+              !LoadDitBf16(*inv, t_mlp_pfx + ".proj_out.weight", &t_w_mout,
+                           error, &fp_scratch)) {
             rocblas_destroy_handle(blas);
             return false;
           }
-          if (inv->gguf()->HasTensor(t_mlp_pfx + ".proj_out.bias") &&
-              !LoadGgufBf16(*inv, t_mlp_pfx + ".proj_out.bias", &t_b_mout,
-                            error, &q8_scratch)) {
+          if (has_gate && !LoadDitBf16(*inv, t_mlp_pfx + ".proj_in_gate.weight",
+                                       &t_w_mgate, error, &fp_scratch)) {
             rocblas_destroy_handle(blas);
             return false;
+          }
+          if (!has_gate) {
+            if (inv->HasDitTensor(t_mlp_pfx + ".proj_in.bias") &&
+                !LoadDitBf16(*inv, t_mlp_pfx + ".proj_in.bias", &t_b_mup, error,
+                             &fp_scratch)) {
+              rocblas_destroy_handle(blas);
+              return false;
+            }
+            if (inv->HasDitTensor(t_mlp_pfx + ".proj_out.bias") &&
+                !LoadDitBf16(*inv, t_mlp_pfx + ".proj_out.bias", &t_b_mout,
+                             error, &fp_scratch)) {
+              rocblas_destroy_handle(blas);
+              return false;
+            }
           }
         }
       }
-    }
 
-    const HipBuf& ref_t_ada_as = is_all ? ada_as : t_ada_as;
-    const HipBuf& ref_t_ada_asc = is_all ? ada_asc : t_ada_asc;
-    const HipBuf& ref_t_ada_ag = is_all ? ada_ag : t_ada_ag;
-    const HipBuf& ref_t_ada_ms = is_all ? ada_ms : t_ada_ms;
-    const HipBuf& ref_t_ada_msc = is_all ? ada_msc : t_ada_msc;
-    const HipBuf& ref_t_ada_mg = is_all ? ada_mg : t_ada_mg;
-    const HipBuf& ref_t_w_qkv = is_all ? w_qkv : t_w_qkv;
-    const HipBuf& ref_t_norm_q = is_all ? norm_q : t_norm_q;
-    const HipBuf& ref_t_norm_k = is_all ? norm_k : t_norm_k;
-    const HipBuf& ref_t_w_out = is_all ? w_out : t_w_out;
-    const HipBuf& ref_t_b_out = is_all ? b_out : t_b_out;
-    const HipBuf& ref_t_w_mgate = is_all ? w_mgate : t_w_mgate;
-    const HipBuf& ref_t_w_mup = is_all ? w_mup : t_w_mup;
-    const HipBuf& ref_t_b_mup = is_all ? b_mup : t_b_mup;
-    const HipBuf& ref_t_w_mout = is_all ? w_mout : t_w_mout;
-    const HipBuf& ref_t_b_mout = is_all ? b_mout : t_b_mout;
+      const HipBuf& ref_t_ada_as = is_all ? ada_as : t_ada_as;
+      const HipBuf& ref_t_ada_asc = is_all ? ada_asc : t_ada_asc;
+      const HipBuf& ref_t_ada_ag = is_all ? ada_ag : t_ada_ag;
+      const HipBuf& ref_t_ada_ms = is_all ? ada_ms : t_ada_ms;
+      const HipBuf& ref_t_ada_msc = is_all ? ada_msc : t_ada_msc;
+      const HipBuf& ref_t_ada_mg = is_all ? ada_mg : t_ada_mg;
+      const HipBuf& ref_t_w_qkv = is_all ? w_qkv : t_w_qkv;
+      const HipBuf& ref_t_norm_q = is_all ? norm_q : t_norm_q;
+      const HipBuf& ref_t_norm_k = is_all ? norm_k : t_norm_k;
+      const HipBuf& ref_t_w_out = is_all ? w_out : t_w_out;
+      const HipBuf& ref_t_b_out = is_all ? b_out : t_b_out;
+      const HipBuf& ref_t_w_mgate = is_all ? w_mgate : t_w_mgate;
+      const HipBuf& ref_t_w_mup = is_all ? w_mup : t_w_mup;
+      const HipBuf& ref_t_b_mup = is_all ? b_mup : t_b_mup;
+      const HipBuf& ref_t_w_mout = is_all ? w_mout : t_w_mout;
+      const HipBuf& ref_t_b_mout = is_all ? b_mout : t_b_mout;
 
-    const float alpha1 = 1.0f;
-    const float beta0 = 0.0f;
-    for (auto& cs : chunks) {
-      const int n_vid = cs.n_vid;
-      if (!x_norm.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
-          !qkv.Alloc(static_cast<std::size_t>(n_vid) * 3 * dim, error) ||
-          !attn_ctx.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
-          !attn_out.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
-          !txt_norm.Alloc(static_cast<std::size_t>(txt_len) * dim, error) ||
-          !txt_qkv.Alloc(static_cast<std::size_t>(txt_len) * 3 * dim, error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
+      const float alpha1 = 1.0f;
+      const float beta0 = 0.0f;
+      for (auto& cs : chunks) {
+        const int n_vid = cs.n_vid;
+        if (!x_norm.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
+            !qkv.Alloc(static_cast<std::size_t>(n_vid) * 3 * dim, error) ||
+            !attn_ctx.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
+            !attn_out.Alloc(static_cast<std::size_t>(n_vid) * dim, error) ||
+            !txt_norm.Alloc(static_cast<std::size_t>(txt_len) * dim, error) ||
+            !txt_qkv.Alloc(static_cast<std::size_t>(txt_len) * 3 * dim,
+                           error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
 
-      // 1. Text attention prep (AdaLN -> QKV -> QK RMSNorm -> optional mmRoPE)
-      hipLaunchKernelGGL(AdaLayerNormKernel, dim3(txt_len), dim3(256), 0, 0,
-                         cs.d_txt.ptr, nullptr, ref_t_ada_as.ptr,
-                         ref_t_ada_asc.ptr, d_ada_base.ptr, 0, txt_norm.ptr,
-                         txt_len, dim);
-      if (!CheckRocblas(
-              rocblas_gemm_ex(blas, rocblas_operation_transpose,
-                              rocblas_operation_none, 3 * dim, txt_len, dim,
-                              &alpha1, ref_t_w_qkv.ptr, rocblas_datatype_bf16_r,
-                              dim, txt_norm.ptr, rocblas_datatype_bf16_r, dim,
-                              &beta0, txt_qkv.ptr, rocblas_datatype_bf16_r,
-                              3 * dim, txt_qkv.ptr, rocblas_datatype_bf16_r,
-                              3 * dim, rocblas_datatype_f32_r,
-                              rocblas_gemm_algo_standard, 0, 0),
-              "txt qkv gemm", error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(txt_len, num_heads),
-                         dim3(128), 0, 0, txt_qkv.ptr, ref_t_norm_q.ptr,
-                         txt_len, dim, 0, head_dim);
-      hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(txt_len, num_heads),
-                         dim3(128), 0, 0, txt_qkv.ptr, ref_t_norm_k.ptr,
-                         txt_len, dim, dim, head_dim);
-      if (is_mm_rope) {
-        hipLaunchKernelGGL(ApplyTxtRopeHeadsKernel, dim3(txt_len, num_heads),
-                           dim3(64), 0, 0, txt_qkv.ptr, txt_len, dim, 0,
-                           head_dim, d_rope_freqs.ptr, n_freqs);
-        hipLaunchKernelGGL(ApplyTxtRopeHeadsKernel, dim3(txt_len, num_heads),
-                           dim3(64), 0, 0, txt_qkv.ptr, txt_len, dim, dim,
-                           head_dim, d_rope_freqs.ptr, n_freqs);
-      }
+        // 1. Text attention prep (AdaLN -> QKV -> QK RMSNorm -> optional
+        // mmRoPE)
+        hipLaunchKernelGGL(AdaLayerNormKernel, dim3(txt_len), dim3(256), 0, 0,
+                           cs.d_txt.ptr, nullptr, ref_t_ada_as.ptr,
+                           ref_t_ada_asc.ptr, d_ada_base.ptr, 0, txt_norm.ptr,
+                           txt_len, dim);
+        if (!CheckRocblas(
+                rocblas_gemm_ex(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    3 * dim, txt_len, dim, &alpha1, ref_t_w_qkv.ptr,
+                    rocblas_datatype_bf16_r, dim, txt_norm.ptr,
+                    rocblas_datatype_bf16_r, dim, &beta0, txt_qkv.ptr,
+                    rocblas_datatype_bf16_r, 3 * dim, txt_qkv.ptr,
+                    rocblas_datatype_bf16_r, 3 * dim, rocblas_datatype_f32_r,
+                    rocblas_gemm_algo_standard, 0, 0),
+                "txt qkv gemm", error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
+        hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(txt_len, num_heads),
+                           dim3(128), 0, 0, txt_qkv.ptr, ref_t_norm_q.ptr,
+                           txt_len, dim, 0, head_dim);
+        hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(txt_len, num_heads),
+                           dim3(128), 0, 0, txt_qkv.ptr, ref_t_norm_k.ptr,
+                           txt_len, dim, dim, head_dim);
+        if (is_mm_rope) {
+          hipLaunchKernelGGL(ApplyTxtRopeHeadsKernel, dim3(txt_len, num_heads),
+                             dim3(64), 0, 0, txt_qkv.ptr, txt_len, dim, 0,
+                             head_dim, d_rope_freqs.ptr, n_freqs);
+          hipLaunchKernelGGL(ApplyTxtRopeHeadsKernel, dim3(txt_len, num_heads),
+                             dim3(64), 0, 0, txt_qkv.ptr, txt_len, dim, dim,
+                             head_dim, d_rope_freqs.ptr, n_freqs);
+        }
 
-      // 2. Video attention prep (AdaLN -> QKV -> QK RMSNorm)
-      hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, nullptr, ada_as.ptr, ada_asc.ptr,
-                         d_ada_base.ptr, 0, x_norm.ptr, n_vid, dim);
-      if (!CheckRocblas(
-              rocblas_gemm_ex(blas, rocblas_operation_transpose,
-                              rocblas_operation_none, 3 * dim, n_vid, dim,
-                              &alpha1, w_qkv.ptr, rocblas_datatype_bf16_r, dim,
-                              x_norm.ptr, rocblas_datatype_bf16_r, dim, &beta0,
-                              qkv.ptr, rocblas_datatype_bf16_r, 3 * dim,
-                              qkv.ptr, rocblas_datatype_bf16_r, 3 * dim,
-                              rocblas_datatype_f32_r,
-                              rocblas_gemm_algo_standard, 0, 0),
-              "qkv gemm", error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(n_vid, num_heads), dim3(128),
-                         0, 0, qkv.ptr, norm_q.ptr, n_vid, dim, 0, head_dim);
-      hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(n_vid, num_heads), dim3(128),
-                         0, 0, qkv.ptr, norm_k.ptr, n_vid, dim, dim, head_dim);
+        // 2. Video attention prep (AdaLN -> QKV -> QK RMSNorm)
+        hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
+                           cs.d_vid.ptr, nullptr, ada_as.ptr, ada_asc.ptr,
+                           d_ada_base.ptr, 0, x_norm.ptr, n_vid, dim);
+        if (!CheckRocblas(
+                rocblas_gemm_ex(blas, rocblas_operation_transpose,
+                                rocblas_operation_none, 3 * dim, n_vid, dim,
+                                &alpha1, w_qkv.ptr, rocblas_datatype_bf16_r,
+                                dim, x_norm.ptr, rocblas_datatype_bf16_r, dim,
+                                &beta0, qkv.ptr, rocblas_datatype_bf16_r,
+                                3 * dim, qkv.ptr, rocblas_datatype_bf16_r,
+                                3 * dim, rocblas_datatype_f32_r,
+                                rocblas_gemm_algo_standard, 0, 0),
+                "qkv gemm", error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
+        hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(n_vid, num_heads),
+                           dim3(128), 0, 0, qkv.ptr, norm_q.ptr, n_vid, dim, 0,
+                           head_dim);
+        hipLaunchKernelGGL(RmsNormHeadsKernel, dim3(n_vid, num_heads),
+                           dim3(128), 0, 0, qkv.ptr, norm_k.ptr, n_vid, dim,
+                           dim, head_dim);
 
-      // 3. Alternating 3D Swin window / shifted-window joint [vid, txt]
-      // attention
-      const SwinPlan& plan = (b % 2 == 0) ? cs.swin_even : cs.swin_odd;
-      if (!RunSwinAttention(blas, qkv, txt_qkv, txt_len, plan, &attn_ctx,
-                            &txt_attn_ctx, &txt_attn_acc, &win_qkv, &win_out,
-                            &s_f32, &p_buf, dim, num_heads, head_dim,
-                            d_rope_freqs.ptr, n_freqs, is_mm_rope, error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
+        // 3. Alternating 3D Swin window / shifted-window joint [vid, txt]
+        // attention
+        const SwinPlan& plan = (b % 2 == 0) ? cs.swin_even : cs.swin_odd;
+        if (!RunSwinAttention(blas, qkv, txt_qkv, txt_len, plan, &attn_ctx,
+                              &txt_attn_ctx, &txt_attn_acc, &win_qkv, &win_out,
+                              &s_f32, &p_buf, dim, num_heads, head_dim,
+                              d_rope_freqs.ptr, n_freqs, is_mm_rope, error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
 
-      // 4. Video proj_out + residual + MLP
-      if (!CheckRocblas(
-              rocblas_gemm_ex(
-                  blas, rocblas_operation_transpose, rocblas_operation_none,
-                  dim, n_vid, dim, &alpha1, w_out.ptr, rocblas_datatype_bf16_r,
-                  dim, attn_ctx.ptr, rocblas_datatype_bf16_r, dim, &beta0,
-                  attn_out.ptr, rocblas_datatype_bf16_r, dim, attn_out.ptr,
-                  rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
-                  rocblas_gemm_algo_standard, 0, 0),
-              "attn_out gemm", error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      hipLaunchKernelGGL(AddBiasRowKernel,
-                         dim3(static_cast<int>((attn_out.elems + 255) / 256)),
-                         dim3(256), 0, 0, attn_out.ptr, b_out.ptr, n_vid, dim);
-      hipLaunchKernelGGL(GatedResidualKernel,
-                         dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
-                         dim3(256), 0, 0, cs.d_vid.ptr, attn_out.ptr,
-                         ada_ag.ptr, d_ada_base.ptr, 0, n_vid, dim);
+        // 4. Video proj_out + residual + MLP
+        if (!CheckRocblas(
+                rocblas_gemm_ex(blas, rocblas_operation_transpose,
+                                rocblas_operation_none, dim, n_vid, dim,
+                                &alpha1, w_out.ptr, rocblas_datatype_bf16_r,
+                                dim, attn_ctx.ptr, rocblas_datatype_bf16_r, dim,
+                                &beta0, attn_out.ptr, rocblas_datatype_bf16_r,
+                                dim, attn_out.ptr, rocblas_datatype_bf16_r, dim,
+                                rocblas_datatype_f32_r,
+                                rocblas_gemm_algo_standard, 0, 0),
+                "attn_out gemm", error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
+        hipLaunchKernelGGL(AddBiasRowKernel,
+                           dim3(static_cast<int>((attn_out.elems + 255) / 256)),
+                           dim3(256), 0, 0, attn_out.ptr, b_out.ptr, n_vid,
+                           dim);
+        hipLaunchKernelGGL(GatedResidualKernel,
+                           dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
+                           dim3(256), 0, 0, cs.d_vid.ptr, attn_out.ptr,
+                           ada_ag.ptr, d_ada_base.ptr, 0, n_vid, dim);
 
-      hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, nullptr, ada_ms.ptr, ada_msc.ptr,
-                         d_ada_base.ptr, 1, x_norm.ptr, n_vid, dim);
-      if (!m_up.Alloc(static_cast<std::size_t>(n_vid) * mlp_dim, error) ||
-          !m_out.Alloc(static_cast<std::size_t>(n_vid) * dim, error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      if (!CheckRocblas(
-              rocblas_gemm_ex(blas, rocblas_operation_transpose,
-                              rocblas_operation_none, mlp_dim, n_vid, dim,
-                              &alpha1, w_mup.ptr, rocblas_datatype_bf16_r, dim,
-                              x_norm.ptr, rocblas_datatype_bf16_r, dim, &beta0,
-                              m_up.ptr, rocblas_datatype_bf16_r, mlp_dim,
-                              m_up.ptr, rocblas_datatype_bf16_r, mlp_dim,
-                              rocblas_datatype_f32_r,
-                              rocblas_gemm_algo_standard, 0, 0),
-              "mlp_up gemm", error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      if (has_gate) {
-        if (!m_gate.Alloc(static_cast<std::size_t>(n_vid) * mlp_dim, error)) {
+        hipLaunchKernelGGL(AdaLayerNormKernel, dim3(n_vid), dim3(256), 0, 0,
+                           cs.d_vid.ptr, nullptr, ada_ms.ptr, ada_msc.ptr,
+                           d_ada_base.ptr, 1, x_norm.ptr, n_vid, dim);
+        if (!m_up.Alloc(static_cast<std::size_t>(n_vid) * mlp_dim, error) ||
+            !m_out.Alloc(static_cast<std::size_t>(n_vid) * dim, error)) {
           rocblas_destroy_handle(blas);
           return false;
         }
         if (!CheckRocblas(
                 rocblas_gemm_ex(blas, rocblas_operation_transpose,
                                 rocblas_operation_none, mlp_dim, n_vid, dim,
-                                &alpha1, w_mgate.ptr, rocblas_datatype_bf16_r,
+                                &alpha1, w_mup.ptr, rocblas_datatype_bf16_r,
                                 dim, x_norm.ptr, rocblas_datatype_bf16_r, dim,
-                                &beta0, m_gate.ptr, rocblas_datatype_bf16_r,
-                                mlp_dim, m_gate.ptr, rocblas_datatype_bf16_r,
+                                &beta0, m_up.ptr, rocblas_datatype_bf16_r,
+                                mlp_dim, m_up.ptr, rocblas_datatype_bf16_r,
                                 mlp_dim, rocblas_datatype_f32_r,
                                 rocblas_gemm_algo_standard, 0, 0),
-                "mlp_gate gemm", error)) {
-          rocblas_destroy_handle(blas);
-          return false;
-        }
-        hipLaunchKernelGGL(SwiGluMulKernel,
-                           dim3(static_cast<int>((m_up.elems + 255) / 256)),
-                           dim3(256), 0, 0, m_gate.ptr, m_up.ptr, m_up.elems);
-      } else {
-        if (b_mup.ptr) {
-          hipLaunchKernelGGL(AddBiasRowKernel,
-                             dim3(static_cast<int>((m_up.elems + 255) / 256)),
-                             dim3(256), 0, 0, m_up.ptr, b_mup.ptr, n_vid,
-                             mlp_dim);
-        }
-        hipLaunchKernelGGL(GeluInPlaceKernel,
-                           dim3(static_cast<int>((m_up.elems + 255) / 256)),
-                           dim3(256), 0, 0, m_up.ptr, m_up.elems);
-      }
-      if (!CheckRocblas(
-              rocblas_gemm_ex(
-                  blas, rocblas_operation_transpose, rocblas_operation_none,
-                  dim, n_vid, mlp_dim, &alpha1, w_mout.ptr,
-                  rocblas_datatype_bf16_r, mlp_dim, m_up.ptr,
-                  rocblas_datatype_bf16_r, mlp_dim, &beta0, m_out.ptr,
-                  rocblas_datatype_bf16_r, dim, m_out.ptr,
-                  rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
-                  rocblas_gemm_algo_standard, 0, 0),
-              "mlp_out gemm", error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      if (!has_gate && b_mout.ptr) {
-        hipLaunchKernelGGL(AddBiasRowKernel,
-                           dim3(static_cast<int>((m_out.elems + 255) / 256)),
-                           dim3(256), 0, 0, m_out.ptr, b_mout.ptr, n_vid, dim);
-      }
-      hipLaunchKernelGGL(GatedResidualKernel,
-                         dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
-                         dim3(256), 0, 0, cs.d_vid.ptr, m_out.ptr, ada_mg.ptr,
-                         d_ada_base.ptr, 1, n_vid, dim);
-
-      // 5. Text proj_out + residual + MLP (when next layer exists)
-      if (run_txt_mlp) {
-        if (!txt_attn_out.Alloc(static_cast<std::size_t>(txt_len) * dim,
-                                error) ||
-            !txt_m_up.Alloc(static_cast<std::size_t>(txt_len) * mlp_dim,
-                            error) ||
-            !txt_m_out.Alloc(static_cast<std::size_t>(txt_len) * dim, error)) {
-          rocblas_destroy_handle(blas);
-          return false;
-        }
-        if (!CheckRocblas(
-                rocblas_gemm_ex(
-                    blas, rocblas_operation_transpose, rocblas_operation_none,
-                    dim, txt_len, dim, &alpha1, ref_t_w_out.ptr,
-                    rocblas_datatype_bf16_r, dim, txt_attn_ctx.ptr,
-                    rocblas_datatype_bf16_r, dim, &beta0, txt_attn_out.ptr,
-                    rocblas_datatype_bf16_r, dim, txt_attn_out.ptr,
-                    rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
-                    rocblas_gemm_algo_standard, 0, 0),
-                "txt attn_out gemm", error)) {
-          rocblas_destroy_handle(blas);
-          return false;
-        }
-        hipLaunchKernelGGL(
-            AddBiasRowKernel,
-            dim3(static_cast<int>((txt_attn_out.elems + 255) / 256)), dim3(256),
-            0, 0, txt_attn_out.ptr, ref_t_b_out.ptr, txt_len, dim);
-        hipLaunchKernelGGL(GatedResidualKernel,
-                           dim3(static_cast<int>((cs.d_txt.elems + 255) / 256)),
-                           dim3(256), 0, 0, cs.d_txt.ptr, txt_attn_out.ptr,
-                           ref_t_ada_ag.ptr, d_ada_base.ptr, 0, txt_len, dim);
-
-        hipLaunchKernelGGL(AdaLayerNormKernel, dim3(txt_len), dim3(256), 0, 0,
-                           cs.d_txt.ptr, nullptr, ref_t_ada_ms.ptr,
-                           ref_t_ada_msc.ptr, d_ada_base.ptr, 1, txt_norm.ptr,
-                           txt_len, dim);
-        if (!CheckRocblas(
-                rocblas_gemm_ex(
-                    blas, rocblas_operation_transpose, rocblas_operation_none,
-                    mlp_dim, txt_len, dim, &alpha1, ref_t_w_mup.ptr,
-                    rocblas_datatype_bf16_r, dim, txt_norm.ptr,
-                    rocblas_datatype_bf16_r, dim, &beta0, txt_m_up.ptr,
-                    rocblas_datatype_bf16_r, mlp_dim, txt_m_up.ptr,
-                    rocblas_datatype_bf16_r, mlp_dim, rocblas_datatype_f32_r,
-                    rocblas_gemm_algo_standard, 0, 0),
-                "txt mlp_up gemm", error)) {
+                "mlp_up gemm", error)) {
           rocblas_destroy_handle(blas);
           return false;
         }
         if (has_gate) {
-          if (!txt_m_gate.Alloc(static_cast<std::size_t>(txt_len) * mlp_dim,
-                                error)) {
+          if (!m_gate.Alloc(static_cast<std::size_t>(n_vid) * mlp_dim, error)) {
+            rocblas_destroy_handle(blas);
+            return false;
+          }
+          if (!CheckRocblas(
+                  rocblas_gemm_ex(blas, rocblas_operation_transpose,
+                                  rocblas_operation_none, mlp_dim, n_vid, dim,
+                                  &alpha1, w_mgate.ptr, rocblas_datatype_bf16_r,
+                                  dim, x_norm.ptr, rocblas_datatype_bf16_r, dim,
+                                  &beta0, m_gate.ptr, rocblas_datatype_bf16_r,
+                                  mlp_dim, m_gate.ptr, rocblas_datatype_bf16_r,
+                                  mlp_dim, rocblas_datatype_f32_r,
+                                  rocblas_gemm_algo_standard, 0, 0),
+                  "mlp_gate gemm", error)) {
+            rocblas_destroy_handle(blas);
+            return false;
+          }
+          hipLaunchKernelGGL(SwiGluMulKernel,
+                             dim3(static_cast<int>((m_up.elems + 255) / 256)),
+                             dim3(256), 0, 0, m_gate.ptr, m_up.ptr, m_up.elems);
+        } else {
+          if (b_mup.ptr) {
+            hipLaunchKernelGGL(AddBiasRowKernel,
+                               dim3(static_cast<int>((m_up.elems + 255) / 256)),
+                               dim3(256), 0, 0, m_up.ptr, b_mup.ptr, n_vid,
+                               mlp_dim);
+          }
+          hipLaunchKernelGGL(GeluInPlaceKernel,
+                             dim3(static_cast<int>((m_up.elems + 255) / 256)),
+                             dim3(256), 0, 0, m_up.ptr, m_up.elems);
+        }
+        if (!CheckRocblas(
+                rocblas_gemm_ex(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    dim, n_vid, mlp_dim, &alpha1, w_mout.ptr,
+                    rocblas_datatype_bf16_r, mlp_dim, m_up.ptr,
+                    rocblas_datatype_bf16_r, mlp_dim, &beta0, m_out.ptr,
+                    rocblas_datatype_bf16_r, dim, m_out.ptr,
+                    rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
+                    rocblas_gemm_algo_standard, 0, 0),
+                "mlp_out gemm", error)) {
+          rocblas_destroy_handle(blas);
+          return false;
+        }
+        if (!has_gate && b_mout.ptr) {
+          hipLaunchKernelGGL(AddBiasRowKernel,
+                             dim3(static_cast<int>((m_out.elems + 255) / 256)),
+                             dim3(256), 0, 0, m_out.ptr, b_mout.ptr, n_vid,
+                             dim);
+        }
+        hipLaunchKernelGGL(GatedResidualKernel,
+                           dim3(static_cast<int>((cs.d_vid.elems + 255) / 256)),
+                           dim3(256), 0, 0, cs.d_vid.ptr, m_out.ptr, ada_mg.ptr,
+                           d_ada_base.ptr, 1, n_vid, dim);
+
+        // 5. Text proj_out + residual + MLP (when next layer exists)
+        if (run_txt_mlp) {
+          if (!txt_attn_out.Alloc(static_cast<std::size_t>(txt_len) * dim,
+                                  error) ||
+              !txt_m_up.Alloc(static_cast<std::size_t>(txt_len) * mlp_dim,
+                              error) ||
+              !txt_m_out.Alloc(static_cast<std::size_t>(txt_len) * dim,
+                               error)) {
             rocblas_destroy_handle(blas);
             return false;
           }
           if (!CheckRocblas(
                   rocblas_gemm_ex(
                       blas, rocblas_operation_transpose, rocblas_operation_none,
-                      mlp_dim, txt_len, dim, &alpha1, ref_t_w_mgate.ptr,
-                      rocblas_datatype_bf16_r, dim, txt_norm.ptr,
-                      rocblas_datatype_bf16_r, dim, &beta0, txt_m_gate.ptr,
-                      rocblas_datatype_bf16_r, mlp_dim, txt_m_gate.ptr,
-                      rocblas_datatype_bf16_r, mlp_dim, rocblas_datatype_f32_r,
+                      dim, txt_len, dim, &alpha1, ref_t_w_out.ptr,
+                      rocblas_datatype_bf16_r, dim, txt_attn_ctx.ptr,
+                      rocblas_datatype_bf16_r, dim, &beta0, txt_attn_out.ptr,
+                      rocblas_datatype_bf16_r, dim, txt_attn_out.ptr,
+                      rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
                       rocblas_gemm_algo_standard, 0, 0),
-                  "txt mlp_gate gemm", error)) {
+                  "txt attn_out gemm", error)) {
             rocblas_destroy_handle(blas);
             return false;
           }
           hipLaunchKernelGGL(
-              SwiGluMulKernel,
-              dim3(static_cast<int>((txt_m_up.elems + 255) / 256)), dim3(256),
-              0, 0, txt_m_gate.ptr, txt_m_up.ptr, txt_m_up.elems);
-        } else {
-          if (ref_t_b_mup.ptr) {
+              AddBiasRowKernel,
+              dim3(static_cast<int>((txt_attn_out.elems + 255) / 256)),
+              dim3(256), 0, 0, txt_attn_out.ptr, ref_t_b_out.ptr, txt_len, dim);
+          hipLaunchKernelGGL(
+              GatedResidualKernel,
+              dim3(static_cast<int>((cs.d_txt.elems + 255) / 256)), dim3(256),
+              0, 0, cs.d_txt.ptr, txt_attn_out.ptr, ref_t_ada_ag.ptr,
+              d_ada_base.ptr, 0, txt_len, dim);
+
+          hipLaunchKernelGGL(AdaLayerNormKernel, dim3(txt_len), dim3(256), 0, 0,
+                             cs.d_txt.ptr, nullptr, ref_t_ada_ms.ptr,
+                             ref_t_ada_msc.ptr, d_ada_base.ptr, 1, txt_norm.ptr,
+                             txt_len, dim);
+          if (!CheckRocblas(
+                  rocblas_gemm_ex(
+                      blas, rocblas_operation_transpose, rocblas_operation_none,
+                      mlp_dim, txt_len, dim, &alpha1, ref_t_w_mup.ptr,
+                      rocblas_datatype_bf16_r, dim, txt_norm.ptr,
+                      rocblas_datatype_bf16_r, dim, &beta0, txt_m_up.ptr,
+                      rocblas_datatype_bf16_r, mlp_dim, txt_m_up.ptr,
+                      rocblas_datatype_bf16_r, mlp_dim, rocblas_datatype_f32_r,
+                      rocblas_gemm_algo_standard, 0, 0),
+                  "txt mlp_up gemm", error)) {
+            rocblas_destroy_handle(blas);
+            return false;
+          }
+          if (has_gate) {
+            if (!txt_m_gate.Alloc(static_cast<std::size_t>(txt_len) * mlp_dim,
+                                  error)) {
+              rocblas_destroy_handle(blas);
+              return false;
+            }
+            if (!CheckRocblas(
+                    rocblas_gemm_ex(
+                        blas, rocblas_operation_transpose,
+                        rocblas_operation_none, mlp_dim, txt_len, dim, &alpha1,
+                        ref_t_w_mgate.ptr, rocblas_datatype_bf16_r, dim,
+                        txt_norm.ptr, rocblas_datatype_bf16_r, dim, &beta0,
+                        txt_m_gate.ptr, rocblas_datatype_bf16_r, mlp_dim,
+                        txt_m_gate.ptr, rocblas_datatype_bf16_r, mlp_dim,
+                        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0,
+                        0),
+                    "txt mlp_gate gemm", error)) {
+              rocblas_destroy_handle(blas);
+              return false;
+            }
+            hipLaunchKernelGGL(
+                SwiGluMulKernel,
+                dim3(static_cast<int>((txt_m_up.elems + 255) / 256)), dim3(256),
+                0, 0, txt_m_gate.ptr, txt_m_up.ptr, txt_m_up.elems);
+          } else {
+            if (ref_t_b_mup.ptr) {
+              hipLaunchKernelGGL(
+                  AddBiasRowKernel,
+                  dim3(static_cast<int>((txt_m_up.elems + 255) / 256)),
+                  dim3(256), 0, 0, txt_m_up.ptr, ref_t_b_mup.ptr, txt_len,
+                  mlp_dim);
+            }
+            hipLaunchKernelGGL(
+                GeluInPlaceKernel,
+                dim3(static_cast<int>((txt_m_up.elems + 255) / 256)), dim3(256),
+                0, 0, txt_m_up.ptr, txt_m_up.elems);
+          }
+          if (!CheckRocblas(
+                  rocblas_gemm_ex(
+                      blas, rocblas_operation_transpose, rocblas_operation_none,
+                      dim, txt_len, mlp_dim, &alpha1, ref_t_w_mout.ptr,
+                      rocblas_datatype_bf16_r, mlp_dim, txt_m_up.ptr,
+                      rocblas_datatype_bf16_r, mlp_dim, &beta0, txt_m_out.ptr,
+                      rocblas_datatype_bf16_r, dim, txt_m_out.ptr,
+                      rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
+                      rocblas_gemm_algo_standard, 0, 0),
+                  "txt mlp_out gemm", error)) {
+            rocblas_destroy_handle(blas);
+            return false;
+          }
+          if (!has_gate && ref_t_b_mout.ptr) {
             hipLaunchKernelGGL(
                 AddBiasRowKernel,
-                dim3(static_cast<int>((txt_m_up.elems + 255) / 256)), dim3(256),
-                0, 0, txt_m_up.ptr, ref_t_b_mup.ptr, txt_len, mlp_dim);
+                dim3(static_cast<int>((txt_m_out.elems + 255) / 256)),
+                dim3(256), 0, 0, txt_m_out.ptr, ref_t_b_mout.ptr, txt_len, dim);
           }
           hipLaunchKernelGGL(
-              GeluInPlaceKernel,
-              dim3(static_cast<int>((txt_m_up.elems + 255) / 256)), dim3(256),
-              0, 0, txt_m_up.ptr, txt_m_up.elems);
+              GatedResidualKernel,
+              dim3(static_cast<int>((cs.d_txt.elems + 255) / 256)), dim3(256),
+              0, 0, cs.d_txt.ptr, txt_m_out.ptr, ref_t_ada_mg.ptr,
+              d_ada_base.ptr, 1, txt_len, dim);
         }
-        if (!CheckRocblas(
-                rocblas_gemm_ex(
-                    blas, rocblas_operation_transpose, rocblas_operation_none,
-                    dim, txt_len, mlp_dim, &alpha1, ref_t_w_mout.ptr,
-                    rocblas_datatype_bf16_r, mlp_dim, txt_m_up.ptr,
-                    rocblas_datatype_bf16_r, mlp_dim, &beta0, txt_m_out.ptr,
-                    rocblas_datatype_bf16_r, dim, txt_m_out.ptr,
-                    rocblas_datatype_bf16_r, dim, rocblas_datatype_f32_r,
-                    rocblas_gemm_algo_standard, 0, 0),
-                "txt mlp_out gemm", error)) {
+      }
+    }
+
+    (void)hipDeviceSynchronize();
+    denoiser_ms += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t_dit0)
+                       .count();
+
+    x_norm.Reset();
+    qkv.Reset();
+    attn_ctx.Reset();
+    attn_out.Reset();
+    m_up.Reset();
+    m_out.Reset();
+    m_gate.Reset();
+    win_qkv.Reset();
+    win_out.Reset();
+    p_buf.Reset();
+    s_f32.Reset();
+
+    // Output projection + 1-step Euler + VAE decode + cosine temporal blend.
+    for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+      if (progress) {
+        const int pct =
+            80 + static_cast<int>((12 * ci) /
+                                  std::max<std::size_t>(1, chunks.size()));
+        progress("vae_decode", pct, 100, progress_opaque);
+      }
+      auto& cs = chunks[ci];
+      HipBuf x_out_norm, v_tokens, z_denoised;
+      const HipBuf* out_proj_in = &cs.d_vid;
+      if (has_out_ada) {
+        if (!x_out_norm.Alloc(static_cast<std::size_t>(cs.n_vid) * dim,
+                              error)) {
           rocblas_destroy_handle(blas);
           return false;
         }
-        if (!has_gate && ref_t_b_mout.ptr) {
-          hipLaunchKernelGGL(
-              AddBiasRowKernel,
-              dim3(static_cast<int>((txt_m_out.elems + 255) / 256)), dim3(256),
-              0, 0, txt_m_out.ptr, ref_t_b_mout.ptr, txt_len, dim);
+        hipLaunchKernelGGL(AdaLayerNormKernel, dim3(cs.n_vid), dim3(256), 0, 0,
+                           cs.d_vid.ptr, out_norm_w.ptr, out_shift.ptr,
+                           out_scale.ptr, d_ada_base.ptr, 0, x_out_norm.ptr,
+                           cs.n_vid, dim);
+        out_proj_in = &x_out_norm;
+      }
+      if (!LinearDit(*inv, blas, "vid_out.proj.weight", "vid_out.proj.bias",
+                     *out_proj_in, cs.n_vid, dim, 64, &v_tokens, error) ||
+          !z_denoised.Alloc(cs.d_noise.elems, error)) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      hipLaunchKernelGGL(UnpatchifyAndEulerKernel,
+                         dim3(static_cast<int>((z_denoised.elems + 255) / 256)),
+                         dim3(256), 0, 0, v_tokens.ptr, cs.d_noise.ptr,
+                         z_denoised.ptr, cs.t_lat, cs.h_lat, cs.w_lat);
+
+      std::vector<std::uint8_t> chunk_out_rgb;
+      const auto t_vd0 = std::chrono::steady_clock::now();
+      if (!VaeDecodeVideoHip(*inv, blas, z_denoised.ptr, cs.t_lat, cs.h_lat,
+                             cs.w_lat, cs.cur_t, target_h, target_w,
+                             &chunk_out_rgb, error, vae_cache.get())) {
+        rocblas_destroy_handle(blas);
+        return false;
+      }
+      (void)hipDeviceSynchronize();
+      vae_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_vd0)
+                    .count();
+
+      constexpr float kPi = 3.14159265358979323846f;
+      for (int k = 0; k < cs.overlap_prev; ++k) {
+        const float w_new =
+            0.5f - 0.5f * std::cos(kPi * static_cast<float>(k + 1) /
+                                   static_cast<float>(cs.overlap_prev + 1));
+        const float w_old = 1.0f - w_new;
+        std::uint8_t* dst =
+            out_rgb.data() +
+            static_cast<std::size_t>(cs.start_f + k) * frame_bytes;
+        const std::uint8_t* src =
+            chunk_out_rgb.data() + static_cast<std::size_t>(k) * frame_bytes;
+        for (std::size_t j = 0; j < frame_bytes; ++j) {
+          const float v = w_old * static_cast<float>(dst[j]) +
+                          w_new * static_cast<float>(src[j]);
+          dst[j] = static_cast<std::uint8_t>(
+              std::clamp(static_cast<int>(std::lround(v)), 0, 255));
         }
-        hipLaunchKernelGGL(GatedResidualKernel,
-                           dim3(static_cast<int>((cs.d_txt.elems + 255) / 256)),
-                           dim3(256), 0, 0, cs.d_txt.ptr, txt_m_out.ptr,
-                           ref_t_ada_mg.ptr, d_ada_base.ptr, 1, txt_len, dim);
       }
-    }
-  }
-
-  (void)hipDeviceSynchronize();
-  denoiser_ms += std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - t_dit0)
-                     .count();
-
-  // Output projection + 1-step Euler + VAE decode for each chunk.
-  std::vector<std::uint8_t> out_rgb;
-  out_rgb.reserve(static_cast<std::size_t>(total_frames) * frame_bytes);
-  const bool has_out_ada = inv->gguf()->HasTensor("vid_out_ada.out_scale") &&
-                           inv->gguf()->HasTensor("vid_out_ada.out_shift");
-  HipBuf out_scale, out_shift, out_norm_w;
-  if (has_out_ada) {
-    if (!LoadGgufBf16(*inv, "vid_out_ada.out_scale", &out_scale, error) ||
-        !LoadGgufBf16(*inv, "vid_out_ada.out_shift", &out_shift, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    if (inv->gguf()->HasTensor("vid_out_norm.weight")) {
-      if (!LoadGgufBf16(*inv, "vid_out_norm.weight", &out_norm_w, error)) {
-        rocblas_destroy_handle(blas);
-        return false;
+      const std::size_t skip_bytes =
+          static_cast<std::size_t>(cs.overlap_prev) * frame_bytes;
+      if (skip_bytes < chunk_out_rgb.size()) {
+        out_rgb.insert(out_rgb.end(), chunk_out_rgb.begin() + skip_bytes,
+                       chunk_out_rgb.end());
       }
+      cs.d_vid.Reset();
+      cs.d_noise.Reset();
+      cs.d_txt.Reset();
+      cs.swin_even.Reset();
+      cs.swin_odd.Reset();
     }
-  }
-
-  for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
-    if (progress) {
-      const int pct = 80 + static_cast<int>((12 * ci) / std::max<std::size_t>(
-                                                            1, chunks.size()));
-      progress("vae_decode", pct, 100, progress_opaque);
-    }
-    auto& cs = chunks[ci];
-    HipBuf x_out_norm, v_tokens, z_denoised;
-    const HipBuf* out_proj_in = &cs.d_vid;
-    if (has_out_ada) {
-      if (!x_out_norm.Alloc(static_cast<std::size_t>(cs.n_vid) * dim, error)) {
-        rocblas_destroy_handle(blas);
-        return false;
-      }
-      hipLaunchKernelGGL(AdaLayerNormKernel, dim3(cs.n_vid), dim3(256), 0, 0,
-                         cs.d_vid.ptr, out_norm_w.ptr, out_shift.ptr,
-                         out_scale.ptr, d_ada_base.ptr, 0, x_out_norm.ptr,
-                         cs.n_vid, dim);
-      out_proj_in = &x_out_norm;
-    }
-    if (!LinearGguf(*inv, blas, "vid_out.proj.weight", "vid_out.proj.bias",
-                    *out_proj_in, cs.n_vid, dim, 64, &v_tokens, error) ||
-        !z_denoised.Alloc(cs.d_noise.elems, error)) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    hipLaunchKernelGGL(UnpatchifyAndEulerKernel,
-                       dim3(static_cast<int>((z_denoised.elems + 255) / 256)),
-                       dim3(256), 0, 0, v_tokens.ptr, cs.d_noise.ptr,
-                       z_denoised.ptr, cs.t_lat, cs.h_lat, cs.w_lat);
-
-    std::vector<std::uint8_t> chunk_out_rgb;
-    const auto t_vd0 = std::chrono::steady_clock::now();
-    if (!VaeDecodeVideoHip(*inv, blas, z_denoised.ptr, cs.t_lat, cs.h_lat,
-                           cs.w_lat, cs.cur_t, target_h, target_w,
-                           &chunk_out_rgb, error, vae_cache.get())) {
-      rocblas_destroy_handle(blas);
-      return false;
-    }
-    (void)hipDeviceSynchronize();
-    vae_ms += std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t_vd0)
-                  .count();
-    out_rgb.insert(out_rgb.end(), chunk_out_rgb.begin(), chunk_out_rgb.end());
-    cs.d_vid.Reset();
-    cs.d_noise.Reset();
-    cs.d_txt.Reset();
   }
 
   rocblas_destroy_handle(blas);

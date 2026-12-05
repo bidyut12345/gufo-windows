@@ -2760,8 +2760,22 @@ struct DenoiserSession::Impl {
         active_layout.audio_target_rows * kDitHiddenSize;
     const DitAttentionHints& active_attention_hints =
         use_uncond ? uncond_attention_hints : attention_hints;
+    const float step_video_sigma =
+        schedule.video[static_cast<std::size_t>(step)];
+    DitAttentionHints step_attention_hints = active_attention_hints;
+    if (use_uncond && step >= 2) {
+      step_attention_hints.force_dense = false;
+    } else if (!use_uncond && !step_attention_hints.force_dense &&
+               (step < 4 || step_video_sigma < 0.40F ||
+                step + std::max(4, schedule.evaluations() / 5) >=
+                    schedule.evaluations())) {
+      // Force exact dense attention during early anatomy/face anchoring and
+      // late detail synthesis so coarse 32-token pooling never blurs small faces.
+      step_attention_hints.force_dense = true;
+    }
     TeaCacheState& tc = use_uncond ? uncond_teacache : cond_teacache;
-    const bool use_teacache = !disable_teacache && !read_velocity &&
+    const bool use_teacache = !use_uncond && !disable_teacache &&
+                              !read_velocity &&
                               tc.residual.bytes() == hidden_device.bytes() &&
                               blocks.size() >= 10U &&
                               schedule.evaluations() >= 10;
@@ -2775,15 +2789,18 @@ struct DenoiserSession::Impl {
               hidden_input, block_row_map.As<std::uint32_t>(), hidden_input,
               static_cast<void*>(stream), false, true, cancellation,
               &block0_telemetry, error, active_layout.rows(), nullptr, nullptr,
-              active_attention_hints, active_rope_cos_f32,
+              step_attention_hints, active_rope_cos_f32,
               active_rope_sin_f32)) {
         return false;
       }
       block_dispatches += block0_telemetry.dispatches;
 
       bool skip_remaining = false;
+      const float teacache_video_sigma = step_video_sigma;
+      const int tail_protect = std::max(5, schedule.evaluations() / 6);
       const bool protected_step =
-          step < 2 || step + 3 >= schedule.evaluations();
+          step < 2 || step + tail_protect >= schedule.evaluations() ||
+          teacache_video_sigma < 0.40F;
       if (!protected_step && tc.valid) {
         TeaCacheSampleDeltaKernel<<<1, 256, 0, stream>>>(
             hidden_input, tc.prev_sample.As<std::uint16_t>(),
@@ -2815,8 +2832,12 @@ struct DenoiserSession::Impl {
                 ? 0.0F
                 : (metrics[3] > 1.0e-6F ? metrics[2] / metrics[3] : 1.0F);
         tc.accum += rel_l1;
-        if (tc.accum < 0.08F && audio_rel_l1 < 0.06F &&
-            tc.consecutive_skips < 1) {
+        const bool early_anatomy = teacache_video_sigma >= 0.70F;
+        const float max_accum = early_anatomy ? 0.08F : 0.12F;
+        const float max_audio_l1 = early_anatomy ? 0.06F : 0.09F;
+        const int max_consec_skips = early_anatomy ? 1 : 2;
+        if (tc.accum < max_accum && audio_rel_l1 < max_audio_l1 &&
+            tc.consecutive_skips < max_consec_skips) {
           skip_remaining = true;
           ++tc.consecutive_skips;
         }
@@ -2832,6 +2853,7 @@ struct DenoiserSession::Impl {
           return false;
         }
         ++block_dispatches;
+        ++base_telemetry.teacache_skips;
       } else {
         if (!CopyAsync(tc.residual.data(), hidden_input,
                        active_elements * sizeof(std::uint16_t),
@@ -2865,7 +2887,7 @@ struct DenoiserSession::Impl {
                   hidden_input, block_row_map.As<std::uint32_t>(), hidden_input,
                   static_cast<void*>(stream), true, block + 1U < blocks.size(),
                   cancellation, &block_telemetry, error, active_layout.rows(),
-                  nullptr, nullptr, active_attention_hints, active_rope_cos_f32,
+                  nullptr, nullptr, step_attention_hints, active_rope_cos_f32,
                   active_rope_sin_f32)) {
             return false;
           }
@@ -2896,7 +2918,7 @@ struct DenoiserSession::Impl {
                 static_cast<void*>(stream), block != 0,
                 block + 1U < blocks.size(), cancellation, &block_telemetry,
                 error, active_layout.rows(), nullptr, nullptr,
-                active_attention_hints, active_rope_cos_f32,
+                step_attention_hints, active_rope_cos_f32,
                 active_rope_sin_f32)) {
           return false;
         }
@@ -3301,7 +3323,7 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     const CancellationToken* cancellation, DenoiserProgress progress,
     void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
     void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-    std::string* error, const DenoiserPrefixContext* prefix_context) {
+    std::string* error) {
   const Faults faults_before = ReadFaults();
   if (impl_ == nullptr || start_step < 0 ||
       start_step > impl_->schedule.evaluations()) {
@@ -3322,128 +3344,6 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     return false;
   }
 
-  int prefix_video_latents = 0;
-  int prefix_video_feather = 0;
-  std::size_t prefix_video_floats_per_frame = 0;
-  DeviceBuffer prefix_video_clean;
-  DeviceBuffer prefix_video_noise;
-  int prefix_audio_latents = 0;
-  int prefix_audio_feather = 0;
-  DeviceBuffer prefix_audio_clean;
-  DeviceBuffer prefix_audio_noise;
-
-  if (prefix_context != nullptr) {
-    const int total_video_t = impl_->geometry.temporal.video_latent_frames;
-    const int lh = impl_->geometry.latent_height;
-    const int lw = impl_->geometry.latent_width;
-    if (prefix_context->video_prefix_latents > 0 &&
-        !prefix_context->video_latent.empty()) {
-      prefix_video_latents = prefix_context->video_prefix_latents;
-      if (prefix_video_latents >= total_video_t) {
-        SetError(error, "MiniMax H3 video prefix exceeds segment video latents");
-        return false;
-      }
-      prefix_video_feather =
-          std::clamp(prefix_context->video_feather_latents, 0,
-                     prefix_video_latents);
-      prefix_video_floats_per_frame =
-          static_cast<std::size_t>(lh / 2) * static_cast<std::size_t>(lw / 2) *
-          kH3VideoPatchWidth;
-      const std::size_t prefix_elems =
-          static_cast<std::size_t>(prefix_video_latents) *
-          prefix_video_floats_per_frame;
-      if (prefix_context->video_latent.size() != prefix_elems) {
-        SetError(error, "invalid MiniMax H3 video prefix latent size");
-        return false;
-      }
-      std::vector<float> clean_rows(prefix_elems);
-      std::vector<float> noise_prefix_latent(prefix_elems);
-      std::vector<float> noise_rows(prefix_elems);
-      const std::size_t hw =
-          static_cast<std::size_t>(lh) * static_cast<std::size_t>(lw);
-      for (std::size_t c = 0; c < kH3VideoLatentChannels; ++c) {
-        const float* src =
-            video_latent.data() + (c * static_cast<std::size_t>(total_video_t)) * hw;
-        float* dst =
-            noise_prefix_latent.data() +
-            (c * static_cast<std::size_t>(prefix_video_latents)) * hw;
-        std::copy_n(src, static_cast<std::size_t>(prefix_video_latents) * hw,
-                    dst);
-      }
-      if (!PatchifyVideo(prefix_context->video_latent, kH3VideoLatentChannels,
-                         prefix_video_latents, lh, lw, clean_rows, error) ||
-          !PatchifyVideo(noise_prefix_latent, kH3VideoLatentChannels,
-                         prefix_video_latents, lh, lw, noise_rows, error) ||
-          !prefix_video_clean.Allocate(prefix_elems * sizeof(float), error) ||
-          !prefix_video_noise.Allocate(prefix_elems * sizeof(float), error) ||
-          !impl_->CopyAsync(prefix_video_clean.data(), clean_rows.data(),
-                            prefix_elems * sizeof(float),
-                            hipMemcpyHostToDevice,
-                            "upload H3 video prefix clean", error) ||
-          !impl_->CopyAsync(prefix_video_noise.data(), noise_rows.data(),
-                            prefix_elems * sizeof(float),
-                            hipMemcpyHostToDevice,
-                            "upload H3 video prefix noise", error)) {
-        return false;
-      }
-    }
-    const int total_audio_t = impl_->geometry.temporal.audio_latent_frames;
-    if (prefix_context->audio_prefix_latents > 0 &&
-        !prefix_context->audio_latent.empty()) {
-      prefix_audio_latents = prefix_context->audio_prefix_latents;
-      if (prefix_audio_latents >= total_audio_t) {
-        SetError(error, "MiniMax H3 audio prefix exceeds segment audio latents");
-        return false;
-      }
-      prefix_audio_feather =
-          std::clamp(prefix_context->audio_feather_latents, 0,
-                     prefix_audio_latents);
-      const std::size_t prefix_elems =
-          kH3AudioLatentChannels * 2U *
-          static_cast<std::size_t>(prefix_audio_latents);
-      if (prefix_context->audio_latent.size() != prefix_elems) {
-        SetError(error, "invalid MiniMax H3 audio prefix latent size");
-        return false;
-      }
-      std::vector<float> clean_rows(prefix_elems);
-      std::vector<float> noise_prefix_latent(prefix_elems);
-      std::vector<float> noise_rows(prefix_elems);
-      for (std::size_t c = 0; c < kH3AudioLatentChannels; ++c) {
-        for (std::size_t s = 0; s < 2U; ++s) {
-          const float* src =
-              audio_latent.data() +
-              (c * 2U + s) * static_cast<std::size_t>(total_audio_t);
-          float* dst =
-              noise_prefix_latent.data() +
-              (c * 2U + s) * static_cast<std::size_t>(prefix_audio_latents);
-          std::copy_n(src, static_cast<std::size_t>(prefix_audio_latents), dst);
-        }
-      }
-      if (!PackAudio(prefix_context->audio_latent, kH3AudioLatentChannels,
-                     prefix_audio_latents, clean_rows, error) ||
-          !PackAudio(noise_prefix_latent, kH3AudioLatentChannels,
-                     prefix_audio_latents, noise_rows, error) ||
-          !prefix_audio_clean.Allocate(prefix_elems * sizeof(float), error) ||
-          !prefix_audio_noise.Allocate(prefix_elems * sizeof(float), error) ||
-          !impl_->CopyAsync(prefix_audio_clean.data(), clean_rows.data(),
-                            prefix_elems * sizeof(float),
-                            hipMemcpyHostToDevice,
-                            "upload H3 audio prefix clean", error) ||
-          !impl_->CopyAsync(prefix_audio_noise.data(), noise_rows.data(),
-                            prefix_elems * sizeof(float),
-                            hipMemcpyHostToDevice,
-                            "upload H3 audio prefix noise", error)) {
-        return false;
-      }
-    }
-    if (prefix_video_latents > 0 || prefix_audio_latents > 0) {
-      const hipError_t prefix_sync = hipStreamSynchronize(impl_->stream);
-      if (prefix_sync != hipSuccess) {
-        SetError(error, HipError("synchronize H3 prefix upload", prefix_sync));
-        return false;
-      }
-    }
-  }
   impl_->cond_teacache.valid = false;
   impl_->cond_teacache.accum = 0.0F;
   impl_->cond_teacache.consecutive_skips = 0;
@@ -3452,6 +3352,8 @@ bool DenoiserSession::DenoiseWithCheckpoints(
   impl_->uncond_teacache.consecutive_skips = 0;
   double sampler_ms = 0.0;
   bool have_velocity = false;
+  bool have_uncond_video_velocity = false;
+  bool have_uncond_audio_velocity = false;
   if (start_step > 0 && initial_state != nullptr) {
     have_velocity = initial_state->have_velocity;
     if (!initial_state->video_velocity.empty()) {
@@ -3520,28 +3422,61 @@ bool DenoiserSession::DenoiseWithCheckpoints(
                               "retain H3 previous audio velocity", error)))) {
         return false;
       }
-      bool apply_cfg = impl_->cfg_scale > 1.0F;
-      if (apply_cfg && impl_->schedule.evaluations() >= 10) {
-        const float audio_sigma =
-            impl_->schedule.audio[static_cast<std::size_t>(step)];
-        apply_cfg = audio_sigma >= 0.12F && audio_sigma <= 0.90F;
-      }
-      if (apply_cfg) {
-        // Video trunk is CFG-distilled (video_cfg = 1.0); apply guidance only
-        // to the audio velocity so speech/singing improves without causing
-        // video morphing or hallucinated duplicate subjects.
+      const float video_sigma =
+          impl_->schedule.video[static_cast<std::size_t>(step)];
+      const float audio_sigma =
+          impl_->schedule.audio[static_cast<std::size_t>(step)];
+      const int total_evals = impl_->schedule.evaluations();
+      const bool have_cfg = impl_->cfg_scale > 1.0F;
+      const bool apply_video_cfg =
+          have_cfg && video_sigma <= 0.985F &&
+          (total_evals < 10 ||
+           (step >= 1 &&
+            static_cast<float>(step) <=
+                0.45F * static_cast<float>(total_evals)));
+      const bool apply_audio_cfg =
+          have_cfg && impl_->audio_velocity_f32.bytes() > 0U &&
+          (total_evals < 10 ||
+           (audio_sigma >= 0.20F && audio_sigma <= 0.85F));
+      const bool stride_uncond =
+          total_evals >= 20 && step >= 4 && (step % 2) != 0;
+      const bool need_fresh_uncond =
+          (apply_video_cfg && (!have_uncond_video_velocity || !stride_uncond)) ||
+          (apply_audio_cfg && (!have_uncond_audio_velocity || !stride_uncond));
+      if (need_fresh_uncond) {
         if (!impl_->ForwardDevice(step, cancellation, false, nullptr, error,
-                                  true) ||
-            !impl_->ForwardDevice(step, cancellation, false, nullptr, error,
-                                  false) ||
-            !HipCfgCombine(impl_->audio_velocity_f32.data(),
+                                  true)) {
+          return false;
+        }
+        have_uncond_video_velocity = true;
+        if (impl_->audio_velocity_f32.bytes() > 0U) {
+          have_uncond_audio_velocity = true;
+        }
+      }
+      if (!impl_->ForwardDevice(step, cancellation, false, nullptr, error,
+                                false)) {
+        return false;
+      }
+      if (apply_video_cfg && have_uncond_video_velocity) {
+        // Apply mild rescaled CFG only during early layout/anatomy formation
+        // to prevent duplicate subjects and extra limbs without frying late
+        // skin-texture steps.
+        const float video_cfg =
+            std::min(2.2F, 1.0F + 0.30F * (impl_->cfg_scale - 1.0F));
+        if (!HipCfgCombineRescaled(
+                impl_->video_velocity_f32.data(),
+                impl_->uncond_video_velocity_f32.data(),
+                impl_->video_velocity_f32.bytes() / sizeof(float), video_cfg,
+                0.70F, impl_->projection_scratch_f32.data(), impl_->stream,
+                error)) {
+          return false;
+        }
+      }
+      if (apply_audio_cfg && have_uncond_audio_velocity) {
+        if (!HipCfgCombine(impl_->audio_velocity_f32.data(),
                            impl_->uncond_audio_velocity_f32.data(),
                            impl_->audio_velocity_f32.bytes() / sizeof(float),
                            impl_->cfg_scale, impl_->stream, error)) {
-          return false;
-        }
-      } else {
-        if (!impl_->ForwardDevice(step, cancellation, false, nullptr, error)) {
           return false;
         }
       }
@@ -3604,29 +3539,6 @@ bool DenoiserSession::DenoiseWithCheckpoints(
                         plan.audio_sigma_from_timestep, plan.audio_ratio,
                         plan.audio_extrapolation, impl_->stream, error)) {
       return false;
-    }
-    if (prefix_video_latents > 0) {
-      const float next_video_sigma =
-          impl_->schedule.video[static_cast<std::size_t>(step + 1)];
-      if (!HipApplyVideoPrefixInpaint(
-              impl_->video_sample.data(), prefix_video_clean.data(),
-              prefix_video_noise.data(), prefix_video_latents,
-              prefix_video_feather, prefix_video_floats_per_frame,
-              next_video_sigma, impl_->stream, error)) {
-        return false;
-      }
-    }
-    if (prefix_audio_latents > 0) {
-      const float next_audio_sigma =
-          impl_->schedule.audio[static_cast<std::size_t>(step + 1)];
-      if (!HipApplyAudioPrefixInpaint(
-              impl_->audio_sample.data(), prefix_audio_clean.data(),
-              prefix_audio_noise.data(),
-              impl_->geometry.temporal.audio_latent_frames,
-              prefix_audio_latents, prefix_audio_feather,
-              kH3AudioLatentChannels, next_audio_sigma, impl_->stream, error)) {
-        return false;
-      }
     }
     const hipError_t status = hipStreamSynchronize(impl_->stream);
     if (status != hipSuccess) {

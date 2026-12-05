@@ -451,8 +451,8 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
             <select id="upscaleMode">
               <option value="quality" selected>Quality AI (Real-ESRGAN 4x)</option>
               <option value="fast">Fast AI (ESPCN 3x)</option>
-              <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-              <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+              <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+              <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
               <option value="diffusion">Diffusion Refine (Qwen-Image)</option>
             </select>
           </div>
@@ -593,8 +593,8 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
           <select id="postUpscaleMode">
             <option value="quality" selected>Quality AI (Real-ESRGAN 4x)</option>
             <option value="fast">Fast AI (ESPCN 3x)</option>
-            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
           </select>
         </div>
       </div>
@@ -635,8 +635,8 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
     <select id="dlgUpscaleMode">
       <option value="quality" selected>Quality AI (Real-ESRGAN 4x)</option>
       <option value="fast">Fast AI (ESPCN 3x)</option>
-      <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-      <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+      <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+      <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
       <option value="diffusion">Diffusion Refine (Qwen-Image)</option>
     </select>
     <label for="dlgUpscaleTarget">Scale / Target</label>
@@ -1639,7 +1639,12 @@ def _detect_seedvr2(seedvr2_dir: str) -> dict:
         low = name.lower()
         if low.endswith(".safetensors") and "vae" in low:
             info["has_vae"] = True
-        elif low.endswith(".gguf"):
+        elif (
+            low.endswith(".safetensors")
+            and "seedvr2" in low
+            and "vae" not in low
+            and "fp8" not in low
+        ):
             if "3b" in low:
                 info["has_3b"] = True
             if "7b" in low:
@@ -1671,15 +1676,15 @@ def _upscale_capabilities(
     sv3_ok = bool(resolved_exe) and sv["has_vae"] and sv["has_3b"]
     sv7_ok = bool(resolved_exe) and sv["has_vae"] and sv["has_7b"]
 
-    def _sv_reason(has_gguf: bool) -> str:
+    def _sv_reason(has_dit: bool) -> str:
         if not resolved_exe:
             return "gufo.exe not found"
         if not sv["exists"]:
             return "weights folder not found"
         if not sv["has_vae"]:
             return "ema_vae_fp16.safetensors missing"
-        if not has_gguf:
-            return "model GGUF missing"
+        if not has_dit:
+            return "model safetensors missing"
         return ""
 
     default_mode = default_upscaler if default_upscaler in _VALID_UPSCALE_MODES else "quality"
@@ -1707,7 +1712,7 @@ def _upscale_capabilities(
         },
         {
             "id": "seedvr2-3b",
-            "label": "SeedVR2 3B (Q8_0, Gufo)",
+            "label": "SeedVR2 3B (BF16/FP16, Gufo)",
             "available": sv3_ok,
             "cached": sv3_ok,
             "backend": "Gufo HIP",
@@ -1715,7 +1720,7 @@ def _upscale_capabilities(
         },
         {
             "id": "seedvr2-7b",
-            "label": "SeedVR2 7B (Q8_0, Gufo)",
+            "label": "SeedVR2 7B (BF16/FP16, Gufo)",
             "available": sv7_ok,
             "cached": sv7_ok,
             "backend": "Gufo HIP",
@@ -2148,9 +2153,9 @@ def _upscale_image_seedvr2(
     if not sv["has_vae"]:
         raise RuntimeError(f"SeedVR2 VAE weights not found under: {resolved_sv_dir}")
     if mode == "seedvr2-3b" and not sv["has_3b"]:
-        raise RuntimeError(f"SeedVR2 3B GGUF weights not found under: {resolved_sv_dir}")
+        raise RuntimeError(f"SeedVR2 3B safetensors weights not found under: {resolved_sv_dir}")
     if mode == "seedvr2-7b" and not sv["has_7b"]:
-        raise RuntimeError(f"SeedVR2 7B GGUF weights not found under: {resolved_sv_dir}")
+        raise RuntimeError(f"SeedVR2 7B safetensors weights not found under: {resolved_sv_dir}")
 
     backend_label = "SeedVR2 3B (Gufo)" if mode == "seedvr2-3b" else "SeedVR2 7B (Gufo)"
     if backend_cb:

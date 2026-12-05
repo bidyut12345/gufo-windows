@@ -737,6 +737,12 @@ void TestRef2vaScheduleAndSeparation() {
     CHECK(long_sched->video.front() == 1.0F &&
           long_sched->video.back() == 0.0F);
     CHECK(long_sched->video[10] > base_sched->video[10]);
+    CHECK(long_sched->video[10] < 0.93F);
+  }
+  auto long_50 = BuildServingSchedule(50, long_geom, &error);
+  CHECK(long_50.has_value());
+  if (long_50.has_value()) {
+    CHECK(long_50->video[49] < 0.215F);
   }
 
   // Separated Ref2VA reference blocks keep distinct 1.0-stride rotary times

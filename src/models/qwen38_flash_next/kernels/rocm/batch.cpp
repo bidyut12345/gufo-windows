@@ -724,6 +724,26 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
               stream_);
     return true;
   }
+  const auto scratch_bytes =
+      Q8TiledBytes(options_.max_batch, model_->max_q8_cols());
+  const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
+  if (qfn_mmq_q8_1_bytes(padded, w.cols) > scratch_bytes) {
+    const auto row_bytes = qfn_mmq_q8_1_bytes(1, w.cols);
+    const auto align = scratch_bytes / row_bytes >= 32 ? 32U : kDecodeRows;
+    const auto max_rows =
+        static_cast<std::uint32_t>(scratch_bytes / row_bytes / align * align);
+    if (max_rows == 0) {
+      return Fail(error, "batched projection exceeds activation scratch");
+    }
+    for (std::uint32_t r = 0; r < rows; r += max_rows) {
+      if (!DenseBatch(w, x + static_cast<std::size_t>(r) * w.cols,
+                      out + static_cast<std::size_t>(r) * w.rows,
+                      std::min(max_rows, rows - r), error)) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (!QuantizeBatch(x, rows, w.cols, error))
     return false;
   const auto project = [&](std::uint32_t first, std::uint32_t count) {

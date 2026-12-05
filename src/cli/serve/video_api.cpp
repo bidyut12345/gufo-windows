@@ -417,15 +417,12 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   std::optional<int> ref_max_vision_tokens;
   bool disable_teacache = false;
   bool dense_attention = false;
-  float hf_detail_boost = 0.0F;
-  float hf_detail_start_ratio = 0.60F;
+  float hf_detail_boost = 0.18F;
+  float hf_detail_start_ratio = 0.70F;
   bool face_refine = false;
-  float face_refine_denoise = 0.35F;
+  float face_refine_denoise = 0.45F;
   std::optional<int> face_refine_steps;
   std::optional<int> face_refine_size;
-  float segment_seconds = 5.0F;
-  std::optional<int> overlap_latents;
-  std::vector<std::string> segment_prompts;
   bool preset_explicit = false;
   if (const json::Value* extension = body.find("gufo")) {
     if (!extension->is_object() ||
@@ -452,10 +449,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                                      "face_refine",
                                      "face_refine_denoise",
                                      "face_refine_steps",
-                                     "face_refine_size",
-                                     "segment_seconds",
-                                     "overlap_latents",
-                                     "segment_prompts"})) {
+                                     "face_refine_size"})) {
       return Error(400, "Bad Request",
                    "'gufo' must contain only supported video options",
                    "invalid_strix_options");
@@ -644,31 +638,8 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
         !parse_bounded_float("hf_detail_start_ratio", 0.0, 1.0,
                              &hf_detail_start_ratio, &opt_err) ||
         !parse_bounded_float("face_refine_denoise", 0.05, 0.95,
-                             &face_refine_denoise, &opt_err) ||
-        !parse_bounded_float("segment_seconds", 1.0, 14.375, &segment_seconds,
-                             &opt_err) ||
-        !parse_bounded_int("overlap_latents", 0, 22, &overlap_latents,
-                           &opt_err)) {
+                             &face_refine_denoise, &opt_err)) {
       return *opt_err;
-    }
-    if (extension->contains("segment_prompts")) {
-      const json::Value* seg_prompts_val = extension->find("segment_prompts");
-      if (!seg_prompts_val->is_array() ||
-          seg_prompts_val->items().size() > 128U) {
-        return Error(400, "Bad Request",
-                     "'gufo.segment_prompts' must be an array of at most 128 strings",
-                     "invalid_segment_prompts");
-      }
-      for (const json::Value& item : seg_prompts_val->items()) {
-        if (!item.is_string() || item.str().empty() ||
-            item.str().size() > 8192U) {
-          return Error(
-              400, "Bad Request",
-              "'gufo.segment_prompts' entries must be non-empty strings (<= 8192 bytes)",
-              "invalid_segment_prompts");
-        }
-        segment_prompts.push_back(item.str());
-      }
     }
   }
   if (preset_explicit && !model_preset.empty() && preset != model_preset) {
@@ -721,13 +692,6 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   }
   if (face_refine_size.has_value()) {
     parameters->face_refine_size = *face_refine_size;
-  }
-  parameters->segment_seconds = segment_seconds;
-  if (overlap_latents.has_value()) {
-    parameters->overlap_latents = *overlap_latents;
-  }
-  if (!segment_prompts.empty()) {
-    parameters->segment_prompts = std::move(segment_prompts);
   }
   if (size_value != nullptr && output_format == "mp4" &&
       ((service.provider_id() == "ltx-25" &&

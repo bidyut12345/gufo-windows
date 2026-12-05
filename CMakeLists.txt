@@ -1486,7 +1486,7 @@ endfunction()
   target_link_libraries(seedvr2_runtime_test PRIVATE gufo_core ${gufo_seedvr2_test_libraries})
   add_test(NAME seedvr2_runtime_test COMMAND seedvr2_runtime_test)
   set_tests_properties(seedvr2_runtime_test PROPERTIES
-    LABELS "cpu;models;seedvr2;gguf")
+    LABELS "cpu;models;seedvr2;safetensors")
   endif()
 
   if (TARGET gufo_qwen3_tts)

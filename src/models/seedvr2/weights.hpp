@@ -10,7 +10,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
 #include "src/core/platform/mapped_file.hpp"
 
 namespace gufo::seedvr2 {
@@ -21,9 +20,9 @@ enum class Variant : std::uint8_t {
 };
 
 struct ComponentFiles {
-  std::filesystem::path dit_gguf;
-  std::filesystem::path dit_3b_gguf;
-  std::filesystem::path dit_7b_gguf;
+  std::filesystem::path dit_safetensors;
+  std::filesystem::path dit_3b_safetensors;
+  std::filesystem::path dit_7b_safetensors;
   std::filesystem::path vae_safetensors;
 };
 
@@ -49,15 +48,30 @@ struct ModelConfig {
 };
 
 class ModelInventory {
- public:
+public:
   [[nodiscard]] static std::optional<ModelInventory> Inspect(
       std::string_view model_root, std::string_view preferred_variant = {},
       std::string* error = nullptr);
 
   [[nodiscard]] const ComponentFiles& files() const noexcept { return files_; }
   [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
-  [[nodiscard]] const core::GgufReader* gguf() const noexcept {
-    return gguf_.get();
+  [[nodiscard]] const std::unordered_map<std::string, SafetensorEntry>&
+  dit_tensors() const noexcept {
+    return dit_tensors_;
+  }
+  [[nodiscard]] const std::uint8_t* dit_data_base() const noexcept {
+    return dit_data_base_;
+  }
+  [[nodiscard]] std::size_t dit_data_size() const noexcept {
+    return dit_data_size_;
+  }
+  [[nodiscard]] bool HasDitTensor(const std::string& name) const noexcept {
+    return dit_tensors_.find(name) != dit_tensors_.end();
+  }
+  [[nodiscard]] const SafetensorEntry* FindDitTensor(
+      const std::string& name) const noexcept {
+    const auto it = dit_tensors_.find(name);
+    return (it == dit_tensors_.end()) ? nullptr : &it->second;
   }
   [[nodiscard]] const std::unordered_map<std::string, SafetensorEntry>&
   vae_tensors() const noexcept {
@@ -70,10 +84,13 @@ class ModelInventory {
     return vae_data_size_;
   }
 
- private:
+private:
   ComponentFiles files_;
   ModelConfig config_;
-  std::shared_ptr<core::GgufReader> gguf_;
+  std::shared_ptr<platform::ReadOnlyMappedFile> dit_file_;
+  std::unordered_map<std::string, SafetensorEntry> dit_tensors_;
+  const std::uint8_t* dit_data_base_{nullptr};
+  std::size_t dit_data_size_{0};
   std::shared_ptr<platform::ReadOnlyMappedFile> vae_file_;
   std::unordered_map<std::string, SafetensorEntry> vae_tensors_;
   const std::uint8_t* vae_data_base_{nullptr};

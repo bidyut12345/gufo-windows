@@ -390,40 +390,79 @@ struct Uploader {
     std::size_t size = 0;
     const core::GgmlType first_type = (*parts.begin())->type;
     const bool all_f32 = first_type == core::GgmlType::kF32;
+    const bool all_bf16 = first_type == core::GgmlType::kBF16;
+    const bool all_f16 = first_type == core::GgmlType::kF16;
+    const bool widen_half_to_f16 = all_f32 || all_bf16;
     const core::GgmlType type =
-        all_f32 ? core::GgmlType::kF32 : core::GgmlType::kQ8_0;
+        widen_half_to_f16 ? core::GgmlType::kF32
+                          : (all_f16 ? core::GgmlType::kF16
+                                     : core::GgmlType::kQ8_0);
     for (const TensorRef* t : parts) {
-      const bool valid_type =
-          all_f32 ? (t->type == core::GgmlType::kF32) : is_q8_like(t);
+      const bool valid_type = all_f32    ? (t->type == core::GgmlType::kF32)
+                              : all_bf16 ? (t->type == core::GgmlType::kBF16)
+                              : all_f16  ? (t->type == core::GgmlType::kF16)
+                                         : is_q8_like(t);
       if (t->empty() || !valid_type || t->cols != (*parts.begin())->cols) {
-        Fail("stacked upload needs F32 or Q8_0 tensors of one shape");
+        Fail("stacked upload needs F32, BF16, F16, or Q8_0 tensors of one shape");
         return d;
       }
       rows += t->rows;
       size += DeviceBytesOf(*t);
     }
-    void* ptr = nullptr;
-    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
-      Fail("stacked tensor allocation failed");
-      return d;
-    }
-    if (!Measuring()) {
-      allocations.push_back(ptr);
+    if (all_f16) {
+      void* half = nullptr;
+      if (Allocate(&half, size + kTailMargin) != hipSuccess) {
+        Fail("stacked tensor allocation failed");
+        return d;
+      }
+      if (Measuring()) {
+        return d;
+      }
+      allocations.push_back(half);
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       for (const TensorRef* t : parts) {
-        auto* dst = static_cast<std::uint8_t*>(ptr) + offset;
+        auto* dst = static_cast<std::uint8_t*>(half) + offset;
         const std::size_t part_bytes = DeviceBytesOf(*t);
-        if (NeedsQ8Reencode(*t)) {
-          if (!QueueReencode(*t, dst)) {
-            return d;
-          }
-        } else if (!stager.Copy(shard_base + t->shard, t->file_offset,
-                                part_bytes, dst, error)) {
+        if (!stager.Copy(shard_base + t->shard, t->file_offset, part_bytes, dst,
+                         error)) {
           Fail("upload failed for " + std::string(t->name));
           return d;
         }
         offset += part_bytes;
+      }
+      tail_zeros.push_back(static_cast<std::uint8_t*>(half) + size);
+      d.data = half;
+      d.type = core::GgmlType::kF16;
+      d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
+      d.rows = static_cast<std::uint32_t>(rows);
+      max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
+      return d;
+    }
+    void* ptr = nullptr;
+    if (!all_bf16) {
+      if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+        Fail("stacked tensor allocation failed");
+        return d;
+      }
+      if (!Measuring()) {
+        allocations.push_back(ptr);
+        bytes += size + kTailMargin;
+        std::size_t offset = 0;
+        for (const TensorRef* t : parts) {
+          auto* dst = static_cast<std::uint8_t*>(ptr) + offset;
+          const std::size_t part_bytes = DeviceBytesOf(*t);
+          if (NeedsQ8Reencode(*t)) {
+            if (!QueueReencode(*t, dst)) {
+              return d;
+            }
+          } else if (!stager.Copy(shard_base + t->shard, t->file_offset,
+                                  part_bytes, dst, error)) {
+            Fail("upload failed for " + std::string(t->name));
+            return d;
+          }
+          offset += part_bytes;
+        }
       }
     }
     if (type == core::GgmlType::kQ8_0 && !expand_q8) {
@@ -440,7 +479,7 @@ struct Uploader {
     }
     void* f32 = ptr;
     std::size_t f32_bytes = size;
-    if (type == core::GgmlType::kQ8_0) {
+    if (all_bf16 || type == core::GgmlType::kQ8_0) {
       const std::size_t elements = rows * (*parts.begin())->cols;
       f32_bytes = elements * sizeof(float);
       if (Allocate(&f32, f32_bytes + kTailMargin) != hipSuccess) {
@@ -450,7 +489,23 @@ struct Uploader {
       if (!Measuring()) {
         allocations.push_back(f32);
         bytes += f32_bytes + kTailMargin;
-        conversions.push_back({ptr, f32, elements, true, size});
+        if (all_bf16) {
+          std::vector<float> host(elements);
+          std::size_t offset = 0;
+          for (const TensorRef* t : parts) {
+            const std::size_t part_count = t->rows * t->cols;
+            WidenBF16(static_cast<const std::uint16_t*>(t->data),
+                      host.data() + offset, part_count);
+            offset += part_count;
+          }
+          if (hipMemcpy(f32, host.data(), f32_bytes, hipMemcpyHostToDevice) !=
+              hipSuccess) {
+            Fail("stacked BF16 upload failed");
+            return d;
+          }
+        } else {
+          conversions.push_back({ptr, f32, elements, true, size});
+        }
       }
     }
     const std::size_t count = f32_bytes / sizeof(float);

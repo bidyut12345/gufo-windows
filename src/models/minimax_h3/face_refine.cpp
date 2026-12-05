@@ -7,9 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <gufo/ext/platform/process.hpp>
+#include <iostream>
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -202,13 +204,16 @@ bool WritePpmImage(const std::filesystem::path& path, const core::Image& img,
   return true;
 }
 
-bool DetectAndTrackFaces(const GenerationRequest& request,
-                         std::span<const core::Image> ref_images,
-                         int frame_count, int width, int height,
-                         std::span<const std::uint8_t> rgb24,
-                         std::vector<FaceTrack>* out_tracks,
-                         std::string* error) {
+bool DetectAndTrackFaces(
+    const GenerationRequest& request, std::span<const core::Image> ref_images,
+    int frame_count, int width, int height, std::span<const std::uint8_t> rgb24,
+    std::vector<FaceTrack>* out_tracks,
+    std::vector<std::optional<FaceCropBox>>* out_ref_boxes,
+    std::string* error) {
   out_tracks->clear();
+  if (out_ref_boxes != nullptr) {
+    out_ref_boxes->assign(ref_images.size(), std::nullopt);
+  }
   const std::filesystem::path script = FindTrackerScript();
   if (script.empty()) {
     SetError(error,
@@ -352,6 +357,31 @@ bool DetectAndTrackFaces(const GenerationRequest& request,
         out_tracks->push_back(std::move(track));
       }
     }
+    if (out_ref_boxes != nullptr) {
+      const json::Value* ref_boxes_val = parsed.Find("ref_face_boxes");
+      if (ref_boxes_val != nullptr && ref_boxes_val->IsArray()) {
+        const auto& rb_arr = ref_boxes_val->AsArray();
+        for (std::size_t i = 0; i < rb_arr.size() && i < ref_images.size();
+             ++i) {
+          const json::Value& box_item = rb_arr[i];
+          if (!box_item.IsArray() || box_item.AsArray().size() != 3U) {
+            continue;
+          }
+          const auto& coords = box_item.AsArray();
+          const FaceCropBox box{
+              .x = static_cast<int>(coords[0].AsInt64()),
+              .y = static_cast<int>(coords[1].AsInt64()),
+              .size = static_cast<int>(coords[2].AsInt64()),
+          };
+          const int rw = static_cast<int>(ref_images[i].width);
+          const int rh = static_cast<int>(ref_images[i].height);
+          if (box.size >= 16 && box.x >= 0 && box.y >= 0 &&
+              box.x + box.size <= rw && box.y + box.size <= rh) {
+            (*out_ref_boxes)[i] = box;
+          }
+        }
+      }
+    }
   } catch (const std::exception& exc) {
     SetError(error,
              std::string("failed to parse face tracker output: ") + exc.what());
@@ -456,10 +486,36 @@ int MedianTrackBoxSize(const FaceTrack& tr) {
   return sizes[mid];
 }
 
+struct ColorTransferEma {
+  bool initialized{false};
+  double gain[3]{1.0, 1.0, 1.0};
+  double orig_mean[3]{0.0, 0.0, 0.0};
+  double ref_mean[3]{0.0, 0.0, 0.0};
+};
+
+core::Image CropSquareCoreImage(const core::Image& src,
+                                const FaceCropBox& box) {
+  core::Image cropped;
+  cropped.width = static_cast<std::uint32_t>(box.size);
+  cropped.height = static_cast<std::uint32_t>(box.size);
+  const std::size_t row_bytes = static_cast<std::size_t>(box.size) * 3U;
+  cropped.pixels.resize(static_cast<std::size_t>(box.size) * row_bytes);
+  for (int y = 0; y < box.size; ++y) {
+    const std::uint8_t* srow =
+        src.pixels.data() +
+        (static_cast<std::size_t>(box.y + y) * src.width + box.x) * 3U;
+    std::copy_n(srow, row_bytes,
+                cropped.pixels.data() + static_cast<std::size_t>(y) * row_bytes);
+  }
+  return cropped;
+}
+
 void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
                                int size, int x0, int y0, int frame_width,
-                               std::uint8_t* frame_rgb) {
+                               std::uint8_t* frame_rgb,
+                               ColorTransferEma* ema) {
   constexpr double kPi = 3.14159265358979323846;
+  constexpr double kEmaAlpha = 0.25;
   const std::size_t count = static_cast<std::size_t>(size) * size;
   std::vector<float> weights(count, 0.0F);
   double ring_w = 0.0;
@@ -474,16 +530,16 @@ void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
         refined_patch.data() + static_cast<std::size_t>(py) * size * 3U;
     for (int px = 0; px < size; ++px) {
       const double nx = ((px + 0.5) / size - 0.5) * 2.0;
-      const double r = std::hypot(nx, ny);
+      const double r = std::hypot(nx / 0.85, ny);
       float w = 0.0F;
-      if (r <= 0.58) {
+      if (r <= 0.55) {
         w = 1.0F;
-      } else if (r < 0.94) {
-        const double t = (r - 0.58) / (0.94 - 0.58);
+      } else if (r < 0.95) {
+        const double t = (r - 0.55) / (0.95 - 0.55);
         w = static_cast<float>(0.5 * (1.0 + std::cos(kPi * t)));
       }
       weights[static_cast<std::size_t>(py) * size + px] = w;
-      if (r >= 0.56 && r <= 0.94) {
+      if (r >= 0.55 && r <= 0.95) {
         ring_w += 1.0;
         for (int c = 0; c < 3; ++c) {
           orig_sum[c] += frow[static_cast<std::size_t>(px) * 3U + c];
@@ -496,7 +552,8 @@ void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
   double gain[3] = {1.0, 1.0, 1.0};
   double orig_mean[3] = {0.0, 0.0, 0.0};
   double ref_mean[3] = {0.0, 0.0, 0.0};
-  if (ring_w >= 16.0) {
+  const bool have_ring = ring_w >= 16.0;
+  if (have_ring) {
     for (int c = 0; c < 3; ++c) {
       orig_mean[c] = orig_sum[c] / ring_w;
       ref_mean[c] = ref_sum[c] / ring_w;
@@ -512,8 +569,8 @@ void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
           refined_patch.data() + static_cast<std::size_t>(py) * size * 3U;
       for (int px = 0; px < size; ++px) {
         const double nx = ((px + 0.5) / size - 0.5) * 2.0;
-        const double r = std::hypot(nx, ny);
-        if (r >= 0.56 && r <= 0.94) {
+        const double r = std::hypot(nx / 0.85, ny);
+        if (r >= 0.55 && r <= 0.95) {
           for (int c = 0; c < 3; ++c) {
             const double do_v =
                 frow[static_cast<std::size_t>(px) * 3U + c] - orig_mean[c];
@@ -530,6 +587,28 @@ void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
       const double rs = std::sqrt(ref_var[c] / ring_w);
       gain[c] = rs > 2.0 ? std::clamp(os / rs, 0.85, 1.18) : 1.0;
     }
+    if (ema != nullptr) {
+      if (!ema->initialized) {
+        for (int c = 0; c < 3; ++c) {
+          ema->gain[c] = gain[c];
+          ema->orig_mean[c] = orig_mean[c];
+          ema->ref_mean[c] = ref_mean[c];
+        }
+        ema->initialized = true;
+      } else {
+        for (int c = 0; c < 3; ++c) {
+          ema->gain[c] =
+              kEmaAlpha * gain[c] + (1.0 - kEmaAlpha) * ema->gain[c];
+          ema->orig_mean[c] =
+              kEmaAlpha * orig_mean[c] + (1.0 - kEmaAlpha) * ema->orig_mean[c];
+          ema->ref_mean[c] =
+              kEmaAlpha * ref_mean[c] + (1.0 - kEmaAlpha) * ema->ref_mean[c];
+          gain[c] = ema->gain[c];
+          orig_mean[c] = ema->orig_mean[c];
+          ref_mean[c] = ema->ref_mean[c];
+        }
+      }
+    }
   }
 
   for (int py = 0; py < size; ++py) {
@@ -545,7 +624,7 @@ void BlendRefinedCropIntoFrame(std::span<const std::uint8_t> refined_patch,
       for (int c = 0; c < 3; ++c) {
         const double orig_val = frow[static_cast<std::size_t>(px) * 3U + c];
         double ref_val = rrow[static_cast<std::size_t>(px) * 3U + c];
-        if (ring_w >= 16.0) {
+        if (have_ring) {
           ref_val = std::clamp(gain[c] * (ref_val - ref_mean[c]) + orig_mean[c],
                                0.0, 255.0);
         }
@@ -704,27 +783,43 @@ bool RefineRgb24VideoFaces(
 
   const auto track_begin = Clock::now();
   std::vector<FaceTrack> detected_tracks;
+  std::vector<std::optional<FaceCropBox>> ref_face_boxes;
   if (!DetectAndTrackFaces(request, ref_images, frame_count, width, height,
-                           *rgb24, &detected_tracks, error)) {
+                           *rgb24, &detected_tracks, &ref_face_boxes, error)) {
     return false;
   }
   local_telemetry.track_ms = Milliseconds(track_begin, Clock::now());
   local_telemetry.tracks_total = static_cast<int>(detected_tracks.size());
 
-  const int max_refine_size =
+  const int requested_size =
       parameters.face_refine_size > 0 ? parameters.face_refine_size : 384;
-  const int closeup_threshold =
-      static_cast<int>(std::lround(0.90 * static_cast<double>(max_refine_size)));
+  const int aligned_size =
+      ((requested_size + kH3CanvasMultiple - 1) / kH3CanvasMultiple) *
+      kH3CanvasMultiple;
+  const int refine_size = std::clamp(aligned_size, 256, 1024);
 
   std::vector<FaceTrack> tracks;
   tracks.reserve(detected_tracks.size());
   for (FaceTrack& tr : detected_tracks) {
-    if (MedianTrackBoxSize(tr) >= closeup_threshold) {
+    if (MedianTrackBoxSize(tr) >= refine_size && tr.score >= 0.45F) {
       ++local_telemetry.tracks_skipped_closeup;
       continue;
     }
     tracks.push_back(std::move(tr));
   }
+  const int refine_steps = std::clamp(parameters.face_refine_steps, 2, 32);
+  float denoise = std::clamp(parameters.face_refine_denoise, 0.05F, 0.95F);
+  for (const FaceTrack& tr : tracks) {
+    if (tr.score < 0.25F) {
+      denoise = std::min(0.60F, denoise + 0.10F);
+      break;
+    }
+  }
+  std::cerr << "h3: face_refine tracks=" << local_telemetry.tracks_total
+            << " active=" << tracks.size()
+            << " skipped_closeup=" << local_telemetry.tracks_skipped_closeup
+            << " size=" << refine_size << " steps=" << refine_steps
+            << " denoise=" << denoise << '\n';
   if (tracks.empty()) {
     if (progress != nullptr) {
       progress("face_refine", 100, 100, progress_opaque);
@@ -737,20 +832,6 @@ bool RefineRgb24VideoFaces(
     return false;
   }
 
-  int max_box_size = 0;
-  for (const FaceTrack& tr : tracks) {
-    for (const FaceCropBox& box : tr.boxes) {
-      max_box_size = std::max(max_box_size, box.size);
-    }
-  }
-  int refine_size = max_refine_size;
-  if (max_box_size > 0 && max_box_size < max_refine_size) {
-    const int aligned =
-        ((max_box_size + kH3CanvasMultiple - 1) / kH3CanvasMultiple) *
-        kH3CanvasMultiple;
-    refine_size = std::clamp(aligned, 128, max_refine_size);
-  }
-  const int refine_steps = std::clamp(parameters.face_refine_steps, 2, 32);
   local_telemetry.refine_size = refine_size;
   local_telemetry.refine_steps = refine_steps;
 
@@ -809,8 +890,18 @@ bool RefineRgb24VideoFaces(
   }
 
   // Stage A: Single VideoVaeEncoder for references + all face chunks.
+  std::vector<core::Image> effective_refs;
+  effective_refs.reserve(ref_images.size());
+  for (std::size_t i = 0; i < ref_images.size(); ++i) {
+    if (i < ref_face_boxes.size() && ref_face_boxes[i].has_value()) {
+      effective_refs.push_back(
+          CropSquareCoreImage(ref_images[i], *ref_face_boxes[i]));
+    } else {
+      effective_refs.push_back(ref_images[i]);
+    }
+  }
   const std::vector<ReferenceTargetSize> ref_sizes =
-      ComputeReferenceTargetSizes(ref_images, false, refine_size,
+      ComputeReferenceTargetSizes(effective_refs, false, refine_size,
                                   parameters.ref_max_vision_tokens, refine_size,
                                   refine_size);
   std::map<int, PreparedKeyframe> encoded_refs;
@@ -829,7 +920,7 @@ bool RefineRgb24VideoFaces(
       }
       PreparedKeyframe kf;
       const auto& rsz = ref_sizes[static_cast<std::size_t>(ref_idx)];
-      if (!PrepareKeyframe(ref_images[static_cast<std::size_t>(ref_idx)],
+      if (!PrepareKeyframe(effective_refs[static_cast<std::size_t>(ref_idx)],
                            rsz.width, rsz.height, true, &kf, error) ||
           !EncodeKeyframeLatent(inventory, kf, cancellation, &vae_enc_telemetry,
                                 error, encoder.get())) {
@@ -882,8 +973,6 @@ bool RefineRgb24VideoFaces(
 
   // Stage B: Truncated direct schedule + single reused DenoiserSession across
   // all character references.
-  const float denoise =
-      std::clamp(parameters.face_refine_denoise, 0.05F, 0.95F);
   auto trunc_schedule = BuildTruncatedServingSchedule(
       refine_steps, denoise, *chunk_geom, error);
   if (!trunc_schedule.has_value()) {
@@ -914,11 +1003,11 @@ bool RefineRgb24VideoFaces(
   std::vector<RefConditioningPlan> ref_plans;
   ref_plans.reserve(ref_to_chunks.size());
   std::optional<Tokenizer> tokenizer;
-  const bool can_reuse_primary_embedding =
-      ref_images.size() == 1U && reusable_single_ref_embedding != nullptr &&
-      reusable_single_ref_embedding->tokens > 0 && !request.prompt.empty() &&
-      request.reference_videos.empty() && request.first_frame_path.empty() &&
-      request.last_frame_path.empty();
+  (void)reusable_single_ref_embedding;
+  const std::string track_prompt(
+      "Close-up crisp portrait of @Image1, natural realistic skin texture with "
+      "fine pores, detailed natural eyes, clear irises and eyelashes, refined "
+      "lip lines, matching lighting and head pose.");
 
   std::size_t max_cond_rows = 0;
   std::size_t max_total_rows = 0;
@@ -932,52 +1021,41 @@ bool RefineRgb24VideoFaces(
     plan.ref_idx = ref_idx;
     const PreparedKeyframe& ref_kf = encoded_refs.at(ref_idx);
 
-    if (can_reuse_primary_embedding) {
-      plan.embedding = *reusable_single_ref_embedding;
-    } else {
-      const std::string track_prompt =
-          (ref_images.size() == 1U && !request.prompt.empty())
-              ? request.prompt
-              : std::string(
-                    "Close-up crisp portrait of @Image1, detailed natural eyes, "
-                    "clear irises and eyelashes, refined lip lines, natural "
-                    "skin texture matching lighting and head pose.");
-      const std::string cache_key =
-          MakePromptCacheKey(inventory.variant_dir(), track_prompt, ref_kf);
-      if (!GetFaceRefinePromptCache().Get(cache_key, &plan.embedding)) {
-        if (!tokenizer.has_value()) {
-          tokenizer.emplace();
-          if (!Tokenizer::Load(request.model_root / inventory.variant_dir() /
-                                   "tokenizer/tokenizer.json",
-                               &(*tokenizer), error)) {
-            return false;
-          }
-        }
-        KeyframeVision vision;
-        if (!image_processor::BuildKeyframeVision(
-                ref_kf.rgb, ref_kf.width, ref_kf.height, &vision, error)) {
+    const std::string cache_key =
+        MakePromptCacheKey(inventory.variant_dir(), track_prompt, ref_kf);
+    if (!GetFaceRefinePromptCache().Get(cache_key, &plan.embedding)) {
+      if (!tokenizer.has_value()) {
+        tokenizer.emplace();
+        if (!Tokenizer::Load(request.model_root / inventory.variant_dir() /
+                                 "tokenizer/tokenizer.json",
+                             &(*tokenizer), error)) {
           return false;
         }
-        std::vector<MultimodalBlock> vision_blocks{
-            {.prefix_label = "<Picture 1>: ",
-             .is_video = false,
-             .grid_h = vision.grid_h,
-             .grid_w = vision.grid_w},
-        };
-        std::vector<KeyframeVision> visions{std::move(vision)};
-        PromptEncoderTelemetry prompt_telemetry;
-        if (!EncodePromptWithVisions(inventory, *tokenizer, track_prompt,
-                                     vision_blocks, visions, cancellation,
-                                     &plan.embedding, &prompt_telemetry,
-                                     error)) {
-          if (error != nullptr && error->empty()) {
-            SetError(error,
-                     "MiniMax H3 face-refine EncodePromptWithVisions failed");
-          }
-          return false;
-        }
-        GetFaceRefinePromptCache().Put(cache_key, plan.embedding);
       }
+      KeyframeVision vision;
+      if (!image_processor::BuildKeyframeVision(
+              ref_kf.rgb, ref_kf.width, ref_kf.height, &vision, error)) {
+        return false;
+      }
+      std::vector<MultimodalBlock> vision_blocks{
+          {.prefix_label = "<Picture 1>: ",
+           .is_video = false,
+           .grid_h = vision.grid_h,
+           .grid_w = vision.grid_w},
+      };
+      std::vector<KeyframeVision> visions{std::move(vision)};
+      PromptEncoderTelemetry prompt_telemetry;
+      if (!EncodePromptWithVisions(inventory, *tokenizer, track_prompt,
+                                   vision_blocks, visions, cancellation,
+                                   &plan.embedding, &prompt_telemetry,
+                                   error)) {
+        if (error != nullptr && error->empty()) {
+          SetError(error,
+                   "MiniMax H3 face-refine EncodePromptWithVisions failed");
+        }
+        return false;
+      }
+      GetFaceRefinePromptCache().Put(cache_key, plan.embedding);
     }
 
     const int ref_lh = ref_kf.height / kH3VaeSpatialRatio;
@@ -1172,6 +1250,7 @@ bool RefineRgb24VideoFaces(
     const FaceTrack& tr = tracks[ti];
     const auto& tc = track_chunks[ti];
     const int span = tr.end_frame - tr.start_frame + 1;
+    ColorTransferEma color_ema;
     for (int f = 0; f < span; ++f) {
       // Accumulate contributing chunks for local frame f with temporal ramp
       // weights
@@ -1224,7 +1303,8 @@ bool RefineRgb24VideoFaces(
           std::span<const std::uint8_t>(
               final_patch, static_cast<std::size_t>(box.size) * box.size * 3U),
           box.size, box.x, box.y, width,
-          rgb24->data() + static_cast<std::size_t>(global_f) * frame_bytes);
+          rgb24->data() + static_cast<std::size_t>(global_f) * frame_bytes,
+          &color_ema);
     }
   }
   local_telemetry.blend_ms = Milliseconds(blend_begin, Clock::now());

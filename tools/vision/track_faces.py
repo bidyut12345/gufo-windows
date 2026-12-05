@@ -69,25 +69,27 @@ def _extract_reference_embeddings(
     ref_paths: list[str],
     detector_path: str,
     embedder_path: str,
-) -> list[list[np.ndarray]]:
+) -> tuple[list[list[np.ndarray]], list[list[int] | None]]:
     recognizer = cv2.FaceRecognizerSF.create(embedder_path, "")
     all_refs: list[list[np.ndarray]] = []
+    ref_boxes: list[list[int] | None] = []
     for path in ref_paths:
         img = cv2.imread(path, cv2.IMREAD_COLOR)
         if img is None:
             all_refs.append([])
+            ref_boxes.append(None)
             continue
+        img_h, img_w = img.shape[:2]
         faces = _detect_faces(img, detector_path, score_threshold=0.30, nms_threshold=0.35)
         if len(faces) == 0:
             faces = _detect_faces(img, detector_path, score_threshold=0.16, nms_threshold=0.35)
         if len(faces) == 0:
             # Upscale small crops / multi-view sheets cleanly if still missed
-            h, w = img.shape[:2]
-            if max(w, h) < 640:
-                scale = 640.0 / float(max(w, h))
+            if max(img_w, img_h) < 640:
+                scale = 640.0 / float(max(img_w, img_h))
                 up = cv2.resize(
                     img,
-                    (int(round(w * scale)), int(round(h * scale))),
+                    (int(round(img_w * scale)), int(round(img_h * scale))),
                     interpolation=cv2.INTER_CUBIC,
                 )
                 faces_up = _detect_faces(
@@ -98,6 +100,8 @@ def _extract_reference_embeddings(
                     faces[:, 0:4] /= scale
                     faces[:, 4:14] /= scale
         feats: list[np.ndarray] = []
+        best_box: list[int] | None = None
+        best_score = -1.0
         for row in faces:
             try:
                 aligned = recognizer.alignCrop(img, row)
@@ -105,8 +109,25 @@ def _extract_reference_embeddings(
                 feats.append(_l2_normalize(feat))
             except Exception:
                 continue
+            score = float(row[14])
+            if score > best_score:
+                fx, fy, fw, fh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                if fw >= 8.0 and fh >= 8.0 and min(img_w, img_h) >= 16:
+                    side = min(
+                        min(img_w, img_h),
+                        max(16, int(round(max(fw, fh) * 2.0))),
+                    )
+                    if side % 2 != 0 and side + 1 <= min(img_w, img_h):
+                        side += 1
+                    cx = fx + 0.5 * fw
+                    cy = fy + 0.45 * fh
+                    x0 = max(0, min(img_w - side, int(round(cx - 0.5 * side))))
+                    y0 = max(0, min(img_h - side, int(round(cy - 0.5 * side))))
+                    best_box = [x0, y0, side]
+                    best_score = score
         all_refs.append(feats)
-    return all_refs
+        ref_boxes.append(best_box)
+    return all_refs, ref_boxes
 
 
 def _ema_bidirectional(vals: np.ndarray, alpha: float = 0.28) -> np.ndarray:
@@ -130,8 +151,9 @@ def _build_tracks(
     frame_count: int,
     detector_path: str,
     embedder_path: str,
+    expected_refs: int = 1,
 ) -> list[dict[str, Any]]:
-    max_side = 640
+    max_side = 1024
     det_scale = 1.0
     det_w, det_h = width, height
     if max(width, height) > max_side:
@@ -143,7 +165,15 @@ def _build_tracks(
         detector_path,
         "",
         (det_w, det_h),
-        score_threshold=0.28,
+        score_threshold=0.24,
+        nms_threshold=0.35,
+        top_k=5000,
+    )
+    fallback_detector = cv2.FaceDetectorYN.create(
+        detector_path,
+        "",
+        (det_w, det_h),
+        score_threshold=0.14,
         nms_threshold=0.35,
         top_k=5000,
     )
@@ -176,6 +206,33 @@ def _build_tracks(
                 else bgr
             )
             _, faces = detector.detect(det_img)
+            primary_count = 0 if faces is None else len(faces)
+            recent_tracks = sum(1 for tr in tracks if 0 < (t - tr["last_frame"]) <= 6)
+            needed_faces = max(recent_tracks, expected_refs)
+            if primary_count < needed_faces:
+                _, fb_faces = fallback_detector.detect(det_img)
+                if fb_faces is not None and len(fb_faces) > 0:
+                    fb_arr = np.asarray(fb_faces, dtype=np.float32)
+                    if primary_count == 0:
+                        faces = fb_arr
+                    else:
+                        prim_arr = np.asarray(faces, dtype=np.float32)
+                        merged = [prim_arr]
+                        for fb_row in fb_arr:
+                            fcx = float(fb_row[0]) + 0.5 * float(fb_row[2])
+                            fcy = float(fb_row[1]) + 0.5 * float(fb_row[3])
+                            fsize = max(float(fb_row[2]), float(fb_row[3]))
+                            overlaps = False
+                            for p_row in prim_arr:
+                                pcx = float(p_row[0]) + 0.5 * float(p_row[2])
+                                pcy = float(p_row[1]) + 0.5 * float(p_row[3])
+                                psize = max(float(p_row[2]), float(p_row[3]))
+                                if math.hypot(fcx - pcx, fcy - pcy) < 0.55 * max(8.0, fsize, psize):
+                                    overlaps = True
+                                    break
+                            if not overlaps:
+                                merged.append(fb_row.reshape(1, -1))
+                        faces = np.vstack(merged)
             if faces is None or len(faces) == 0:
                 continue
 
@@ -393,11 +450,26 @@ def _assign_references(
                 chosen_ref = [r1, r0]
                 chosen_sim = [float(sim_mat[0, r1]), float(sim_mat[1, r0])]
 
+    # If any tracks fell below 0.12 (e.g. severely melted faces), fall back to
+    # spatial/best-remaining assignment instead of silently dropping them.
+    low_sim_tracks = [ti for ti in range(len(tracks)) if chosen_sim[ti] < 0.12]
+    if low_sim_tracks and len(non_empty_refs) > 1:
+        used_refs_high = {
+            chosen_ref[ti] for ti in range(len(tracks)) if chosen_sim[ti] >= 0.12
+        }
+        unused_refs = [r for r in non_empty_refs if r not in used_refs_high]
+        for ti in low_sim_tracks:
+            if unused_refs:
+                best_unused = max(unused_refs, key=lambda r: sim_mat[ti, r])
+                chosen_ref[ti] = best_unused
+                chosen_sim[ti] = float(sim_mat[ti, best_unused])
+                unused_refs.remove(best_unused)
+
     assigned: list[tuple[dict[str, Any], int, float]] = []
     for ti, tr in enumerate(tracks):
-        if chosen_sim[ti] < 0.12:
-            continue
-        assigned.append((tr, chosen_ref[ti], chosen_sim[ti]))
+        ref_idx = chosen_ref[ti] if chosen_ref[ti] >= 0 else non_empty_refs[0]
+        sim_score = max(0.0, float(chosen_sim[ti]))
+        assigned.append((tr, ref_idx, sim_score))
     return assigned
 
 
@@ -462,7 +534,9 @@ def main() -> int:
     parser.add_argument("--refs", nargs="+", required=True)
     args = parser.parse_args()
 
-    ref_feats = _extract_reference_embeddings(args.refs, args.detector, args.embedder)
+    ref_feats, ref_face_boxes = _extract_reference_embeddings(
+        args.refs, args.detector, args.embedder
+    )
     tracks = _build_tracks(
         args.raw_rgb,
         args.width,
@@ -470,6 +544,7 @@ def main() -> int:
         args.frames,
         args.detector,
         args.embedder,
+        expected_refs=len(args.refs),
     )
     assigned = _assign_references(tracks, ref_feats)
 
@@ -486,7 +561,7 @@ def main() -> int:
             }
         )
 
-    json.dump({"tracks": out_tracks}, sys.stdout)
+    json.dump({"tracks": out_tracks, "ref_face_boxes": ref_face_boxes}, sys.stdout)
     return 0
 
 

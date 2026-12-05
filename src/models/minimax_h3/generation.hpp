@@ -41,23 +41,20 @@ struct GenerationParameters {
   int ref_max_vision_tokens{4096};
   bool disable_teacache{false};
   bool dense_attention{false};
-  float hf_detail_boost{0.0F};
-  float hf_detail_start_ratio{0.60F};
+  float hf_detail_boost{0.18F};
+  float hf_detail_start_ratio{0.70F};
   bool face_refine{false};
-  float face_refine_denoise{0.35F};
-  int face_refine_steps{2};
+  float face_refine_denoise{0.45F};
+  int face_refine_steps{6};
   int face_refine_size{384};
-  float segment_seconds{5.0F};
-  int overlap_latents{kH3DefaultOverlapLatents};
   std::vector<int> selected_frames;
-  std::vector<std::string> segment_prompts;
 };
 
 [[nodiscard]] std::optional<GenerationParameters> ResolveGenerationPreset(
     std::string_view name, std::string* error = nullptr);
 /// HTTP duration at 24 fps, snapped upward to the official VAE frame grid.
-/// The aligned result must fit in 5..60 seconds (multi-segment FL2VA chaining
-/// beyond 345 frames). "1" selects the existing 22-frame diagnostic extension.
+/// The aligned result must fit in 5..14.375 seconds (345 frames max).
+/// "1" selects the existing 22-frame diagnostic extension.
 [[nodiscard]] std::optional<int> ResolveDurationFrames(
     std::string_view seconds, std::string* error = nullptr);
 /// Canvas for a keyframe-conditioned request, by the released rule: the
@@ -180,18 +177,7 @@ using GenerationProgress = void (*)(std::string_view phase, int completed,
                                      GenerationTelemetry* telemetry,
                                      std::string* error = nullptr);
 
-struct AudioSplicePiece {
-  AudioWaveform waveform;
-  int overlap_with_prev_samples{0};
-};
 
-void SpliceAudioWaveforms(std::span<const AudioSplicePiece> pieces,
-                          AudioWaveform* out);
-
-[[nodiscard]] std::vector<std::string> ResolveSegmentPrompts(
-    std::string_view full_prompt,
-    std::span<const std::string> explicit_segment_prompts,
-    std::span<const int> segment_frames, int overlap_pixel_frames);
 
 [[nodiscard]] std::string GenerationTelemetryJson(
     const GenerationTelemetry& telemetry);

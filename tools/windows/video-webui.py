@@ -510,6 +510,47 @@ textarea { min-height: 104px; resize: vertical; }
   height: auto;
   border-radius: 8px;
 }
+.preset-bar {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 6px;
+}
+@media (max-width: 680px) { .preset-grid { grid-template-columns: 1fr; } }
+.preset-card {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.preset-card:hover { border-color: var(--accent); }
+.preset-card.active {
+  border-color: var(--accent);
+  background: rgba(124, 92, 255, .14);
+}
+.preset-title { font-size: 12px; font-weight: 700; display: block; }
+.preset-desc { font-size: 11px; color: var(--muted); display: block; margin-top: 2px; line-height: 1.3; }
+.warn-note {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 11px;
+  background: rgba(245, 158, 11, .12);
+  border: 1px solid rgba(245, 158, 11, .45);
+  color: #fbbf24;
+  display: none;
+}
 </style>
 </head>
 <body>
@@ -550,8 +591,8 @@ textarea { min-height: 104px; resize: vertical; }
             <select id="upscaleMode">
               <option value="fast" selected>Fast AI (ESPCN)</option>
               <option value="quality">Quality AI (Real-ESRGAN)</option>
-              <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-              <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+              <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+              <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
             </select>
           </div>
         </div>
@@ -559,6 +600,26 @@ textarea { min-height: 104px; resize: vertical; }
       </div>
 
       <div id="genFieldsWrap">
+      <div class="preset-bar" id="quickProfileBar">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span style="font-size:12px;font-weight:700;color:var(--text);">Quick Quality Profile</span>
+          <span id="qProfileSummary" class="small-note" style="margin:0;">35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · HF 0.18</span>
+        </div>
+        <div class="preset-grid">
+          <button type="button" class="preset-card active" data-qprofile="balanced">
+            <span class="preset-title">Balanced (Recommended)</span>
+            <span class="preset-desc">35 steps · CFG 3.0 · Real skin + fast hybrid attention</span>
+          </button>
+          <button type="button" class="preset-card" data-qprofile="comfy">
+            <span class="preset-title">ComfyUI Max Face Fidelity</span>
+            <span class="preset-desc">35 steps · CFG 3.5 · Dense Attn · TeaCache off</span>
+          </button>
+          <button type="button" class="preset-card" data-qprofile="fast">
+            <span class="preset-title">Fast Preview</span>
+            <span class="preset-desc">20 steps · CFG 1.0 · Quick draft check</span>
+          </button>
+        </div>
+      </div>
       <div id="editSection" style="display:none;margin-bottom:12px;">
         <label for="editVideo">Source Video to Edit (&lt;Video 1&gt;, MP4/MOV/WebM)</label>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -745,10 +806,10 @@ textarea { min-height: 104px; resize: vertical; }
         <div>
           <label for="steps">Steps</label>
           <select id="steps">
-            <option value="50" selected>50 steps (Exact)</option>
+            <option value="50">50 steps (Exact)</option>
             <option value="45">45 steps (Very High)</option>
             <option value="40">40 steps (High)</option>
-            <option value="35">35 steps (Detailed)</option>
+            <option value="35" selected>35 steps (Detailed)</option>
             <option value="30">30 steps (Balanced)</option>
             <option value="25">25 steps (Standard)</option>
             <option value="20">20 steps (Fast)</option>
@@ -763,8 +824,8 @@ textarea { min-height: 104px; resize: vertical; }
 
       <div class="row">
         <div>
-          <label for="seconds">Duration (seconds: 1, or 5–300)</label>
-          <input id="seconds" type="number" min="1" max="300.542" step="0.125" value="5">
+          <label for="seconds">Duration (seconds: 1, or 5–14.375)</label>
+          <input id="seconds" type="number" min="1" max="14.375" step="0.125" value="5">
         </div>
         <div>
           <label for="seed">Seed (empty = 42)</label>
@@ -772,30 +833,11 @@ textarea { min-height: 104px; resize: vertical; }
         </div>
       </div>
 
-      <label for="cfgScale">CFG Scale (1.0 = silent/video-only; 3.5–4.5 recommended for clear speech/audio)</label>
-      <input id="cfgScale" type="number" min="1" max="20" step="0.5" value="1">
-
-      <div class="row">
-        <div>
-          <label for="segmentSeconds">Segment (seconds for &gt;14s, optional, default 5)</label>
-          <input id="segmentSeconds" type="number" min="1" max="14.375" step="0.5" placeholder="5">
-        </div>
-        <div>
-          <label for="overlapLatents">Overlap Latents (0 = off, 2–22, default 7)</label>
-          <input id="overlapLatents" type="number" min="0" max="22" step="1" value="7" placeholder="7">
-        </div>
-      </div>
-      <div class="small-note" style="margin-top:4px;">
-        <strong>Segment &amp; Overlap (&gt;14s videos):</strong> <em>Segment</em> sets the chunk length (default 5s). <em>Overlap Latents</em> carries tail video &amp; audio context into the next segment so speech, music, and motion stay continuous instead of cutting at boundaries. Set <code>0</code> to turn overlap off (1-frame chaining only), or <code>2–22</code> which snaps to the Video VAE phase grid (<code>5k+2</code>): <code>2</code> (~0.21s / 5f), <code>7</code> (~0.92s / 22f, default), <code>12</code> (~1.63s / 39f), <code>17</code> (~2.33s / 56f), <code>22</code> (~3.04s / 73f). Higher values give smoother transitions at the cost of extra segments.<br>
-        <strong>Continuous Prompting:</strong> Write shot/timestamp beats (<code>[Shot 1] ... [Shot 2] ...</code>, <code>Shot 1 (0-5s): ...</code>, <code>[0-5s] ...</code>) or separate shots with <code>---</code> / <code>|||</code>, or let Auto-storyboard / chronological splitting advance each segment so the first 5s never repeats.
-      </div>
-      <label class="swap-check" style="margin-top:6px;">
-        <input id="autoStoryboard" type="checkbox" checked>
-        <span>Auto-storyboard &gt;14s prompt into continuous scenes (uses VLM if configured)</span>
-      </label>
+      <label for="cfgScale">CFG Scale (1.0 = off; 3.0–3.5 prevents duplicate people/limbs + clears audio)</label>
+      <input id="cfgScale" type="number" min="1" max="20" step="0.5" value="3.0">
 
       <label for="negativePrompt">Negative Prompt (used when CFG &gt; 1.0)</label>
-      <textarea id="negativePrompt" style="min-height:54px;">blurry, out of focus, distorted, deformed, bad anatomy, extra limbs, low quality, worst quality, artifacts, watermark, text, overexposed, flickering</textarea>
+      <textarea id="negativePrompt" style="min-height:54px;">duplicate person, extra limbs, extra fingers, fused bodies, deformed anatomy, distorted face, waxy plastic skin, blurry, out of focus, low quality, worst quality, artifacts, watermark, text, overexposed, flickering</textarea>
 
       <label for="modelName">Model ID</label>
       <input id="modelName" type="text" value="DEFAULT_MODEL_PLACEHOLDER">
@@ -847,14 +889,14 @@ textarea { min-height: 104px; resize: vertical; }
         <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text);">Ref2VA Identity, Precision &amp; Face Detailer Controls</summary>
         <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;">
           <label class="swap-check"><input id="vaeFp32" type="checkbox"><span>FP32 3D VAE Decoder (slow debug; BF16 default)</span></label>
-          <label class="swap-check"><input id="refTokenUpscale" type="checkbox"><span>Preserve High-Res Reference Latents (&ge;768px)</span></label>
+          <label class="swap-check"><input id="refTokenUpscale" type="checkbox" checked><span>Preserve High-Res Reference Latents (&ge;768px)</span></label>
           <label class="swap-check"><input id="noTeacache" type="checkbox"><span>Disable TeaCache (exact Ref2VA attention)</span></label>
-          <label class="swap-check"><input id="denseAttention" type="checkbox"><span>Force Dense Attention</span></label>
+          <label class="swap-check"><input id="denseAttention" type="checkbox"><span>Force Dense Attention (every step)</span></label>
         </div>
         <div class="row" style="margin-top:8px;">
           <div>
-            <label for="hfDetailBoost">Late-Step HF Detail Boost (0–1.5)</label>
-            <input id="hfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0.35">
+            <label for="hfDetailBoost">Late-Step HF Detail Boost (0–1.5, default 0.18)</label>
+            <input id="hfDetailBoost" type="number" min="0" max="1.5" step="0.02" value="0.18">
           </div>
           <div style="display:flex;align-items:flex-end;">
             <label class="swap-check" style="margin:0 0 8px;"><input id="faceRefine" type="checkbox"><span>Enable Face RoI Refine Pass</span></label>
@@ -871,25 +913,22 @@ textarea { min-height: 104px; resize: vertical; }
           </div>
           <div>
             <label for="faceRefineDenoise">Face Refine Denoise (0.05–0.95)</label>
-            <input id="faceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+            <input id="faceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.45">
           </div>
           <div>
             <label for="faceRefineSteps">Face Refine Steps (2–32)</label>
-            <input id="faceRefineSteps" type="number" min="2" max="32" step="1" value="2">
+            <input id="faceRefineSteps" type="number" min="2" max="32" step="1" value="6">
           </div>
         </div>
+        <div id="faceRefineWarning" class="warn-note">Face RoI Refine requires at least one Reference Image below (otherwise face refinement has no target identity to match).</div>
         <details id="ref2vaGuideDetails" style="margin-top:10px;padding:8px 10px;background:var(--panel);border:1px solid var(--border);border-radius:6px;">
           <summary style="cursor:pointer;font-size:11px;font-weight:600;color:var(--muted);">Guide: What these controls do</summary>
           <ul style="margin:6px 0 0 16px;padding:0;font-size:11px;line-height:1.45;color:var(--muted);">
-            <li><strong>FP32 3D VAE Decoder</strong>: Forces scalar FP32 VAE instead of BF16 WMMA (~10–20&times; slower on gfx1151). Leave unchecked for fast BF16 + FP32 accumulation.</li>
-            <li><strong>Preserve High-Res Reference Latents (&ge;768px)</strong>: Keeps reference images at &ge;768px latent resolution even on 480p/576p video. Useful for &ge;576p multi-ref shots; adds DiT attention time.</li>
-            <li><strong>Disable TeaCache</strong>: Turns off step-caching so every DiT step computes full attention. Improves facial/temporal consistency on fast motion, at slower speed.</li>
-            <li><strong>Force Dense Attention</strong>: Uses full dense attention instead of sparse approximations for maximum identity lock on complex multi-reference shots (more compute/VRAM).</li>
-            <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Boosts high-frequency detail in final denoising steps to sharpen eyes and lips without oversaturating the frame (0 = off, 0.25&ndash;0.45 recommended).</li>
-            <li><strong>Face RoI Refine Pass</strong>: Tracks each face across frames, crops/upscales to the selected Face Refine Size, runs a short conditioned pass, and blends back. Ideal for wide/full-body shots (close-ups are skipped automatically).</li>
-            <li><strong>Face Refine Size (256 / 384 / 512)</strong>: Crop resolution for the RoI pass. 384&times;384 is the balanced default (~2.5&times; faster attention than 512&times;512); 256&times;256 is fastest.</li>
-            <li><strong>Face Refine Denoise (0.05&ndash;0.95)</strong>: How much the Face RoI pass alters the base face. 0.25&ndash;0.35 preserves exact pose/lighting while sharpening features.</li>
-            <li><strong>Face Refine Steps (2&ndash;32)</strong>: Denoising steps per face crop during the RoI pass (2 is fast default; 4&ndash;6 gives higher detail).</li>
+            <li><strong>Preserve High-Res Reference Latents (&ge;768px)</strong>: Keeps reference photos crisp in latent space so eyes/skin stay sharp (recommended ON).</li>
+            <li><strong>Hybrid vs Force Dense Attention</strong>: By default, Gufo automatically uses exact dense attention on early face/layout steps and late skin-detail steps, and fast sparse attention in between. Check <em>Force Dense Attention</em> to run dense on every step (matching ComfyUI).</li>
+            <li><strong>Disable TeaCache</strong>: Disables step residual caching; every step computes all 50 DiT blocks.</li>
+            <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Adds natural pore/eye crispness in late steps (<code>0.18</code> default; set <code>0</code> to turn off).</li>
+            <li><strong>Face RoI Refine Pass</strong>: Tracks each face, crops/upscales to Face Refine Size (default <code>384&times;384</code>), runs a <code>6</code>-step conditioned portrait pass (<code>0.45</code> denoise), and blends seamlessly.</li>
           </ul>
         </details>
       </details>
@@ -925,8 +964,8 @@ textarea { min-height: 104px; resize: vertical; }
           <select id="genUpscaleMode">
             <option value="quality" selected>Quality AI (Real-ESRGAN)</option>
             <option value="fast">Fast AI (ESPCN)</option>
-            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
           </select>
         </div>
       </div>
@@ -1006,8 +1045,8 @@ textarea { min-height: 104px; resize: vertical; }
           <select id="editQUpscaleMode">
             <option value="fast">Fast AI (ESPCN)</option>
             <option value="quality">Quality AI (Real-ESRGAN)</option>
-            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
           </select>
         </div>
       </div>
@@ -1042,8 +1081,8 @@ textarea { min-height: 104px; resize: vertical; }
       </div>
       <div class="row">
         <div>
-          <label for="editQSeconds">Duration (seconds)</label>
-          <input id="editQSeconds" type="number" min="1" max="300.542" step="0.125">
+          <label for="editQSeconds">Duration (seconds: 1, or 5–14.375)</label>
+          <input id="editQSeconds" type="number" min="1" max="14.375" step="0.125">
         </div>
         <div>
           <label for="editQSeed">Seed (empty = 42)</label>
@@ -1062,21 +1101,7 @@ textarea { min-height: 104px; resize: vertical; }
       </div>
       <label for="editQModel">Model ID</label>
       <input id="editQModel" type="text">
-      <div class="row">
-        <div>
-          <label for="editQSegmentSeconds">Segment (s, &gt;14s, default 5)</label>
-          <input id="editQSegmentSeconds" type="number" min="1" max="14.375" step="0.5" placeholder="5">
-        </div>
-        <div>
-          <label for="editQOverlapLatents">Overlap Latents (0 = off, 2–22, default 7)</label>
-          <input id="editQOverlapLatents" type="number" min="0" max="22" step="1" placeholder="7">
-        </div>
-      </div>
-      <div class="small-note" style="margin-top:4px;">
-        Segment chunk length &amp; tail context overlap (<code>0</code> = off, or snaps to <code>2, 7, 12, 17, 22</code> latents; <code>7</code> &asymp; 0.92s keeps audio/motion smooth across chunks).
-      </div>
       <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;">
-        <label class="swap-check" style="margin:0;"><input id="editQAutoStoryboard" type="checkbox" checked><span>Auto-storyboard &gt;14s prompt into continuous scenes</span></label>
         <label class="swap-check" style="margin:0;"><input id="editQStepReuse" type="checkbox"><span>Step reuse (~2× faster)</span></label>
         <label class="swap-check" style="margin:0;"><input id="editQMatchAspect" type="checkbox"><span>Match first/last frame aspect</span></label>
       </div>
@@ -1137,8 +1162,8 @@ textarea { min-height: 104px; resize: vertical; }
           <select id="editQPostUpscaleMode">
             <option value="quality">Quality AI (Real-ESRGAN)</option>
             <option value="fast">Fast AI (ESPCN)</option>
-            <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-            <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+            <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+            <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
           </select>
         </div>
       </div>
@@ -1153,7 +1178,7 @@ textarea { min-height: 104px; resize: vertical; }
         <div class="row" style="margin-top:6px;">
           <div>
             <label for="editQHfDetailBoost">HF Detail Boost</label>
-            <input id="editQHfDetailBoost" type="number" min="0" max="1.5" step="0.05" value="0">
+            <input id="editQHfDetailBoost" type="number" min="0" max="1.5" step="0.02" value="0.18">
           </div>
           <div style="display:flex;align-items:flex-end;">
             <label class="swap-check" style="margin:0 0 8px;"><input id="editQFaceRefine" type="checkbox"><span>Face RoI Refine</span></label>
@@ -1170,11 +1195,11 @@ textarea { min-height: 104px; resize: vertical; }
           </div>
           <div>
             <label for="editQFaceRefineDenoise">Face Refine Denoise</label>
-            <input id="editQFaceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+            <input id="editQFaceRefineDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.45">
           </div>
           <div>
             <label for="editQFaceRefineSteps">Face Refine Steps</label>
-            <input id="editQFaceRefineSteps" type="number" min="2" max="32" step="1" value="2">
+            <input id="editQFaceRefineSteps" type="number" min="2" max="32" step="1" value="6">
           </div>
         </div>
       </div>
@@ -1229,8 +1254,8 @@ textarea { min-height: 104px; resize: vertical; }
     <select id="upDlgMode">
       <option value="fast">Fast AI (ESPCN)</option>
       <option value="quality" selected>Quality AI (Real-ESRGAN)</option>
-      <option value="seedvr2-3b">SeedVR2 3B (Q8_0, Gufo)</option>
-      <option value="seedvr2-7b">SeedVR2 7B (Q8_0, Gufo)</option>
+      <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
+      <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
     </select>
     <div id="upDlgStepsWrap" style="display:none;">
       <label for="upDlgSteps">Steps (SeedVR2 Diffusion Steps)</label>
@@ -2288,6 +2313,7 @@ function renderRefList() {
     row.append(img, info, btns);
     container.appendChild(row);
   });
+  if (typeof updateFaceRefineWarning === "function") updateFaceRefineWarning();
 }
 
 $("addRefBtn").onclick = () => $("refPicker").click();
@@ -3311,6 +3337,7 @@ function renderEditRefList() {
     row.append(img, info, btns);
     container.appendChild(row);
   });
+  if (typeof updateFaceRefineWarning === "function") updateFaceRefineWarning();
 }
 
 function populateEditModalLoras(selected) {
@@ -3492,7 +3519,6 @@ function populateGenModalFields(p) {
   $("editQCfgScale").value = String(p.cfg_scale || 1.0);
   $("editQActiveBlocks").value = String(p.active_blocks || 50);
   $("editQModel").value = p.model || "minimax-h3";
-  if ($("editQAutoStoryboard")) $("editQAutoStoryboard").checked = p.auto_storyboard !== undefined ? Boolean(p.auto_storyboard) : true;
   $("editQStepReuse").checked = Boolean(p.step_reuse);
   $("editQMatchAspect").checked = Boolean(p.match_aspect);
   if ($("editQChainPrevLastFrame")) $("editQChainPrevLastFrame").checked = Boolean(p.chain_last_frame);
@@ -3502,13 +3528,11 @@ function populateGenModalFields(p) {
   $("editQRefTokenUpscale").checked = p.ref_token_upscale !== undefined ? Boolean(p.ref_token_upscale) : true;
   $("editQNoTeacache").checked = Boolean(p.disable_teacache);
   $("editQDenseAttention").checked = Boolean(p.dense_attention);
-  $("editQHfDetailBoost").value = String(p.hf_detail_boost !== undefined ? p.hf_detail_boost : 0);
+  $("editQHfDetailBoost").value = String(p.hf_detail_boost !== undefined && p.hf_detail_boost !== null ? p.hf_detail_boost : 0.18);
   $("editQFaceRefine").checked = Boolean(p.face_refine);
   $("editQFaceRefineSize").value = String(p.face_refine_size !== undefined && p.face_refine_size !== null ? p.face_refine_size : 384);
-  $("editQFaceRefineDenoise").value = String(p.face_refine_denoise !== undefined ? p.face_refine_denoise : 0.35);
-  $("editQFaceRefineSteps").value = String(p.face_refine_steps !== undefined ? p.face_refine_steps : 2);
-  $("editQSegmentSeconds").value = p.segment_seconds !== undefined && p.segment_seconds !== null ? String(p.segment_seconds) : "";
-  $("editQOverlapLatents").value = p.overlap_latents !== undefined && p.overlap_latents !== null ? String(p.overlap_latents) : "";
+  $("editQFaceRefineDenoise").value = String(p.face_refine_denoise !== undefined && p.face_refine_denoise !== null ? p.face_refine_denoise : 0.45);
+  $("editQFaceRefineSteps").value = String(p.face_refine_steps !== undefined && p.face_refine_steps !== null ? p.face_refine_steps : 6);
   populateEditModalLoras(p.loras);
 }
 
@@ -3627,7 +3651,6 @@ function readGenModalPayload() {
     cfg_scale: Math.min(20, Math.max(1, parseFloat($("editQCfgScale").value) || 1.0)),
     active_blocks: Math.min(50, Math.max(3, parseInt($("editQActiveBlocks").value, 10) || 50)),
     model: $("editQModel").value.trim() || "minimax-h3",
-    auto_storyboard: $("editQAutoStoryboard") ? $("editQAutoStoryboard").checked : true,
     step_reuse: $("editQStepReuse").checked,
     match_aspect: $("editQMatchAspect").checked,
     chain_last_frame: $("editQChainPrevLastFrame") ? $("editQChainPrevLastFrame").checked : false,
@@ -3637,18 +3660,17 @@ function readGenModalPayload() {
     ref_token_upscale: $("editQRefTokenUpscale").checked,
     disable_teacache: $("editQNoTeacache").checked,
     dense_attention: $("editQDenseAttention").checked,
-    hf_detail_boost: Math.min(2.0, Math.max(0.0, parseFloat($("editQHfDetailBoost").value) || 0)),
+    hf_detail_boost: (() => {
+      const v = parseFloat($("editQHfDetailBoost").value);
+      return Number.isFinite(v) ? Math.min(2.0, Math.max(0.0, v)) : 0.18;
+    })(),
     face_refine: $("editQFaceRefine").checked,
     face_refine_size: parseInt($("editQFaceRefineSize").value, 10) || 384,
-    face_refine_denoise: Math.min(0.95, Math.max(0.05, parseFloat($("editQFaceRefineDenoise").value) || 0.35)),
-    face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFaceRefineSteps").value, 10) || 2)),
-    segment_seconds: $("editQSegmentSeconds").value.trim() ? Math.min(14.375, Math.max(1, parseFloat($("editQSegmentSeconds").value) || 5)) : null,
-    overlap_latents: (() => {
-      const raw = $("editQOverlapLatents").value.trim();
-      if (!raw) return null;
-      const n = parseInt(raw, 10);
-      return Number.isFinite(n) ? Math.min(22, Math.max(0, n)) : null;
+    face_refine_denoise: (() => {
+      const v = parseFloat($("editQFaceRefineDenoise").value);
+      return Number.isFinite(v) ? Math.min(0.95, Math.max(0.05, v)) : 0.45;
     })(),
+    face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFaceRefineSteps").value, 10) || 6)),
   };
   const loras = readEditModalLoras();
   if (loras !== undefined) payload.loras = loras;
@@ -3863,11 +3885,19 @@ $("runBtn").onclick = async () => {
   const refTokenUpscale = $("refTokenUpscale") ? $("refTokenUpscale").checked : true;
   const noTeacache = $("noTeacache") ? $("noTeacache").checked : false;
   const denseAttention = $("denseAttention") ? $("denseAttention").checked : false;
-  const hfDetailBoost = Math.min(2.0, Math.max(0.0, parseFloat($("hfDetailBoost") ? $("hfDetailBoost").value : "0") || 0));
+  const hfParsed = parseFloat($("hfDetailBoost") ? $("hfDetailBoost").value : "0.18");
+  const hfDetailBoost = Number.isFinite(hfParsed) ? Math.min(2.0, Math.max(0.0, hfParsed)) : 0.18;
   const faceRefine = $("faceRefine") ? $("faceRefine").checked : false;
   const faceRefineSize = parseInt($("faceRefineSize") ? $("faceRefineSize").value : "384", 10) || 384;
-  const faceRefineDenoise = Math.min(0.95, Math.max(0.05, parseFloat($("faceRefineDenoise") ? $("faceRefineDenoise").value : "0.35") || 0.35));
-  const faceRefineSteps = Math.min(32, Math.max(2, parseInt($("faceRefineSteps") ? $("faceRefineSteps").value : "2", 10) || 2));
+  const frDenoiseParsed = parseFloat($("faceRefineDenoise") ? $("faceRefineDenoise").value : "0.45");
+  const faceRefineDenoise = Number.isFinite(frDenoiseParsed) ? Math.min(0.95, Math.max(0.05, frDenoiseParsed)) : 0.45;
+  const faceRefineSteps = Math.min(32, Math.max(2, parseInt($("faceRefineSteps") ? $("faceRefineSteps").value : "6", 10) || 6));
+
+  if (faceRefine && refFiles.length === 0) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = "Error: Face RoI Refine requires at least one Reference Image (add one under Reference Images, or uncheck Face RoI Refine).";
+    return;
+  }
 
   const gufoOpts = {
     preset,
@@ -3875,30 +3905,16 @@ $("runBtn").onclick = async () => {
     lock_resolution: !matchAspect,
     step_reuse: stepReuse,
     vae_fp32: vaeFp32,
-    ref_token_upscale: refTokenUpscale
+    ref_token_upscale: refTokenUpscale,
+    hf_detail_boost: hfDetailBoost
   };
   if (noTeacache) gufoOpts.disable_teacache = true;
   if (denseAttention) gufoOpts.dense_attention = true;
-  if (hfDetailBoost > 0.0) gufoOpts.hf_detail_boost = hfDetailBoost;
   if (faceRefine) {
     gufoOpts.face_refine = true;
     gufoOpts.face_refine_denoise = faceRefineDenoise;
     gufoOpts.face_refine_steps = faceRefineSteps;
     gufoOpts.face_refine_size = faceRefineSize;
-  }
-  const segSecRaw = ($("segmentSeconds") ? $("segmentSeconds").value.trim() : "");
-  if (segSecRaw) {
-    const segSec = parseFloat(segSecRaw);
-    if (Number.isFinite(segSec) && segSec >= 1 && segSec <= 14.375) {
-      gufoOpts.segment_seconds = segSec;
-    }
-  }
-  const ovLatRaw = ($("overlapLatents") ? $("overlapLatents").value.trim() : "");
-  if (ovLatRaw) {
-    const ovLat = parseInt(ovLatRaw, 10);
-    if (Number.isFinite(ovLat) && ovLat >= 0 && ovLat <= 22) {
-      gufoOpts.overlap_latents = ovLat;
-    }
   }
   if (cfgScale > 1.0) gufoOpts.cfg_scale = cfgScale;
   if (activeBlocks < 50 && !(stepReuse && activeBlocks === 45)) {
@@ -3911,7 +3927,6 @@ $("runBtn").onclick = async () => {
   if (seedStr) gufoOpts.seed = parseInt(seedStr, 10);
 
   const chainLastFrame = Boolean(activeTab === "gen" && !firstFile && $("chainPrevLastFrame") && $("chainPrevLastFrame").checked);
-  const autoStoryboard = Boolean($("autoStoryboard") ? $("autoStoryboard").checked : true);
   const postUpscaleTarget = $("genUpscaleTarget") ? $("genUpscaleTarget").value : "none";
   const postUpscaleMode = $("genUpscaleMode") ? $("genUpscaleMode").value : "quality";
   const loras = selectedLoras();
@@ -3928,7 +3943,6 @@ $("runBtn").onclick = async () => {
       form.append("steps", String(steps));
       form.append("step_reuse", stepReuse ? "1" : "0");
       form.append("gufo", JSON.stringify(gufoOpts));
-      form.append("auto_storyboard", autoStoryboard ? "1" : "0");
       if (chainLastFrame) form.append("chain_last_frame", "1");
       if (postUpscaleTarget && postUpscaleTarget !== "none") {
         form.append("post_upscale_target", postUpscaleTarget);
@@ -3949,7 +3963,6 @@ $("runBtn").onclick = async () => {
         seconds: parseFloat(seconds),
         steps,
         step_reuse: stepReuse,
-        auto_storyboard: autoStoryboard,
         gufo: gufoOpts,
       };
       if (chainLastFrame) payload.chain_last_frame = true;
@@ -3975,6 +3988,91 @@ $("runBtn").onclick = async () => {
     $("statusBar").textContent = `Error: ${err.message}`;
   }
 };
+
+function updateFaceRefineWarning() {
+  const warn = $("faceRefineWarning");
+  if (!warn) return;
+  const enabled = Boolean($("faceRefine") && $("faceRefine").checked);
+  const hasSwapRefs = activeTab === "swap" && swapChars.some((ch) => ch.selected && effectiveSwapFile(ch));
+  const hasRefs = refItems.length > 0 || hasSwapRefs;
+  warn.style.display = (enabled && !hasRefs) ? "block" : "none";
+}
+
+function applyQuickQualityProfile(name) {
+  const profiles = {
+    balanced: {
+      steps: "35",
+      cfg: "3.0",
+      refUpscale: true,
+      noTeacache: false,
+      denseAttention: false,
+      hf: "0.18",
+      faceSize: "384",
+      faceDenoise: "0.45",
+      faceSteps: "6",
+      faceRefine: refItems.length > 0 ? true : null,
+      summary: "35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · HF 0.18",
+    },
+    comfy: {
+      steps: "35",
+      cfg: "3.5",
+      refUpscale: true,
+      noTeacache: true,
+      denseAttention: true,
+      hf: "0.18",
+      faceSize: "384",
+      faceDenoise: "0.45",
+      faceSteps: "6",
+      faceRefine: refItems.length > 0 ? true : null,
+      summary: "35 steps · CFG 3.5 · Dense Attention · TeaCache Off · Max Face Fidelity",
+    },
+    fast: {
+      steps: "20",
+      cfg: "1.0",
+      refUpscale: true,
+      noTeacache: false,
+      denseAttention: false,
+      hf: "0.18",
+      faceSize: "384",
+      faceDenoise: "0.45",
+      faceSteps: "6",
+      faceRefine: false,
+      summary: "20 steps · CFG 1.0 · Fast Draft Preview",
+    },
+  };
+  const cfg = profiles[name];
+  if (!cfg) return;
+  if ($("steps")) $("steps").value = cfg.steps;
+  if ($("cfgScale")) $("cfgScale").value = cfg.cfg;
+  if ($("refTokenUpscale")) $("refTokenUpscale").checked = cfg.refUpscale;
+  if ($("noTeacache")) $("noTeacache").checked = cfg.noTeacache;
+  if ($("denseAttention")) $("denseAttention").checked = cfg.denseAttention;
+  if ($("hfDetailBoost")) $("hfDetailBoost").value = cfg.hf;
+  if ($("faceRefineSize")) $("faceRefineSize").value = cfg.faceSize;
+  if ($("faceRefineDenoise")) $("faceRefineDenoise").value = cfg.faceDenoise;
+  if ($("faceRefineSteps")) $("faceRefineSteps").value = cfg.faceSteps;
+  if (cfg.faceRefine !== null && $("faceRefine")) $("faceRefine").checked = cfg.faceRefine;
+  if ($("qProfileSummary")) $("qProfileSummary").textContent = cfg.summary;
+  document.querySelectorAll("[data-qprofile]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.qprofile === name);
+  });
+  updateFaceRefineWarning();
+}
+
+document.querySelectorAll("[data-qprofile]").forEach((btn) => {
+  btn.addEventListener("click", () => applyQuickQualityProfile(btn.dataset.qprofile));
+});
+if ($("faceRefine")) $("faceRefine").addEventListener("change", updateFaceRefineWarning);
+["steps", "cfgScale", "refTokenUpscale", "noTeacache", "denseAttention", "hfDetailBoost", "faceRefine"].forEach((id) => {
+  const el = $(id);
+  if (el) {
+    el.addEventListener("change", () => {
+      document.querySelectorAll("[data-qprofile]").forEach((btn) => btn.classList.remove("active"));
+      if ($("qProfileSummary")) $("qProfileSummary").textContent = "Custom settings";
+    });
+  }
+});
+updateFaceRefineWarning();
 </script>
 </body>
 </html>
@@ -5584,14 +5682,11 @@ def _public_queue_item(item: dict) -> dict:
         "ref_token_upscale": bool(gufo_opts.get("ref_token_upscale", True)),
         "disable_teacache": bool(gufo_opts.get("disable_teacache", False)),
         "dense_attention": bool(gufo_opts.get("dense_attention", False)),
-        "hf_detail_boost": float(gufo_opts.get("hf_detail_boost", 0.0) or 0.0),
+        "hf_detail_boost": float(gufo_opts["hf_detail_boost"]) if gufo_opts.get("hf_detail_boost") is not None else 0.18,
         "face_refine": bool(gufo_opts.get("face_refine", False)),
-        "face_refine_denoise": float(gufo_opts.get("face_refine_denoise", 0.35) or 0.35),
-        "face_refine_steps": int(gufo_opts.get("face_refine_steps", 2) or 2),
+        "face_refine_denoise": float(gufo_opts["face_refine_denoise"]) if gufo_opts.get("face_refine_denoise") is not None else 0.45,
+        "face_refine_steps": int(gufo_opts.get("face_refine_steps", 6) or 6),
         "face_refine_size": int(gufo_opts.get("face_refine_size", 384) or 384),
-        "segment_seconds": gufo_opts.get("segment_seconds"),
-        "overlap_latents": gufo_opts.get("overlap_latents"),
-        "auto_storyboard": bool(item.get("auto_storyboard", True)),
         "chain_last_frame": bool(item.get("chain_last_frame", False)),
         "chain_after_queue_id": str(item.get("chain_after_queue_id", "") or ""),
         "post_upscale_target": str(item.get("post_upscale_target", "none") or "none"),
@@ -5647,8 +5742,6 @@ def _build_result_params(item: dict) -> dict:
         "face_refine_denoise": pub["face_refine_denoise"],
         "face_refine_steps": pub["face_refine_steps"],
         "face_refine_size": pub["face_refine_size"],
-        "segment_seconds": pub["segment_seconds"],
-        "overlap_latents": pub["overlap_latents"],
         "post_upscale_target": pub["post_upscale_target"],
         "post_upscale_mode": pub["post_upscale_mode"],
     }
@@ -5665,7 +5758,7 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
     neg = str(updates.get("negative_prompt", defaults.get("negative_prompt", "")) or "").strip()
     size = str(updates.get("size", defaults.get("size", "1024x576")) or "1024x576")
     try:
-        steps = int(updates.get("steps", defaults.get("steps", 50)) or 50)
+        steps = int(updates.get("steps", defaults.get("steps", 35)) or 35)
     except (TypeError, ValueError):
         return False, "Steps must be a valid integer.", {}
     steps = max(1, min(200, steps))
@@ -5682,16 +5775,14 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
     ref_token_upscale = bool(updates.get("ref_token_upscale", base_gufo.get("ref_token_upscale", True)))
     disable_teacache = bool(updates.get("disable_teacache", base_gufo.get("disable_teacache", False)))
     dense_attention = bool(updates.get("dense_attention", base_gufo.get("dense_attention", False)))
-    hf_detail_boost = min(2.0, max(0.0, float(updates.get("hf_detail_boost", base_gufo.get("hf_detail_boost", 0.0)) or 0.0)))
+    raw_hf = updates.get("hf_detail_boost", base_gufo.get("hf_detail_boost"))
+    hf_detail_boost = min(2.0, max(0.0, float(raw_hf))) if raw_hf not in (None, "") else 0.18
     face_refine = bool(updates.get("face_refine", base_gufo.get("face_refine", False)))
-    face_refine_denoise = min(0.95, max(0.05, float(updates.get("face_refine_denoise", base_gufo.get("face_refine_denoise", 0.35)) or 0.35)))
-    face_refine_steps = min(32, max(2, int(updates.get("face_refine_steps", base_gufo.get("face_refine_steps", 2)) or 2)))
+    raw_fr_denoise = updates.get("face_refine_denoise", base_gufo.get("face_refine_denoise"))
+    face_refine_denoise = min(0.95, max(0.05, float(raw_fr_denoise))) if raw_fr_denoise not in (None, "") else 0.45
+    face_refine_steps = min(32, max(2, int(updates.get("face_refine_steps", base_gufo.get("face_refine_steps", 6)) or 6)))
     raw_face_refine_size = int(updates.get("face_refine_size", base_gufo.get("face_refine_size", 384)) or 384)
-    face_refine_size = min(1024, max(128, ((raw_face_refine_size + 16) // 32) * 32))
-    raw_seg_sec = updates.get("segment_seconds", base_gufo.get("segment_seconds"))
-    segment_seconds = min(14.375, max(1.0, float(raw_seg_sec))) if raw_seg_sec not in (None, "") else None
-    raw_ov_lat = updates.get("overlap_latents", base_gufo.get("overlap_latents"))
-    overlap_latents = min(22, max(0, int(raw_ov_lat))) if raw_ov_lat not in (None, "") else None
+    face_refine_size = min(1024, max(256, ((raw_face_refine_size + 16) // 32) * 32))
 
     is_dev = size == "256x256"
     is_ltx = model.lower().startswith("ltx")
@@ -5711,10 +5802,7 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
         gufo_opts["dense_attention"] = True
     else:
         gufo_opts.pop("dense_attention", None)
-    if hf_detail_boost > 0.0:
-        gufo_opts["hf_detail_boost"] = hf_detail_boost
-    else:
-        gufo_opts.pop("hf_detail_boost", None)
+    gufo_opts["hf_detail_boost"] = hf_detail_boost
     if face_refine:
         gufo_opts["face_refine"] = True
         gufo_opts["face_refine_denoise"] = face_refine_denoise
@@ -5725,14 +5813,6 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
         gufo_opts.pop("face_refine_denoise", None)
         gufo_opts.pop("face_refine_steps", None)
         gufo_opts.pop("face_refine_size", None)
-    if segment_seconds is not None:
-        gufo_opts["segment_seconds"] = segment_seconds
-    else:
-        gufo_opts.pop("segment_seconds", None)
-    if overlap_latents is not None:
-        gufo_opts["overlap_latents"] = overlap_latents
-    else:
-        gufo_opts.pop("overlap_latents", None)
     if cfg_scale > 1.0:
         gufo_opts["cfg_scale"] = cfg_scale
     else:
@@ -5865,8 +5945,6 @@ def _update_queue_item(
         _apply_gen_params_to_item(item, normalized)
         if "name" in updates:
             item["name"] = _sanitize_video_name(str(updates.get("name", "") or ""), str(item.get("name") or item["id"]))
-        if "auto_storyboard" in updates:
-            item["auto_storyboard"] = bool(updates.get("auto_storyboard"))
         if "post_upscale_target" in updates:
             put = str(updates.get("post_upscale_target", "none") or "none").strip().lower()
             item["post_upscale_target"] = put if put in ("none", "720p", "1080p", "1440p") else "none"
@@ -6258,111 +6336,8 @@ def _align_h3_frames(requested: int) -> int:
     return ((requested - 5 + 16) // 17) * 17 + 5
 
 
-def _estimate_h3_segment_count(seconds_val: float, gufo_opts: dict) -> int:
-    total_frames = _align_h3_frames(int(math.ceil(seconds_val * 24.0)))
-    if total_frames <= 345:
-        return 1
-    seg_sec = float(gufo_opts.get("segment_seconds") or 5.0)
-    max_seg_frames = max(5, min(345, _align_h3_frames(int(math.ceil(seg_sec * 24.0)))))
-    ov_lat_raw = gufo_opts.get("overlap_latents")
-    ov_lat = int(ov_lat_raw) if ov_lat_raw is not None else 7
-    max_n = (max_seg_frames - 5) // 17
-    if ov_lat <= 0 or max_n <= 0:
-        ov_frames = 1
-    else:
-        req = max(2, min(22, ov_lat))
-        k = min(max(0, (req - 2 + 2) // 5), 4, max_n - 1)
-        ov_frames = 17 * k + 5
-    max_step = max(1, max_seg_frames - ov_frames)
-    return 1 + max(0, total_frames - max_seg_frames + max_step - 1) // max_step
-
-
-_SHOT_KW = r"(?:shot|scene|segment|seg|clip|part|cut|beat|act|frame|take|sequence|seq|camera|cam|panel|chapter|section)"
-
-
-def _prompt_has_explicit_beats(prompt: str) -> bool:
-    if "|||" in prompt:
-        return True
-    if any(line.strip() in ("---", "===") for line in prompt.splitlines()):
-        return True
-    if re.search(
-        rf"(?im)(?:[\[(]\s*(?:{_SHOT_KW}\s*#?\d+\b|\d+(?:\.\d+)?\s*(?:s|sec|secs|:\d{{2}}))|^\s*(?:[#*_\-•]|\d+[.)])*\s*(?:{_SHOT_KW}\s*#?\d+\b|\d+(?::\d{{2}})?\s*[-–—]\s*\d+))",
-        prompt,
-    ):
-        return True
-    return False
-
-
-def _auto_storyboard_prompt(prompt: str, total_seconds: float, seg_seconds: float, n_segs: int, vlm_manager: ManagedVlmServer) -> list[str]:
-    vlm_url = vlm_manager.ensure_running()
-    system_msg = (
-        "You are a video director expanding one prompt into continuous, non-repeating video segments. "
-        "Keep the exact same subjects, clothing, setting, visual style, and continuous audio/dialogue progression. "
-        "If the original prompt references images with tags like <Picture 1>, <Picture 2>, <Picture 3> or @Image1/@Image2/@Image3, preserve those exact reference tags in every segment where the character or scene appears. "
-        "Each segment MUST advance the action forward from the previous segment — NEVER repeat the opening action. "
-        f"Return ONLY valid JSON: {{\"segments\": [\"...\", ...]}} with exactly {n_segs} strings, one per {seg_seconds:g}s segment."
-    )
-    user_msg = (
-        f"Total duration: {total_seconds:g}s split into {n_segs} continuous segments (~{seg_seconds:g}s each).\n"
-        f"Original prompt:\n{prompt}"
-    )
-    payload = json.dumps({
-        "model": vlm_manager.model_display_name() or "local",
-        "messages": [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_msg},
-        ],
-        "temperature": 0.4,
-        "max_tokens": max(512, n_segs * 160),
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        vlm_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    content = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE).strip()
-    m = re.search(r"\{.*\}", content, flags=re.DOTALL)
-    if m:
-        parsed = json.loads(m.group(0))
-        segs = parsed.get("segments")
-        if isinstance(segs, list):
-            cleaned = [str(s).strip() for s in segs if str(s).strip()]
-            if len(cleaned) == n_segs:
-                return cleaned
-    return []
-
-
 def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
     global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
-    try:
-        if item.get("auto_storyboard", True) and item.get("tab") != "upscale" and vlm_manager is not None and vlm_manager.is_configured():
-            try:
-                sec_val = float(str(item.get("seconds") or "5").strip())
-            except ValueError:
-                sec_val = 5.0
-            gufo_opts = _extract_gufo_opts(item)
-            prompt_text = str(item.get("prompt") or "").strip()
-            if sec_val > 14.375 and prompt_text and "segment_prompts" not in gufo_opts and not _prompt_has_explicit_beats(prompt_text):
-                n_segs = _estimate_h3_segment_count(sec_val, gufo_opts)
-                if n_segs > 1:
-                    seg_sec = float(gufo_opts.get("segment_seconds") or 5.0)
-                    with _SHARED_QUEUE_LOCK:
-                        item["status_text"] = f"Storyboarding {n_segs} continuous scenes with VLM..."
-                    beats = _auto_storyboard_prompt(prompt_text, sec_val, seg_sec, n_segs, vlm_manager)
-                    if len(beats) == n_segs:
-                        gufo_opts["segment_prompts"] = beats
-                        if item.get("payload_type") == "multipart":
-                            item.setdefault("form_fields", {})["gufo"] = json.dumps(gufo_opts)
-                        else:
-                            item.setdefault("json_payload", {})["gufo"] = gufo_opts
-                        _log_line(f"Queue {item['id']}: auto-storyboarded into {len(beats)} continuous segments")
-    except Exception as exc:
-        _log_line(f"Queue {item['id']}: auto-storyboard skipped ({exc}); using built-in splitter")
-
     if vlm_manager is not None:
         vlm_manager.stop()
 
@@ -7813,8 +7788,6 @@ def make_handler(
                     "face_refine_denoise",
                     "face_refine_steps",
                     "face_refine_size",
-                    "segment_seconds",
-                    "overlap_latents",
                 )
                 if k in base_defaults
             }
@@ -8098,7 +8071,6 @@ def make_handler(
                     upscale_target = ""
                 upscale_steps = int(fields.pop("upscale_steps", "0") or 0)
                 chain_last_frame = fields.pop("chain_last_frame", "0") == "1"
-                auto_storyboard = fields.pop("auto_storyboard", "1") == "1"
                 chain_after_queue_id = fields.pop("chain_after_queue_id", "").strip()
                 post_upscale_target = fields.pop("post_upscale_target", "none").strip().lower() or "none"
                 post_upscale_mode = fields.pop("post_upscale_mode", "quality").strip().lower() or "quality"
@@ -8126,7 +8098,6 @@ def make_handler(
                     upscale_target = ""
                 upscale_steps = int(req.get("upscale_steps", 0) or 0)
                 chain_last_frame = bool(req.pop("chain_last_frame", False))
-                auto_storyboard = bool(req.pop("auto_storyboard", True))
                 chain_after_queue_id = str(req.pop("chain_after_queue_id", "") or "").strip()
                 post_upscale_target = str(req.pop("post_upscale_target", "none") or "none").strip().lower()
                 post_upscale_mode = str(req.pop("post_upscale_mode", "quality") or "quality").strip().lower()
@@ -8169,7 +8140,6 @@ def make_handler(
                     ),
                     "step_reuse": step_reuse,
                     "chain_last_frame": chain_last_frame,
-                    "auto_storyboard": auto_storyboard,
                     "chain_after_queue_id": chain_after_queue_id,
                     "post_upscale_target": post_upscale_target if post_upscale_target in ("none", "720p", "1080p", "1440p") else "none",
                     "post_upscale_mode": post_upscale_mode if post_upscale_mode in ("fast", "quality", "seedvr2-3b", "seedvr2-7b") else "quality",

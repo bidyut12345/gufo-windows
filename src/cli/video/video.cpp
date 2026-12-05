@@ -90,9 +90,6 @@ struct VideoOverrides {
   std::optional<float> face_refine_denoise;
   std::optional<int> face_refine_steps;
   std::optional<int> face_refine_size;
-  std::optional<float> segment_seconds;
-  std::optional<int> overlap_latents;
-  std::vector<std::string> segment_prompts;
   bool no_audio = false;
   bool no_mux = false;
 };
@@ -258,38 +255,23 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
                  "Bypass sparse attention screening for long sequences",
                  "Ref2VA & Quality", &overrides.dense_attention);
   float_override("--hf-detail-boost",
-                 "High-frequency velocity boost in late steps (e.g. 0.30)",
+                 "High-frequency velocity boost in late steps (default: 0.18)",
                  &overrides.hf_detail_boost);
   float_override("--hf-detail-start",
-                 "Normalized step ratio where HF boost begins (default: 0.60)",
+                 "Normalized step ratio where HF boost begins (default: 0.70)",
                  &overrides.hf_detail_start_ratio);
   parser.AddFlag("", "--face-refine",
                  "Run Face RoI refinement pass after decoding",
                  "Face Refine", &overrides.face_refine);
   float_override("--face-refine-denoise",
-                 "Denoise strength for Face RoI pass (default: 0.35)",
+                 "Denoise strength for Face RoI pass (default: 0.45)",
                  &overrides.face_refine_denoise);
   integer_override("--face-refine-steps",
-                   "Steps for Face RoI pass (default: 2)",
+                   "Steps for Face RoI pass (default: 6)",
                    &overrides.face_refine_steps);
   integer_override("--face-refine-size",
                    "Crop resolution for Face RoI pass (default: 384)",
                    &overrides.face_refine_size);
-  float_override("--segment-seconds",
-                 "Segment duration in seconds for >14s videos (default: 5.0)",
-                 &overrides.segment_seconds);
-  integer_override(
-      "--overlap-latents",
-      "Overlap context latents (0 = off, 2-22 snaps to 5k+2, default: 7) for >14s videos",
-      &overrides.overlap_latents);
-  parser.AddCustomOption(
-      "", "--segment-prompt", "TEXT",
-      "Per-segment prompt override for >14s videos (repeatable in order)",
-      "Generation",
-      [&overrides](std::string_view, std::string_view value, std::string*) {
-        overrides.segment_prompts.emplace_back(value);
-        return true;
-      });
   parser.AddOption("", "--input-video", "MP4",
                    "Refine faces in an existing MP4 without re-running DiT",
                    "Face Refine", &request.input_video_path);
@@ -595,6 +577,8 @@ struct CliProgress {
   double progress_frac{0.0};
   std::string logged_phase;
   int logged_bucket{-1};
+  std::chrono::steady_clock::time_point last_step_time{};
+  bool has_last_step_time{false};
 };
 
 void PrintProgress(std::string_view phase, int completed, int total,
@@ -617,6 +601,7 @@ void PrintProgress(std::string_view phase, int completed, int total,
       ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
   if (state->logged_phase != phase) {
     state->logged_bucket = -1;
+    state->has_last_step_time = false;
   }
   const bool is_denoiser = (subphase == "denoiser");
   const int step_marker =
@@ -625,12 +610,24 @@ void PrintProgress(std::string_view phase, int completed, int total,
   const bool should_log = state->profile || state->logged_phase != phase ||
                           step_marker > state->logged_bucket;
   if (should_log) {
+    const auto now = std::chrono::steady_clock::now();
+    std::string step_suffix;
+    if (is_denoiser) {
+      if (completed > 0 && state->has_last_step_time) {
+        const double step_sec =
+            std::chrono::duration<double>(now - state->last_step_time).count();
+        step_suffix = " | step " + FormatDuration(step_sec);
+        if (step_sec < 2.0) {
+          step_suffix += " [cached]";
+        }
+      }
+      state->last_step_time = now;
+      state->has_last_step_time = true;
+    }
     state->logged_phase = std::string(phase);
     state->logged_bucket = step_marker;
     const double elapsed_sec =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                      state->start_time)
-            .count();
+        std::chrono::duration<double>(now - state->start_time).count();
     const double done_pct = state->progress_frac * 100.0;
     const double rem_pct = std::max(0.0, 100.0 - done_pct);
     const std::string eta_str =
@@ -645,7 +642,8 @@ void PrintProgress(std::string_view phase, int completed, int total,
     std::cerr << subphase << ' ' << completed << '/' << total << " | done "
               << FormatPercent1(done_pct) << " | rem "
               << FormatPercent1(rem_pct) << " | elapsed "
-              << FormatDuration(elapsed_sec) << " | eta " << eta_str << '\n';
+              << FormatDuration(elapsed_sec) << " | eta " << eta_str
+              << step_suffix << '\n';
   }
 }
 
@@ -731,12 +729,6 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     p.face_refine_steps = *overrides.face_refine_steps;
   if (overrides.face_refine_size)
     p.face_refine_size = *overrides.face_refine_size;
-  if (overrides.segment_seconds)
-    p.segment_seconds = *overrides.segment_seconds;
-  if (overrides.overlap_latents)
-    p.overlap_latents = *overrides.overlap_latents;
-  if (!overrides.segment_prompts.empty())
-    p.segment_prompts = overrides.segment_prompts;
   if (overrides.no_audio)
     p.decode_audio = false;
   if (overrides.no_mux)

@@ -91,7 +91,7 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
     const std::uint16_t* query, const std::uint16_t* key,
     const std::uint16_t* value, std::uint16_t* output, std::uint32_t rows,
     std::uint32_t heads) {
-  union Staging {
+  struct Staging {
     std::uint16_t key[32][136];
     std::uint16_t value[128][40];
   };
@@ -121,7 +121,7 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
   float maximum = -INFINITY, sum = 0;
 
   for (std::uint32_t base = 0; base < rows; base += 32) {
-    // Share each global K/V vector across all eight query waves.
+    // Share each global K/V vector across all eight query waves in one barrier.
 #pragma unroll
     for (int z = 0; z < 2; ++z) {
       const int kr = tid / 16 + z * 16, d = (tid % 16) * 8;
@@ -129,6 +129,13 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
       const uint4 k = LoadBufferVector(key_buffer, offset);
 
       *reinterpret_cast<uint4*>(staged_key[kr] + d) = k;
+    }
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      const int vd = tid / 4 + z * 64, vk = (tid % 4) * 8;
+      const uint4 v =
+          LoadBufferVector(value_buffer, (vd * padded_rows + base + vk) * 2);
+      *reinterpret_cast<uint4*>(staged_value[vd] + vk) = v;
     }
     __syncthreads();
     Accumulator scores[2]{};
@@ -142,14 +149,6 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
             __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q[d], scores[half]);
       }
       __builtin_amdgcn_sched_barrier(0);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int z = 0; z < 2; ++z) {
-      const int vd = tid / 4 + z * 64, vk = (tid % 4) * 8;
-      const uint4 v =
-          LoadBufferVector(value_buffer, (vd * padded_rows + base + vk) * 2);
-      *reinterpret_cast<uint4*>(staged_value[vd] + vk) = v;
     }
     if (base + 32 > rows) {
 #pragma unroll
@@ -172,7 +171,6 @@ __global__ __launch_bounds__(256, 1) void WmmaAttention(
     next = fmaxf(next, __uint_as_float(__builtin_amdgcn_permlanex16(
                            __float_as_uint(next), __float_as_uint(next),
                            0x76543210U, 0xfedcba98U, false, false)));
-    __syncthreads();
     const float correction = __builtin_amdgcn_exp2f(maximum - next);
     float subtotal = 0;
     Fragment probability_fragments[2];
@@ -454,6 +452,8 @@ __global__ void BuildSparseTileListKernel(
   __shared__ float shared_q[4][128];
   __shared__ float tile_scores[kMaxSparseKBlocks];
   __shared__ float reduce_max[128];
+  __shared__ std::uint8_t tile_keep[kMaxSparseKBlocks];
+  __shared__ std::uint32_t thread_scan[128];
 
   const std::uint32_t sub_base = qb * 4U;
   const std::uint32_t sub_count =
@@ -497,44 +497,71 @@ __global__ void BuildSparseTileListKernel(
     __syncthreads();
   }
   const float cutoff = reduce_max[0] - log2_threshold;
-  if (tid == 0U) {
-    std::uint16_t* out_list =
-        active_tiles +
-        (static_cast<std::size_t>(head) * q_blocks + qb) * k_blocks;
-    std::uint32_t count = 0U;
-    const std::int32_t center_kb = static_cast<std::int32_t>(qb * 4U);
-    for (std::uint32_t kb = 0U; kb < k_blocks; ++kb) {
-      // Keep protected multimodal + image-reference prefix tiles, all audio
-      // target tiles, last tile, +/-24 local tiles (+/-768 tokens), and
-      // frame-0 / periodic video anchors so background and singing stay
-      // coherent.
-      const bool in_audio = audio_end_tile > audio_begin_tile &&
-                            kb >= audio_begin_tile && kb < audio_end_tile;
-      const bool in_local = static_cast<std::int32_t>(kb) >= center_kb - 24 &&
-                            static_cast<std::int32_t>(kb) <= center_kb + 24;
-      bool video_anchor = false;
-      if (video_frame_rows > 0U) {
-        const std::uint32_t tile_start = kb * 32U;
-        const std::uint32_t tile_end = tile_start + 31U;
-        if (tile_end >= video_begin_row) {
-          const std::uint32_t rel_start =
-              tile_start > video_begin_row ? tile_start - video_begin_row : 0U;
-          const std::uint32_t rel_end = tile_end - video_begin_row;
-          const std::uint32_t f_start = rel_start / video_frame_rows;
-          const std::uint32_t f_end = rel_end / video_frame_rows;
-          video_anchor = (f_start % 4U == 0U) || (f_end % 4U == 0U);
-        }
-      }
-      const bool protected_tile = kb < protected_prefix_tiles || in_audio ||
-                                  kb + 1U >= k_blocks || in_local ||
-                                  video_anchor;
-      const bool high_score =
-          kb >= kMaxSparseKBlocks || tile_scores[kb] >= cutoff;
-      if (protected_tile || high_score) {
-        out_list[count++] = static_cast<std::uint16_t>(kb);
+  const std::int32_t center_kb = static_cast<std::int32_t>(qb * 4U);
+  for (std::uint32_t kb = tid; kb < k_blocks; kb += 128U) {
+    // Keep protected multimodal + image-reference prefix tiles, all audio
+    // target tiles, last tile, +/-24 local tiles (+/-768 tokens), and
+    // frame-0 / every-8th-frame video anchors so background and singing stay
+    // coherent.
+    const bool in_audio = audio_end_tile > audio_begin_tile &&
+                          kb >= audio_begin_tile && kb < audio_end_tile;
+    const bool in_local = static_cast<std::int32_t>(kb) >= center_kb - 24 &&
+                          static_cast<std::int32_t>(kb) <= center_kb + 24;
+    bool video_anchor = false;
+    if (video_frame_rows > 0U) {
+      const std::uint32_t tile_start = kb * 32U;
+      const std::uint32_t tile_end = tile_start + 31U;
+      if (tile_end >= video_begin_row) {
+        const std::uint32_t rel_start =
+            tile_start > video_begin_row ? tile_start - video_begin_row : 0U;
+        const std::uint32_t rel_end = tile_end - video_begin_row;
+        const std::uint32_t f_start = rel_start / video_frame_rows;
+        const std::uint32_t f_end = rel_end / video_frame_rows;
+        video_anchor = (f_start % 8U == 0U) || (f_end % 8U == 0U);
       }
     }
-    active_counts[static_cast<std::size_t>(head) * q_blocks + qb] = count;
+    const bool protected_tile = kb < protected_prefix_tiles || in_audio ||
+                                kb + 1U >= k_blocks || in_local ||
+                                video_anchor;
+    const bool high_score =
+        kb >= kMaxSparseKBlocks || tile_scores[kb] >= cutoff;
+    tile_keep[kb] = (protected_tile || high_score) ? 1U : 0U;
+  }
+  __syncthreads();
+
+  const std::uint32_t per_thread = (k_blocks + 127U) / 128U;
+  const std::uint32_t kb_begin = tid * per_thread;
+  const std::uint32_t kb_end =
+      kb_begin + per_thread < k_blocks ? kb_begin + per_thread : k_blocks;
+  std::uint32_t my_count = 0U;
+  for (std::uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+    my_count += static_cast<std::uint32_t>(tile_keep[kb]);
+  }
+  thread_scan[tid] = my_count;
+  __syncthreads();
+
+  for (std::uint32_t offset = 1U; offset < 128U; offset <<= 1U) {
+    const std::uint32_t add_val =
+        (tid >= offset) ? thread_scan[tid - offset] : 0U;
+    __syncthreads();
+    if (tid >= offset) {
+      thread_scan[tid] += add_val;
+    }
+    __syncthreads();
+  }
+
+  std::uint16_t* out_list =
+      active_tiles +
+      (static_cast<std::size_t>(head) * q_blocks + qb) * k_blocks;
+  std::uint32_t write_pos = (tid == 0U) ? 0U : thread_scan[tid - 1U];
+  for (std::uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+    if (tile_keep[kb] != 0U) {
+      out_list[write_pos++] = static_cast<std::uint16_t>(kb);
+    }
+  }
+  if (tid == 127U) {
+    active_counts[static_cast<std::size_t>(head) * q_blocks + qb] =
+        thread_scan[127];
   }
 }
 
@@ -545,7 +572,7 @@ __global__ __launch_bounds__(256, 1) void WmmaAttentionSparse(
     const std::uint16_t* active_tiles, const std::uint32_t* active_counts,
     std::uint32_t rows, std::uint32_t heads, std::uint32_t q_blocks,
     std::uint32_t k_blocks) {
-  union Staging {
+  struct Staging {
     std::uint16_t key[32][136];
     std::uint16_t value[128][40];
   };
@@ -587,6 +614,13 @@ __global__ __launch_bounds__(256, 1) void WmmaAttentionSparse(
       const uint4 k = LoadBufferVector(key_buffer, offset);
       *reinterpret_cast<uint4*>(staged_key[kr] + d) = k;
     }
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+      const int vd = tid / 4 + z * 64, vk = (tid % 4) * 8;
+      const uint4 v =
+          LoadBufferVector(value_buffer, (vd * padded_rows + base + vk) * 2);
+      *reinterpret_cast<uint4*>(staged_value[vd] + vk) = v;
+    }
     __syncthreads();
     Accumulator scores[2]{};
 #pragma unroll
@@ -599,14 +633,6 @@ __global__ __launch_bounds__(256, 1) void WmmaAttentionSparse(
             __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(k, q[d], scores[half]);
       }
       __builtin_amdgcn_sched_barrier(0);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int z = 0; z < 2; ++z) {
-      const int vd = tid / 4 + z * 64, vk = (tid % 4) * 8;
-      const uint4 v =
-          LoadBufferVector(value_buffer, (vd * padded_rows + base + vk) * 2);
-      *reinterpret_cast<uint4*>(staged_value[vd] + vk) = v;
     }
     if (base + 32 > rows) {
 #pragma unroll
@@ -628,7 +654,6 @@ __global__ __launch_bounds__(256, 1) void WmmaAttentionSparse(
     next = fmaxf(next, __uint_as_float(__builtin_amdgcn_permlanex16(
                            __float_as_uint(next), __float_as_uint(next),
                            0x76543210U, 0xfedcba98U, false, false)));
-    __syncthreads();
     const float correction = __builtin_amdgcn_exp2f(maximum - next);
     float subtotal = 0;
     Fragment probability_fragments[2];
@@ -710,12 +735,12 @@ void DispatchLongAttention(const std::uint16_t* query, const std::uint16_t* key,
         query, s.q_pool, rows, k_blocks);
     PoolHeadRowsKernel<32U><<<dim3(k_blocks, heads), 128, 0, stream>>>(
         key, s.k_pool, rows, k_blocks);
-    // Keep tiles within 9.0 log2 units (~0.2% weight) of peak 32-row coarse
+    // Keep tiles within 7.5 log2 units (~0.55% weight) of peak 32-row coarse
     // score.
     BuildSparseTileListKernel<<<dim3(q_blocks, heads), 128, 0, stream>>>(
         s.q_pool, s.k_pool, s.active_tiles, s.active_counts, q_blocks, k_blocks,
         protected_prefix_tiles, audio_begin_tile, audio_end_tile,
-        hints.video_begin_row, hints.video_frame_rows, 9.0F);
+        hints.video_begin_row, hints.video_frame_rows, 7.5F);
     WmmaAttentionSparse<PackedOutput>
         <<<dim3(q_blocks, heads), 256, 0, stream>>>(
             query, key, packed_values, output, s.active_tiles, s.active_counts,

@@ -15,7 +15,6 @@
       "id": "seedvr2",
       "capability": "video_generation",
       "keys": [
-        "gguf:seedvr2",
         "safetensors:seedvr2"
       ],
       "model_ids": [
@@ -31,15 +30,15 @@
       "id": "seedvr2-3b",
       "provider": "seedvr2",
       "license": "apache-2.0",
-      "description": "SeedVR2 3B Q8_0 video restoration and super-resolution",
+      "description": "SeedVR2 3B FP16/BF16 video restoration and super-resolution",
       "components": [
         {
           "role": "dit",
           "option": "--model",
           "install": "required",
-          "entry": "seedvr2_ema_3b-Q8_0.gguf",
+          "entry": "seedvr2_ema_3b_bf16.safetensors",
           "source": {
-            "hf": "cmeka/SeedVR2-GGUF"
+            "hf": "szwagros/SeedVR2-3B-bf16"
           }
         },
         {
@@ -56,15 +55,15 @@
       "id": "seedvr2-7b",
       "provider": "seedvr2",
       "license": "apache-2.0",
-      "description": "SeedVR2 7B Q8_0 video restoration and super-resolution",
+      "description": "SeedVR2 7B FP16/BF16 video restoration and super-resolution",
       "components": [
         {
           "role": "dit",
           "option": "--model",
           "install": "required",
-          "entry": "seedvr2_ema_7b-Q8_0.gguf",
+          "entry": "seedvr2_ema_7b_bf16.safetensors",
           "source": {
-            "hf": "cmeka/SeedVR2-GGUF"
+            "hf": "szwagros/SeedVR2-7B-bf16"
           }
         },
         {
@@ -111,7 +110,7 @@
   },
   "docs": {
     "title": "SeedVR2 Video Upscaler",
-    "inputs": "SeedVR2 3B/7B Q8_0 GGUF + Causal 3D VAE FP16 safetensors; video super-resolution",
+    "inputs": "SeedVR2 3B/7B FP16/BF16 safetensors + Causal 3D VAE FP16 safetensors; video super-resolution",
     "guide": "docs/models/seedvr2.md"
   },
   "tests": [

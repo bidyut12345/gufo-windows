@@ -122,10 +122,7 @@ gufo::minimax_h3::GenerationParameters ToInternalParameters(
       .face_refine_denoise = p.face_refine_denoise,
       .face_refine_steps = p.face_refine_steps,
       .face_refine_size = p.face_refine_size,
-      .segment_seconds = p.segment_seconds,
-      .overlap_latents = p.overlap_latents,
       .selected_frames = p.selected_frames,
-      .segment_prompts = p.segment_prompts,
   };
 }
 
