@@ -736,6 +736,39 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
         self.assertEqual((start_f, end_f), (0, 4))
         self.assertEqual(len(boxes), 5)
 
+        # Fragment merging & false-positive/duplicate track capping in _merge_and_cap_assigned_tracks
+        feat_b = track_faces._l2_normalize(np.array([0.0, 1.0, 0.0], dtype=np.float32))
+        def _mk_tr(frames_list, cx, cy, size, score=0.75, feat=feat_a):
+            return {
+                "dets": {
+                    f: {"cx": float(cx), "cy": float(cy), "w": float(size), "h": float(size),
+                        "size": float(size), "feat": feat, "score": float(score)}
+                    for f in frames_list
+                },
+                "mean_feat": feat,
+            }
+        # Two fragments of person A separated by 10 frames + 1 tiny low-score fragment + 1 concurrent person B
+        frag_a1 = _mk_tr(list(range(0, 60, 2)), 200, 150, 64, score=0.80, feat=feat_a)
+        frag_a2 = _mk_tr(list(range(70, 242, 2)), 205, 152, 64, score=0.78, feat=feat_a)
+        noise_a = _mk_tr([10, 12, 14, 16], 450, 320, 40, score=0.14, feat=feat_a)
+        overlap_dup_a = _mk_tr(list(range(80, 200, 2)), 206, 153, 64, score=0.50, feat=feat_a)
+        person_b = _mk_tr(list(range(0, 240, 2)), 700, 160, 68, score=0.82, feat=feat_b)
+
+        raw_assigned = [
+            (frag_a1, 0, 0.65),
+            (frag_a2, 0, 0.62),
+            (noise_a, 0, 0.14),
+            (overlap_dup_a, 0, 0.45),
+            (person_b, 1, 0.70),
+        ]
+        capped = track_faces._merge_and_cap_assigned_tracks(raw_assigned, expected_refs=2, frame_count=243)
+        self.assertEqual(len(capped), 2)
+        refs_kept = sorted(r for _, r, _ in capped)
+        self.assertEqual(refs_kept, [0, 1])
+        merged_a = [t for t, r, _ in capped if r == 0][0]
+        self.assertIn(0, merged_a["dets"])
+        self.assertIn(240, merged_a["dets"])
+
 
 class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -916,6 +949,222 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_completed_result_exposes_all_params_and_serves_frame_and_ref_files(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "out.mp4")
+        _write_test_video_distinct_last_frame(mp4_path)
+        with open(mp4_path, "rb") as f:
+            mp4_bytes = f.read()
+
+        ff_bytes = b"\x89PNG\r\n\x1a\nFIRST_FRAME_DATA"
+        lf_bytes = b"\x89PNG\r\n\x1a\nLAST_FRAME_DATA"
+        ref0_bytes = b"\x89PNG\r\n\x1a\nREF_ZERO_DATA"
+        ref1_bytes = b"\x89PNG\r\n\x1a\nREF_ONE_DATA"
+
+        class MockBackend(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/ready":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/v1/videos/") and self.path.endswith("/content"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                if self.path.startswith("/v1/videos/"):
+                    jid = self.path[len("/v1/videos/"):]
+                    payload = json.dumps({
+                        "id": jid,
+                        "status": "completed",
+                        "progress": 100,
+                        "output_format": "mp4",
+                        "size": "1024x576",
+                        "seconds": "5",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path != "/v1/videos":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                out = json.dumps({"id": "job_detail_1", "status": "queued"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
+        bport = backend.server_address[1]
+        bt = threading.Thread(target=backend.serve_forever, daemon=True)
+        bt.start()
+
+        backend_url = f"http://127.0.0.1:{bport}"
+        handler_cls = self.webui.make_handler(backend_url, "minimax-h3", save_dir=self.tmpdir.name)
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        uport = ui_srv.server_address[1]
+        ut = threading.Thread(target=ui_srv.serve_forever, daemon=True)
+        ut.start()
+
+        worker = threading.Thread(
+            target=self.webui._queue_worker_loop,
+            args=(backend_url, None),
+            daemon=True,
+        )
+        worker.start()
+
+        try:
+            gufo_opts = {
+                "preset": "exact",
+                "steps": 30,
+                "lock_resolution": False,
+                "step_reuse": True,
+                "vae_fp32": True,
+                "ref_token_upscale": False,
+                "disable_teacache": True,
+                "dense_attention": True,
+                "hf_detail_boost": 0.42,
+                "face_refine": True,
+                "face_refine_size": 512,
+                "face_refine_denoise": 0.35,
+                "face_refine_steps": 10,
+                "cfg_scale": 3.5,
+                "active_blocks": 40,
+                "seed": 777,
+                "decode_audio": False,
+                "custom_debug_flag": "yes",
+            }
+            ctype, body = self._encode_multipart(
+                {
+                    "tab": "swap",
+                    "model": "minimax-h3",
+                    "prompt": "Swap prompt",
+                    "negative_prompt": "custom neg",
+                    "size": "1024x576",
+                    "seconds": "5",
+                    "steps": "30",
+                    "step_reuse": "1",
+                    "loras": json.dumps([{"name": "h3_character_swap_v1.5.safetensors", "scale": 0.9}]),
+                    "gufo": json.dumps(gufo_opts),
+                },
+                [
+                    ("first_frame", "ff.png", ff_bytes),
+                    ("last_frame", "lf.png", lf_bytes),
+                    ("reference_video_0", "src.mp4", mp4_bytes),
+                    ("reference_0", "alice.png", ref0_bytes),
+                    ("reference_1", "bob.png", ref1_bytes),
+                ],
+            )
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{uport}/api/queue",
+                data=body,
+                headers={"Content-Type": ctype},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+
+            sreq = urllib.request.Request(f"http://127.0.0.1:{uport}/api/queue/start", data=b"", method="POST")
+            urllib.request.urlopen(sreq).close()
+
+            deadline = time.time() + 15.0
+            snap = {}
+            while time.time() < deadline:
+                with urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/queue") as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                if len(snap.get("results") or []) == 1 and len(snap.get("queue") or []) == 0:
+                    break
+                time.sleep(0.1)
+
+            self.assertEqual(len(snap.get("results") or []), 1, f"Job did not complete: {snap}")
+            res = snap["results"][0]
+            res_id = res["id"]
+            params = res["params"]
+
+            self.assertEqual(params["tab"], "swap")
+            self.assertEqual(params["negative_prompt"], "custom neg")
+            self.assertEqual(params["seed"], 777)
+            self.assertEqual(params["cfg_scale"], 3.5)
+            self.assertEqual(params["active_blocks"], 40)
+            self.assertTrue(params["step_reuse"])
+            self.assertTrue(params["match_aspect"])
+            self.assertTrue(params["vae_fp32"])
+            self.assertFalse(params["ref_token_upscale"])
+            self.assertTrue(params["disable_teacache"])
+            self.assertTrue(params["dense_attention"])
+            self.assertAlmostEqual(params["hf_detail_boost"], 0.42, places=3)
+            self.assertTrue(params["face_refine"])
+            self.assertEqual(params["face_refine_size"], 512)
+            self.assertAlmostEqual(params["face_refine_denoise"], 0.35, places=3)
+            self.assertEqual(params["face_refine_steps"], 10)
+            self.assertFalse(params["decode_audio"])
+            self.assertEqual(params["loras"], [{"name": "h3_character_swap_v1.5.safetensors", "scale": 0.9}])
+            self.assertEqual(params["extra_gufo"], {"custom_debug_flag": "yes"})
+
+            # Verify all frames, reference images, and reference video are served
+            for field, expected in (
+                ("first_frame", ff_bytes),
+                ("last_frame", lf_bytes),
+                ("reference_0", ref0_bytes),
+                ("reference_1", ref1_bytes),
+            ):
+                with urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/results/{res_id}/files/{field}") as fr:
+                    self.assertEqual(fr.status, 200)
+                    self.assertEqual(fr.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(fr.read(), expected)
+
+            # Video file supports byte-range requests as well
+            vreq = urllib.request.Request(
+                f"http://127.0.0.1:{uport}/api/results/{res_id}/files/reference_video_0",
+                headers={"Range": "bytes=0-15"},
+            )
+            with urllib.request.urlopen(vreq) as vr:
+                self.assertEqual(vr.status, 206)
+                self.assertEqual(vr.headers.get("Content-Type"), "video/mp4")
+                self.assertEqual(vr.read(), mp4_bytes[:16])
+
+            # Index lookup also works; missing file returns 404
+            with urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/results/{res_id}/files/0") as ir:
+                self.assertEqual(ir.status, 200)
+                self.assertEqual(ir.read(), ff_bytes)
+            with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/results/{res_id}/files/missing_field")
+            self.assertEqual(ctx404.exception.code, 404)
+
+            # Verify HTML includes detail media container and default-filtering helpers
+            with urllib.request.urlopen(f"http://127.0.0.1:{uport}/") as hr:
+                html = hr.read().decode("utf-8")
+            for needle in (
+                'id="detailInputsWrap"',
+                'id="detailInputsGrid"',
+                "DEFAULT_NEGATIVE_PROMPT",
+                "formatResultFileRole",
+                'detailsBtn.textContent = "Details"',
+            ):
+                self.assertIn(needle, html)
+        finally:
+            self.webui._stop_queue()
+            ui_srv.shutdown()
+            ui_srv.server_close()
+            backend.shutdown()
+            backend.server_close()
 
 
 if __name__ == "__main__":

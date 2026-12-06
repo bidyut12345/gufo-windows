@@ -378,18 +378,21 @@ void FlattenConvWeight3DTapMajor(const std::vector<float>& source,
 }
 
 // Position-major -> planar transpose of a small host block.
-void TransposeToPlanar(const std::vector<float>& source, int channels,
-                       int height, int width, std::vector<float>& destination) {
-  destination.assign(source.size(), 0.0F);
-  for (int y = 0; y < height; ++y) {
-    for (int x = 0; x < width; ++x) {
-      const std::size_t position = static_cast<std::size_t>(y) * width + x;
-      for (int c = 0; c < channels; ++c) {
-        destination[(static_cast<std::size_t>(c) * height + y) * width + x] =
-            source[position * channels + c];
-      }
+void TransposeToPlanar(const float* source, int channels, int height, int width,
+                       std::vector<float>& destination) {
+  const std::size_t hw = static_cast<std::size_t>(height) * width;
+  destination.assign(hw * static_cast<std::size_t>(channels), 0.0F);
+  for (std::size_t pos = 0; pos < hw; ++pos) {
+    const float* src_px = source + pos * static_cast<std::size_t>(channels);
+    for (int c = 0; c < channels; ++c) {
+      destination[static_cast<std::size_t>(c) * hw + pos] = src_px[c];
     }
   }
+}
+
+void TransposeToPlanar(const std::vector<float>& source, int channels,
+                       int height, int width, std::vector<float>& destination) {
+  TransposeToPlanar(source.data(), channels, height, width, destination);
 }
 
 }  // namespace
@@ -1006,8 +1009,9 @@ struct VideoVaeEncoder::Impl {
       return false;
     }
     std::swap(a, b);
-    std::vector<float> host(static_cast<std::size_t>(time) * hw * 48U);
-    if (hipMemcpyAsync(host.data(), a, host.size() * sizeof(float),
+    readback3d_host.resize(static_cast<std::size_t>(time) * hw * 48U);
+    if (hipMemcpyAsync(readback3d_host.data(), a,
+                       readback3d_host.size() * sizeof(float),
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
         !EncSync(stream, "readback3d", error)) {
       if (error != nullptr && error->empty()) {
@@ -1017,11 +1021,10 @@ struct VideoVaeEncoder::Impl {
     }
     planar_frames->resize(time);
     for (std::uint32_t t = 0; t < time; ++t) {
-      std::vector<float> frame_pos(
-          host.begin() + static_cast<std::ptrdiff_t>(t) * hw * 48U,
-          host.begin() + static_cast<std::ptrdiff_t>(t + 1U) * hw * 48U);
-      TransposeToPlanar(frame_pos, 48, static_cast<int>(height),
-                        static_cast<int>(width), (*planar_frames)[t]);
+      TransposeToPlanar(
+          readback3d_host.data() + static_cast<std::size_t>(t) * hw * 48U, 48,
+          static_cast<int>(height), static_cast<int>(width),
+          (*planar_frames)[t]);
     }
     return true;
   }
@@ -1192,6 +1195,8 @@ struct VideoVaeEncoder::Impl {
   }
 
   rocblas_handle handle_{nullptr};
+  std::vector<float> gathered_tile_host;
+  std::vector<float> readback3d_host;
 };
 
 VideoVaeEncoder::VideoVaeEncoder(std::unique_ptr<Impl> impl)
@@ -1399,31 +1404,37 @@ bool VideoVaeEncoder::EncodeVideoMoments(const float* rgb_imagenet_f32,
             row + 1 < rows ? plan->vertical.length : height - top;
         const int tile_width =
             column + 1 < columns_count ? plan->horizontal.length : width - left;
-        std::vector<float> gathered(17ULL * tile_height * tile_width * 3U);
+        impl_->gathered_tile_host.resize(
+            17ULL * tile_height * tile_width * 3U);
+        float* gathered_data = impl_->gathered_tile_host.data();
+        const std::size_t tile_stride =
+            static_cast<std::size_t>(tile_height) * tile_width * 3U;
         for (int f = 0; f < 17; ++f) {
           const int src_frame =
               std::min(chunk * 17 + f, num_frames - 1);
-          const float* src_base =
+          const float* src_r =
               rgb_imagenet_f32 + static_cast<std::size_t>(src_frame) * frame_elems;
-          float* dst_base =
-              gathered.data() +
-              static_cast<std::size_t>(f) * tile_height * tile_width * 3U;
+          const float* src_g = src_r + frame_plane;
+          const float* src_b = src_g + frame_plane;
+          float* dst_base = gathered_data + static_cast<std::size_t>(f) * tile_stride;
           for (int y = 0; y < tile_height; ++y) {
+            const std::size_t row_src =
+                static_cast<std::size_t>(top + y) * width + left;
+            float* dst_row =
+                dst_base + static_cast<std::size_t>(y) * tile_width * 3U;
             for (int x = 0; x < tile_width; ++x) {
-              const std::size_t src_pos =
-                  static_cast<std::size_t>(top + y) * width + (left + x);
-              const std::size_t dst_pos =
-                  (static_cast<std::size_t>(y) * tile_width + x) * 3U;
-              dst_base[dst_pos] = src_base[src_pos];
-              dst_base[dst_pos + 1U] = src_base[frame_plane + src_pos];
-              dst_base[dst_pos + 2U] = src_base[2U * frame_plane + src_pos];
+              const std::size_t src_pos = row_src + x;
+              const std::size_t dst_pos = static_cast<std::size_t>(x) * 3U;
+              dst_row[dst_pos] = src_r[src_pos];
+              dst_row[dst_pos + 1U] = src_g[src_pos];
+              dst_row[dst_pos + 2U] = src_b[src_pos];
             }
           }
         }
         const hipError_t status = hipMemcpyAsync(
-            impl_->input_tile.data(), gathered.data(),
-            gathered.size() * sizeof(float), hipMemcpyHostToDevice,
-            impl_->stream);
+            impl_->input_tile.data(), gathered_data,
+            impl_->gathered_tile_host.size() * sizeof(float),
+            hipMemcpyHostToDevice, impl_->stream);
         if (status != hipSuccess ||
             !EncSync(impl_->stream, "tile3d upload", error)) {
           if (status != hipSuccess && error != nullptr && error->empty()) {

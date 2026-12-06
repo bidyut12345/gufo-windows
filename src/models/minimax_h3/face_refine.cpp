@@ -1,6 +1,7 @@
 #include "src/models/minimax_h3/face_refine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -102,6 +103,34 @@ Lanczos1DPlan BuildLanczos1DPlan(int src_size, int dst_size) {
     }
   }
   return plan;
+}
+
+const Lanczos1DPlan& GetCachedLanczos1DPlan(int src_size, int dst_size) {
+  struct CacheSlot {
+    int src{0};
+    int dst{0};
+    std::uint64_t stamp{0};
+    Lanczos1DPlan plan;
+  };
+  thread_local std::array<CacheSlot, 16> slots{};
+  thread_local std::uint64_t clock_tick = 0;
+  ++clock_tick;
+  std::size_t victim = 0;
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].src == src_size && slots[i].dst == dst_size &&
+        slots[i].plan.dst_size == dst_size) {
+      slots[i].stamp = clock_tick;
+      return slots[i].plan;
+    }
+    if (slots[i].stamp < slots[victim].stamp) {
+      victim = i;
+    }
+  }
+  slots[victim] = {.src = src_size,
+                   .dst = dst_size,
+                   .stamp = clock_tick,
+                   .plan = BuildLanczos1DPlan(src_size, dst_size)};
+  return slots[victim].plan;
 }
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -667,8 +696,9 @@ void ResizeRgb24CropLanczos3(const std::uint8_t* src_frame, int src_stride_w,
     return;
   }
 
-  const Lanczos1DPlan plan = BuildLanczos1DPlan(src_size, dst_size);
-  std::vector<float> tmp(static_cast<std::size_t>(src_size) * dst_size * 3U);
+  const Lanczos1DPlan& plan = GetCachedLanczos1DPlan(src_size, dst_size);
+  thread_local std::vector<float> tmp;
+  tmp.resize(static_cast<std::size_t>(src_size) * dst_size * 3U);
 
   // Horizontal pass: [src_size, dst_size]
   for (int dy = 0; dy < src_size; ++dy) {
@@ -798,29 +828,45 @@ bool RefineRgb24VideoFaces(
       kH3CanvasMultiple;
   const int refine_size = std::clamp(aligned_size, 256, 1024);
 
-  std::vector<FaceTrack> tracks;
-  tracks.reserve(detected_tracks.size());
+  std::vector<FaceTrack> candidate_tracks;
+  candidate_tracks.reserve(detected_tracks.size());
+  int max_detected_span = 0;
   for (FaceTrack& tr : detected_tracks) {
     if (MedianTrackBoxSize(tr) >= refine_size && tr.score >= 0.45F) {
       ++local_telemetry.tracks_skipped_closeup;
       continue;
     }
+    max_detected_span =
+        std::max(max_detected_span, tr.end_frame - tr.start_frame + 1);
+    candidate_tracks.push_back(std::move(tr));
+  }
+  std::vector<FaceTrack> tracks;
+  tracks.reserve(candidate_tracks.size());
+  for (FaceTrack& tr : candidate_tracks) {
+    const int span = tr.end_frame - tr.start_frame + 1;
+    if (max_detected_span >= 24 && span < 12) {
+      continue;
+    }
     tracks.push_back(std::move(tr));
+  }
+  if (tracks.empty() && !candidate_tracks.empty()) {
+    tracks = std::move(candidate_tracks);
   }
   const int refine_steps = std::clamp(parameters.face_refine_steps, 2, 32);
   float denoise = std::clamp(parameters.face_refine_denoise, 0.05F, 0.95F);
   for (const FaceTrack& tr : tracks) {
-    if (tr.score < 0.25F) {
+    const int span = tr.end_frame - tr.start_frame + 1;
+    if ((max_detected_span < 24 || span >= 12) && tr.score < 0.25F) {
       denoise = std::min(0.60F, denoise + 0.10F);
       break;
     }
   }
-  std::cerr << "h3: face_refine tracks=" << local_telemetry.tracks_total
-            << " active=" << tracks.size()
-            << " skipped_closeup=" << local_telemetry.tracks_skipped_closeup
-            << " size=" << refine_size << " steps=" << refine_steps
-            << " denoise=" << denoise << '\n';
   if (tracks.empty()) {
+    std::cerr << "h3: face_refine tracks=" << local_telemetry.tracks_total
+              << " active=0 skipped_closeup="
+              << local_telemetry.tracks_skipped_closeup
+              << " size=" << refine_size << " steps=" << refine_steps
+              << " denoise=" << denoise << '\n';
     if (progress != nullptr) {
       progress("face_refine", 100, 100, progress_opaque);
     }
@@ -835,7 +881,7 @@ bool RefineRgb24VideoFaces(
   local_telemetry.refine_size = refine_size;
   local_telemetry.refine_steps = refine_steps;
 
-  constexpr int kMaxFaceRefineChunkFrames = 124;  // 22 + 17 * 6
+  constexpr int kMaxFaceRefineChunkFrames = 73;  // 5 + 17 * 4 (~3.0s)
   int max_track_span = kH3VideoVaeChunkFrames;
   for (const auto& tr : tracks) {
     max_track_span =
@@ -884,6 +930,12 @@ bool RefineRgb24VideoFaces(
     }
   }
   local_telemetry.chunks_processed = static_cast<int>(chunks.size());
+  std::cerr << "h3: face_refine tracks=" << local_telemetry.tracks_total
+            << " active=" << tracks.size()
+            << " skipped_closeup=" << local_telemetry.tracks_skipped_closeup
+            << " chunks=" << chunks.size() << " chunk_frames=" << chunk_frames
+            << " size=" << refine_size << " steps=" << refine_steps
+            << " denoise=" << denoise << '\n';
 
   if (progress != nullptr) {
     progress("face_refine", 10, 100, progress_opaque);

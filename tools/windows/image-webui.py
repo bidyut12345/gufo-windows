@@ -21,6 +21,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -265,26 +266,142 @@ textarea {
   color: var(--fg);
   border: 1px solid var(--border);
 }
+.btn.danger {
+  flex: 0 0 auto;
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--err);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+.btn.small {
+  padding: 6px 11px;
+  font-size: 12px;
+  border-radius: 7px;
+  flex: 0 0 auto;
+}
+.right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+.queue-header, .gallery-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.queue-header h2, .gallery-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.queue-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+.queue-item.running { border-color: var(--accent); }
+.queue-item.failed { border-color: var(--err); }
+.queue-main {
+  flex: 1;
+  min-width: 0;
+}
+.queue-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.queue-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+}
+.queue-badge.running { color: var(--accent); border-color: var(--accent); }
+.queue-badge.failed { color: var(--err); border-color: var(--err); }
+.queue-badge.paused { color: var(--warn); border-color: var(--warn); }
+.queue-prompt {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.queue-err {
+  font-size: 11px;
+  color: var(--err);
+  margin-top: 2px;
+  word-break: break-word;
+}
+.queue-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.mini-btn {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--fg);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mini-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.mini-btn.danger:hover:not(:disabled) { border-color: var(--err); color: var(--err); }
+.mini-btn:disabled { opacity: .45; cursor: not-allowed; }
+.history-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.history-filter {
+  width: 210px;
+  max-width: 100%;
+  padding: 6px 10px;
+  font-size: 12px;
+}
 .status-bar {
-  margin-top: 12px;
+  margin-top: 10px;
   font-size: 13px;
   color: var(--muted);
   min-height: 20px;
 }
 .status-bar.error { color: var(--err); }
-.gallery-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 14px;
-}
-.gallery-header h2 {
-  margin: 0;
-  font-size: 16px;
-}
 .empty {
   text-align: center;
-  padding: 64px 20px;
+  padding: 48px 20px;
   color: var(--muted);
   border: 1px dashed var(--border);
   border-radius: 10px;
@@ -328,13 +445,14 @@ textarea {
 }
 .result-actions {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .result-actions button, .result-actions a {
-  flex: 1;
+  flex: 1 1 auto;
   text-align: center;
   text-decoration: none;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   padding: 6px 8px;
   border-radius: 7px;
@@ -342,6 +460,27 @@ textarea {
   color: var(--fg);
   border: 1px solid var(--border);
   cursor: pointer;
+}
+.result-actions .del-btn {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+.result-actions .del-btn:hover {
+  color: var(--err);
+  border-color: var(--err);
+}
+.lightbox-caption {
+  margin-top: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 12px;
+}
+.lightbox-meta {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 3px;
 }
 dialog {
   border: 1px solid var(--border);
@@ -601,27 +740,52 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
 
       <div class="actions">
         <button class="btn" id="runBtn" type="submit">Generate Image</button>
-        <button class="btn secondary" id="cancelUpscaleBtn" type="button" style="display:none;">Cancel</button>
-      </div>
-      <div class="progress-wrap" id="upscaleProgressWrap" style="display:none;">
-        <div class="progress-fill" id="upscaleProgressBar"></div>
       </div>
       <div class="status-bar" id="statusBar"></div>
     </form>
   </section>
 
-  <section class="card">
-    <div class="gallery-header">
-      <h2>Results</h2>
-      <button class="btn secondary" id="clearBtn" type="button">Clear</button>
-    </div>
-    <div class="empty" id="emptyState">Generated and edited images will appear here.</div>
-    <div class="grid" id="gallery"></div>
-  </section>
+  <div class="right-col">
+    <section class="card" id="queueCard">
+      <div class="queue-header">
+        <h2>Active Queue (<span id="queueCount">0</span>)</h2>
+        <div class="queue-controls">
+          <button class="btn secondary small" id="toggleQueueBtn" type="button">Pause Queue</button>
+          <button class="btn danger small" id="cancelActiveBtn" type="button" style="display:none;">Cancel Active</button>
+          <button class="btn secondary small" id="clearQueueBtn" type="button">Clear Queue</button>
+        </div>
+      </div>
+      <div class="progress-wrap" id="queueProgressWrap" style="display:none; margin-top:0; margin-bottom:10px;">
+        <div class="progress-fill" id="queueProgressBar"></div>
+      </div>
+      <div class="status-bar" id="queueStatusBar" style="margin-top:0; margin-bottom:10px;"></div>
+      <div class="empty" id="queueEmptyState" style="padding:20px;">No active or queued jobs.</div>
+      <div class="queue-list" id="queueList"></div>
+    </section>
+
+    <section class="card" id="historyCard">
+      <div class="gallery-header">
+        <h2>History (<span id="historyCount">0</span>)</h2>
+        <div class="history-tools">
+          <input class="history-filter" id="historyFilter" type="search" placeholder="Filter by prompt or model...">
+          <button class="btn secondary small" id="clearBtn" type="button">Clear History</button>
+        </div>
+      </div>
+      <div class="empty" id="emptyState">Generated, edited, and upscaled images will appear here and persist across tabs and restarts.</div>
+      <div class="grid" id="gallery"></div>
+    </section>
+  </div>
 </main>
 
 <dialog id="lightbox">
   <img id="lightboxImg" alt="Preview">
+  <div class="lightbox-caption">
+    <div style="flex:1; min-width:0;">
+      <div id="lightboxPrompt" style="font-weight:600; word-break:break-word;"></div>
+      <div id="lightboxMeta" class="lightbox-meta"></div>
+    </div>
+    <button class="btn secondary small" id="lightboxCloseBtn" type="button">Close</button>
+  </div>
 </dialog>
 
 <dialog id="upscaleDialog">
@@ -664,10 +828,55 @@ let editFiles = [];
 let upscaleFile = null;
 let upscaleSrcDims = { w: 0, h: 0 };
 let upscalePreviewUrl = null;
-let activeUpscaleTaskId = null;
 let upscalerCaps = null;
 let upscaleDialogCtx = null;
-let busy = false;
+let submitting = false;
+
+let queueState = {
+  queue: [],
+  results: [],
+  queue_active: true,
+  last_message: "",
+  last_error: false,
+};
+let lastQueueSig = "";
+let lastSeenCompletedIds = new Set();
+let hasInitialSync = false;
+let syncInFlight = false;
+let syncQueued = false;
+let queueSyncTimer = null;
+const resultCardCache = new Map();
+
+let syncChannel = null;
+try {
+  if (typeof BroadcastChannel !== "undefined") {
+    syncChannel = new BroadcastChannel("gufo-image-studio-sync");
+    syncChannel.onmessage = () => {
+      syncQueue();
+    };
+  }
+} catch {}
+
+function notifyOtherTabs() {
+  try {
+    if (syncChannel) syncChannel.postMessage({ ts: Date.now() });
+  } catch {}
+}
+
+function updateRunButtonLabel() {
+  if (submitting) {
+    $("runBtn").textContent = "Queueing...";
+    return;
+  }
+  const hasJobs = queueState.queue.some((q) => q.status === "running" || q.status === "queued");
+  if (mode === "edit") {
+    $("runBtn").textContent = hasJobs ? "Add Edit to Queue" : "Edit Image";
+  } else if (mode === "upscale") {
+    $("runBtn").textContent = hasJobs ? "Add Upscale to Queue" : "Upscale Image";
+  } else {
+    $("runBtn").textContent = hasJobs ? "Add to Queue" : "Generate Image";
+  }
+}
 
 function syncUpscaleUiVisibility() {
   const upMode = $("upscaleMode").value;
@@ -695,11 +904,7 @@ function setMode(next) {
     $("sizePreset").value = "auto";
     $("customSizeWrap").style.display = "none";
   }
-  if (busy) {
-    $("runBtn").textContent = mode === "edit" ? "Editing..." : (mode === "upscale" ? "Upscaling..." : "Generating...");
-  } else {
-    $("runBtn").textContent = mode === "edit" ? "Edit Image" : (mode === "upscale" ? "Upscale Image" : "Generate Image");
-  }
+  updateRunButtonLabel();
   syncUpscaleUiVisibility();
 }
 
@@ -950,8 +1155,8 @@ function updateUpscaleDialogHint() {
   );
 }
 
-function openUpscaleDialog(dataUrl, srcW, srcH, promptText) {
-  upscaleDialogCtx = { dataUrl, srcW, srcH, promptText };
+function openUpscaleDialog(resId, imageUrl, srcW, srcH, promptText) {
+  upscaleDialogCtx = { resId, imageUrl, srcW, srcH, promptText };
   $("dlgUpscaleSrcMeta").textContent = `Source image: ${srcW}x${srcH}`;
   updateUpscaleDialogHint();
   $("upscaleDialog").showModal();
@@ -962,22 +1167,56 @@ $("cancelUpscaleDlgBtn").onclick = () => $("upscaleDialog").close();
 $("upscaleDialog").onclick = (e) => {
   if (e.target === $("upscaleDialog")) $("upscaleDialog").close();
 };
-$("confirmUpscaleDlgBtn").onclick = () => {
+$("confirmUpscaleDlgBtn").onclick = async () => {
   if (!upscaleDialogCtx) return;
   const ctx = upscaleDialogCtx;
   const upMode = $("dlgUpscaleMode").value;
   const targetVal = $("dlgUpscaleTarget").value;
   $("upscaleDialog").close();
-  if (upMode === "diffusion") {
-    runDiffusionUpscale(ctx.dataUrl, ctx.srcW, ctx.srcH, targetVal, ctx.promptText || "high detail image");
-  } else {
-    runUpscaleJob({
-      dataUrl: ctx.dataUrl,
-      upMode,
-      targetVal,
-      seedStr: $("upscaleSeed").value.trim() || $("seed").value.trim(),
-      promptText: ctx.promptText || "Upscaled image",
-    });
+  try {
+    if (upMode === "diffusion") {
+      const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
+      const dims = computeTargetDimsClient(ctx.srcW || 1024, ctx.srcH || 1024, targetVal, "diffusion");
+      const targetSize = `${dims.w}x${dims.h}`;
+      const stepsStr = $("steps").value.trim();
+      const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 16);
+      const guidance = parseFloat($("guidance").value || "1");
+      const neg = $("negativePrompt").value.trim();
+      const bg = $("background").value;
+      const seedStr = $("seed").value.trim();
+      const payload = {
+        tab: "diffusion-upscale",
+        source_result_id: ctx.resId,
+        model,
+        prompt: ctx.promptText || "high detail image",
+        size: targetSize,
+        steps: stepsNum,
+        guidance_scale: guidance,
+        strength: 0.35,
+        background: bg,
+        upscale_target: targetVal,
+        est_total_sec: estimateTotalSec(false, targetSize, stepsNum, guidance, 1),
+      };
+      if (seedStr) payload.seed = parseInt(seedStr, 10);
+      if (neg) payload.negative_prompt = neg;
+      const loras = selectedLoras();
+      if (loras !== null) payload.loras = loras;
+      await enqueueJsonJob(payload);
+    } else {
+      const seedStr = $("upscaleSeed").value.trim() || $("seed").value.trim();
+      const payload = {
+        tab: "upscale",
+        source_result_id: ctx.resId,
+        upscale_mode: upMode,
+        upscale_target: targetVal,
+        prompt: ctx.promptText ? `${ctx.promptText} (${targetVal})` : `Upscale ${targetVal}`,
+      };
+      if (seedStr) payload.seed = parseInt(seedStr, 10);
+      await enqueueJsonJob(payload);
+    }
+  } catch (err) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = `Error: ${err.message}`;
   }
 };
 
@@ -1102,25 +1341,64 @@ function fileToDataUrl(file) {
   });
 }
 
-function dataUrlToFile(dataUrl, name) {
-  const [meta, b64] = dataUrl.split(",");
-  const bin = atob(b64);
-  const arr = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-  return new File([arr], name, { type: "image/png" });
+async function fetchResultAsFile(imageUrl, filename) {
+  const resp = await fetch(imageUrl);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const blob = await resp.blob();
+  return new File([blob], filename || "gufo-image.png", { type: blob.type || "image/png" });
 }
 
-function addResult(b64, promptText, metaText) {
-  $("emptyState").style.display = "none";
-  const url = `data:image/png;base64,${b64}`;
+function reuseResultSettings(res) {
+  if (!res) return;
+  if (res.prompt) $("prompt").value = res.prompt;
+  if (res.model && res.mode !== "upscale") {
+    $("modelName").value = res.model;
+    $("modelName").dataset.touched = "1";
+  }
+  if (res.steps !== null && res.steps !== undefined) {
+    $("steps").value = String(res.steps);
+    $("steps").dataset.touched = "1";
+  }
+  if (res.guidance_scale !== null && res.guidance_scale !== undefined) {
+    $("guidance").value = String(res.guidance_scale);
+  }
+  if (res.seed !== null && res.seed !== undefined) {
+    $("seed").value = String(res.seed);
+  }
+  if (res.size) {
+    const presetSel = $("sizePreset");
+    const hasOpt = Array.from(presetSel.options).some((o) => o.value === res.size);
+    if (hasOpt) {
+      presetSel.value = res.size;
+      $("customSizeWrap").style.display = "none";
+    } else {
+      presetSel.value = "custom";
+      $("customSize").value = res.size;
+      $("customSizeWrap").style.display = "block";
+    }
+    presetSel.dataset.touched = "1";
+  }
+  if (res.mode === "generate" || res.mode === "edit") {
+    setMode(res.mode);
+  }
+  $("statusBar").className = "status-bar";
+  $("statusBar").textContent = "Loaded parameters from history.";
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function createResultCard(res) {
   const card = document.createElement("div");
   card.className = "result";
+  card.dataset.resId = res.id;
 
   const img = document.createElement("img");
-  img.src = url;
-  img.alt = promptText;
+  img.src = res.image_url;
+  img.alt = res.prompt || "Generated image";
+  img.loading = "lazy";
   img.onclick = () => {
-    $("lightboxImg").src = url;
+    $("lightboxImg").src = res.image_url;
+    $("lightboxPrompt").textContent = res.prompt || "";
+    $("lightboxMeta").textContent = res.meta || "";
     $("lightbox").showModal();
   };
 
@@ -1129,51 +1407,151 @@ function addResult(b64, promptText, metaText) {
 
   const p = document.createElement("div");
   p.className = "result-prompt";
-  p.textContent = promptText;
+  p.textContent = res.prompt || "";
+  p.title = res.prompt || "";
 
   const meta = document.createElement("div");
   meta.className = "result-meta";
-  meta.textContent = metaText;
+  meta.textContent = res.meta || "";
 
   const actions = document.createElement("div");
   actions.className = "result-actions";
 
   const dl = document.createElement("a");
-  dl.href = url;
-  dl.download = `gufo-${Date.now()}.png`;
+  dl.href = `${res.image_url}?download=1`;
+  dl.download = res.filename || `gufo-${res.id}.png`;
   dl.textContent = "Download";
 
   const toEdit = document.createElement("button");
   toEdit.type = "button";
-  toEdit.textContent = "Send to Edit";
-  toEdit.onclick = () => {
-    addFiles([dataUrlToFile(url, `generated-${Date.now()}.png`)]);
-    setMode("edit");
+  toEdit.textContent = "Edit";
+  toEdit.title = "Send to Edit tab";
+  toEdit.onclick = async () => {
+    try {
+      const f = await fetchResultAsFile(res.image_url, res.filename || `edit-${res.id}.png`);
+      addFiles([f]);
+      setMode("edit");
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error loading image: ${err.message}`;
+    }
   };
 
   const toUpscale = document.createElement("button");
   toUpscale.type = "button";
   toUpscale.textContent = "To Upscale";
-  toUpscale.onclick = () => {
-    setUpscaleFile(dataUrlToFile(url, `generated-${Date.now()}.png`));
-    setMode("upscale");
+  toUpscale.onclick = async () => {
+    try {
+      const f = await fetchResultAsFile(res.image_url, res.filename || `upscale-${res.id}.png`);
+      setUpscaleFile(f);
+      setMode("upscale");
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error loading image: ${err.message}`;
+    }
   };
 
   const upscaleBtn = document.createElement("button");
   upscaleBtn.type = "button";
   upscaleBtn.textContent = "Upscale...";
-  upscaleBtn.onclick = () => openUpscaleDialog(url, img.naturalWidth || 1024, img.naturalHeight || 1024, promptText);
+  upscaleBtn.onclick = () => {
+    const w = res.width || img.naturalWidth || 1024;
+    const h = res.height || img.naturalHeight || 1024;
+    openUpscaleDialog(res.id, res.image_url, w, h, res.prompt || "");
+  };
 
-  actions.append(dl, toEdit, toUpscale, upscaleBtn);
+  const reuseBtn = document.createElement("button");
+  reuseBtn.type = "button";
+  reuseBtn.textContent = "Reuse";
+  reuseBtn.title = "Load prompt and settings into form";
+  reuseBtn.onclick = () => reuseResultSettings(res);
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "del-btn";
+  delBtn.textContent = "x";
+  delBtn.title = "Delete from history";
+  delBtn.onclick = async () => {
+    try {
+      const resp = await fetch(`/api/results/${encodeURIComponent(res.id)}`, { method: "DELETE" });
+      if (resp.ok) {
+        const snap = await resp.json();
+        applySnapshot(snap);
+        notifyOtherTabs();
+      }
+    } catch {}
+  };
+
+  actions.append(dl, toEdit, toUpscale, upscaleBtn, reuseBtn, delBtn);
   body.append(p, meta, actions);
   card.append(img, body);
-  $("gallery").prepend(card);
+  return card;
 }
 
-$("lightbox").onclick = () => $("lightbox").close();
-$("clearBtn").onclick = () => {
-  $("gallery").innerHTML = "";
-  $("emptyState").style.display = "block";
+function renderGallery() {
+  const results = Array.isArray(queueState.results) ? queueState.results : [];
+  $("historyCount").textContent = String(results.length);
+  const filterText = ($("historyFilter").value || "").trim().toLowerCase();
+  const filtered = filterText
+    ? results.filter((r) => {
+        const hay = `${r.prompt || ""} ${r.meta || ""} ${r.model || ""} ${r.mode || ""}`.toLowerCase();
+        return hay.includes(filterText);
+      })
+    : results;
+
+  const gallery = $("gallery");
+  const keepIds = new Set(filtered.map((r) => r.id));
+
+  for (const id of Array.from(resultCardCache.keys())) {
+    if (!results.some((r) => r.id === id)) {
+      resultCardCache.delete(id);
+    }
+  }
+  for (const node of Array.from(gallery.children)) {
+    if (!keepIds.has(node.dataset.resId)) {
+      node.remove();
+    }
+  }
+
+  for (let i = 0; i < filtered.length; i++) {
+    const res = filtered[i];
+    let card = resultCardCache.get(res.id);
+    if (!card) {
+      card = createResultCard(res);
+      resultCardCache.set(res.id, card);
+    }
+    const atIdx = gallery.children[i];
+    if (atIdx !== card) {
+      gallery.insertBefore(card, atIdx || null);
+    }
+  }
+
+  if (filtered.length === 0) {
+    $("emptyState").style.display = "block";
+    $("emptyState").textContent = results.length > 0
+      ? "No history items match the current filter."
+      : "Generated, edited, and upscaled images will appear here and persist across tabs and restarts.";
+  } else {
+    $("emptyState").style.display = "none";
+  }
+}
+
+$("historyFilter").oninput = () => renderGallery();
+$("lightboxCloseBtn").onclick = () => $("lightbox").close();
+$("lightbox").onclick = (e) => {
+  if (e.target === $("lightbox")) $("lightbox").close();
+};
+$("clearBtn").onclick = async () => {
+  if ((queueState.results || []).length === 0) return;
+  if (!confirm("Clear all saved image history across all tabs?")) return;
+  try {
+    const resp = await fetch("/api/results/clear", { method: "POST" });
+    if (resp.ok) {
+      const snap = await resp.json();
+      applySnapshot(snap);
+      notifyOtherTabs();
+    }
+  } catch {}
 };
 
 function formatDuration(sec) {
@@ -1220,183 +1598,352 @@ function recordTiming(isEdit, sizeStr, steps, guidance, count, totalSec) {
   } catch {}
 }
 
-function setUpscaleProgressUi(active, pct = 0) {
-  $("upscaleProgressWrap").style.display = active ? "block" : "none";
-  $("upscaleProgressBar").style.width = `${Math.max(0, Math.min(100, pct))}%`;
-  $("cancelUpscaleBtn").style.display = active ? "inline-block" : "none";
+function queueTabLabel(tab) {
+  if (tab === "edit") return "Edit";
+  if (tab === "upscale") return "Upscale";
+  if (tab === "diffusion-upscale") return "Diffusion";
+  return "Generate";
 }
 
-$("cancelUpscaleBtn").onclick = async () => {
-  if (!activeUpscaleTaskId) return;
+function buildQueueMetaLine(item) {
+  const parts = [];
+  if (item.tab === "upscale") {
+    parts.push(item.upscale_mode || "quality");
+    if (item.upscale_target) parts.push(item.upscale_target);
+  } else {
+    if (item.size) parts.push(item.size);
+    if (item.steps) parts.push(`${item.steps} steps`);
+    if (item.count && item.count > 1) parts.push(`x${item.count}`);
+    if (item.model) parts.push(item.model);
+    if (item.post_upscale_scale && item.post_upscale_scale !== "none") {
+      parts.push(`+up ${item.post_upscale_scale}x`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+function formatRunningSummary(item) {
+  const elapsed = item.started_at ? Math.max(0, (Date.now() - item.started_at) / 1000) : 0;
+  const baseText = item.status_text || "Running...";
+  if (item.tab === "upscale" || (item.progress && item.progress > 15)) {
+    return `${baseText} (${formatDuration(elapsed)})`;
+  }
+  const est = item.est_total_sec || 0;
+  if (est > 1) {
+    const rem = est - elapsed;
+    const eta = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
+    return `${baseText} Elapsed ${formatDuration(elapsed)} | ${eta}`;
+  }
+  return `${baseText} Elapsed ${formatDuration(elapsed)}`;
+}
+
+function updateLiveQueueTimers() {
+  const queue = Array.isArray(queueState.queue) ? queueState.queue : [];
+  const active = queue.find((q) => q.status === "running") || null;
+  if (!active) return;
+
+  const summary = formatRunningSummary(active);
+  let pct = typeof active.progress === "number" ? active.progress : 0;
+  if (active.tab !== "upscale" && pct <= 15 && active.est_total_sec > 1 && active.started_at) {
+    const elapsed = Math.max(0, (Date.now() - active.started_at) / 1000);
+    pct = Math.max(8, Math.min(95, Math.round((elapsed / active.est_total_sec) * 90)));
+  }
+  $("queueProgressWrap").style.display = "block";
+  $("queueProgressBar").style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  $("queueStatusBar").className = "status-bar";
+  $("queueStatusBar").textContent = summary;
+
+  const elNode = document.querySelector(".queue-item.running .queue-live-time");
+  if (elNode) {
+    elNode.textContent = summary;
+  }
+}
+
+async function queueAction(url, method = "POST", bodyObj = null) {
+  const opts = { method };
+  if (bodyObj !== null) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(bodyObj);
+  }
+  const resp = await fetch(url, opts);
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error((data && data.error && data.error.message) || `HTTP ${resp.status}`);
+  }
+  applySnapshot(data);
+  notifyOtherTabs();
+  return data;
+}
+
+function renderQueue() {
+  const queue = Array.isArray(queueState.queue) ? queueState.queue : [];
+  const queueActive = Boolean(queueState.queue_active);
+  const active = queue.find((q) => q.status === "running") || null;
+  const queuedItems = queue.filter((q) => q.status === "queued");
+
+  $("queueCount").textContent = String(queue.length);
+  $("toggleQueueBtn").textContent = queueActive ? "Pause Queue" : "Resume Queue";
+  $("cancelActiveBtn").style.display = active ? "inline-block" : "none";
+  $("cancelActiveBtn").disabled = Boolean(active && active.cancelled);
+  $("clearQueueBtn").disabled = !queue.some((q) => q.status !== "running");
+
+  if (active) {
+    updateLiveQueueTimers();
+  } else {
+    $("queueProgressWrap").style.display = "none";
+    $("queueProgressBar").style.width = "0%";
+    if (!queueActive && queuedItems.length > 0) {
+      $("queueStatusBar").className = "status-bar";
+      $("queueStatusBar").textContent = `Queue paused (${queuedItems.length} pending). Click "Resume Queue" to run.`;
+    } else if (queueState.last_message) {
+      $("queueStatusBar").className = queueState.last_error ? "status-bar error" : "status-bar";
+      $("queueStatusBar").textContent = queueState.last_message;
+    } else {
+      $("queueStatusBar").className = "status-bar";
+      $("queueStatusBar").textContent = "";
+    }
+  }
+
+  const sig = JSON.stringify({
+    q: queue.map((x) => [x.id, x.status, x.cancelled, x.status_text, x.error, x.prompt, x.progress]),
+    a: queueActive,
+  });
+  if (sig === lastQueueSig) {
+    return;
+  }
+  lastQueueSig = sig;
+
+  const list = $("queueList");
+  list.innerHTML = "";
+  if (queue.length === 0) {
+    $("queueEmptyState").style.display = "block";
+    return;
+  }
+  $("queueEmptyState").style.display = "none";
+
+  let queuedIdx = 0;
+  for (const item of queue) {
+    const row = document.createElement("div");
+    row.className = `queue-item ${item.status}`;
+
+    const main = document.createElement("div");
+    main.className = "queue-main";
+
+    const head = document.createElement("div");
+    head.className = "queue-head";
+
+    const stBadge = document.createElement("span");
+    stBadge.className = `queue-badge ${item.status === "running" ? "running" : (item.status === "failed" ? "failed" : (!queueActive && item.status === "queued" ? "paused" : ""))}`;
+    if (item.status === "running") {
+      stBadge.textContent = item.cancelled ? "Cancelling" : "Running";
+    } else if (item.status === "failed") {
+      stBadge.textContent = "Failed";
+    } else {
+      queuedIdx += 1;
+      stBadge.textContent = queueActive ? `Queued #${queuedIdx}` : `Paused #${queuedIdx}`;
+    }
+
+    const modeBadge = document.createElement("span");
+    modeBadge.className = "queue-badge";
+    modeBadge.textContent = queueTabLabel(item.tab);
+
+    head.append(stBadge, modeBadge);
+
+    const promptEl = document.createElement("div");
+    promptEl.className = "queue-prompt";
+    promptEl.textContent = item.prompt || "";
+    promptEl.title = item.prompt || "";
+
+    const subEl = document.createElement("div");
+    subEl.className = "queue-sub";
+    subEl.textContent = buildQueueMetaLine(item);
+
+    main.append(head, promptEl, subEl);
+
+    if (item.status === "running") {
+      const liveEl = document.createElement("div");
+      liveEl.className = "queue-sub queue-live-time";
+      liveEl.style.color = "var(--accent)";
+      liveEl.textContent = formatRunningSummary(item);
+      main.appendChild(liveEl);
+    }
+    if (item.status === "failed" && item.error) {
+      const errEl = document.createElement("div");
+      errEl.className = "queue-err";
+      errEl.textContent = item.error;
+      main.appendChild(errEl);
+    }
+
+    const acts = document.createElement("div");
+    acts.className = "queue-item-actions";
+
+    if (item.status === "queued") {
+      const qOnly = queue.filter((q) => q.status === "queued");
+      const qPos = qOnly.findIndex((q) => q.id === item.id);
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "mini-btn";
+      upBtn.textContent = "Up";
+      upBtn.disabled = qPos <= 0;
+      upBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}/move`, "POST", { direction: "up" }).catch(() => {});
+
+      const dnBtn = document.createElement("button");
+      dnBtn.type = "button";
+      dnBtn.className = "mini-btn";
+      dnBtn.textContent = "Down";
+      dnBtn.disabled = qPos < 0 || qPos >= qOnly.length - 1;
+      dnBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}/move`, "POST", { direction: "down" }).catch(() => {});
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "mini-btn danger";
+      rmBtn.textContent = "Cancel";
+      rmBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}`, "DELETE").catch(() => {});
+
+      acts.append(upBtn, dnBtn, rmBtn);
+    } else if (item.status === "running") {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mini-btn danger";
+      cancelBtn.textContent = item.cancelled ? "Cancelling..." : "Cancel";
+      cancelBtn.disabled = Boolean(item.cancelled);
+      cancelBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}`, "DELETE").catch(() => {});
+      acts.appendChild(cancelBtn);
+    } else if (item.status === "failed") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "mini-btn";
+      retryBtn.textContent = "Retry";
+      retryBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}/retry`, "POST").catch(() => {});
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "mini-btn danger";
+      rmBtn.textContent = "x";
+      rmBtn.onclick = () => queueAction(`/api/queue/${encodeURIComponent(item.id)}`, "DELETE").catch(() => {});
+
+      acts.append(retryBtn, rmBtn);
+    }
+
+    row.append(main, acts);
+    list.appendChild(row);
+  }
+}
+
+function applySnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  const results = Array.isArray(snap.results) ? snap.results : [];
+  if (hasInitialSync) {
+    for (const r of results) {
+      if (!lastSeenCompletedIds.has(r.id) && (r.mode === "generate" || r.mode === "edit") && r.elapsed_sec > 0 && r.size && r.steps) {
+        recordTiming(r.mode === "edit", r.size, r.steps, r.guidance_scale || 1, 1, r.elapsed_sec);
+      }
+    }
+  }
+  lastSeenCompletedIds = new Set(results.map((r) => r.id));
+  hasInitialSync = true;
+
+  queueState = {
+    queue: Array.isArray(snap.queue) ? snap.queue : [],
+    results,
+    queue_active: snap.queue_active !== undefined ? Boolean(snap.queue_active) : true,
+    last_message: snap.last_message || "",
+    last_error: Boolean(snap.last_error),
+  };
+
+  renderQueue();
+  renderGallery();
+  updateRunButtonLabel();
+}
+
+async function syncQueue() {
+  if (syncInFlight) {
+    syncQueued = true;
+    return;
+  }
+  syncInFlight = true;
   try {
-    await fetch(`/api/upscale-image/${encodeURIComponent(activeUpscaleTaskId)}/cancel`, { method: "POST" });
-    $("statusBar").textContent = "Cancelling upscale...";
-  } catch {}
+    const resp = await fetch("/api/queue");
+    if (resp.ok) {
+      const data = await resp.json();
+      applySnapshot(data);
+    }
+  } catch {} finally {
+    syncInFlight = false;
+    if (syncQueued) {
+      syncQueued = false;
+      syncQueue();
+    }
+  }
+}
+
+function scheduleQueueSync() {
+  if (queueSyncTimer) clearTimeout(queueSyncTimer);
+  const hasActive = queueState.queue.some((q) => q.status === "running" || q.status === "queued");
+  queueSyncTimer = setTimeout(async () => {
+    await syncQueue();
+    scheduleQueueSync();
+  }, hasActive ? 800 : 2000);
+}
+
+$("toggleQueueBtn").onclick = () => {
+  const endpoint = queueState.queue_active ? "/api/queue/pause" : "/api/queue/start";
+  queueAction(endpoint, "POST").catch(() => {});
+};
+$("cancelActiveBtn").onclick = () => {
+  const active = queueState.queue.find((q) => q.status === "running");
+  if (!active) return;
+  queueAction(`/api/queue/${encodeURIComponent(active.id)}`, "DELETE").catch(() => {});
+};
+$("clearQueueBtn").onclick = () => {
+  queueAction("/api/queue/clear", "POST").catch(() => {});
 };
 
-async function runApiUpscaleRequest({ file, dataUrl, upMode, targetVal, seedStr, promptText }) {
-  const { scale, targetLongEdge, label } = parseTargetChoice(targetVal);
-  let resp;
-  if (file) {
-    const form = new FormData();
-    form.append("image", file);
-    form.append("mode", upMode);
-    form.append("scale", String(scale));
-    if (targetLongEdge > 0) form.append("target_long_edge", String(targetLongEdge));
-    if (seedStr) form.append("seed", seedStr);
-    resp = await fetch("/api/upscale-image", { method: "POST", body: form });
-  } else {
-    const payload = {
-      image: dataUrl,
-      mode: upMode,
-      scale,
-      target_long_edge: targetLongEdge,
-    };
-    if (seedStr) payload.seed = parseInt(seedStr, 10);
-    resp = await fetch("/api/upscale-image", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  }
-  const startData = await resp.json();
+async function enqueueJsonJob(payload) {
+  const resp = await fetch("/api/queue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
   if (!resp.ok) {
-    throw new Error((startData && startData.error && startData.error.message) || `HTTP ${resp.status}`);
+    throw new Error((data && data.error && data.error.message) || `HTTP ${resp.status}`);
   }
-  const taskId = startData.task_id;
-  activeUpscaleTaskId = taskId;
-
-  while (true) {
-    await new Promise((r) => setTimeout(r, 350));
-    const pollResp = await fetch(`/api/upscale-image/${encodeURIComponent(taskId)}`);
-    const task = await pollResp.json();
-    if (!pollResp.ok) {
-      throw new Error((task && task.error && task.error.message) || `HTTP ${pollResp.status}`);
-    }
-    const pct = task.progress || 0;
-    setUpscaleProgressUi(true, pct);
-    const dimText = task.in_width && task.in_height ? ` (${task.in_width}x${task.in_height})` : "";
-    $("statusBar").textContent = `Upscaling with ${task.backend || upMode}${dimText}... ${pct}% (${formatDuration(task.elapsed_sec || 0)})`;
-
-    if (task.status === "completed") {
-      if (task.b64_json) {
-        const dt = formatDuration(task.elapsed_sec || 0);
-        addResult(
-          task.b64_json,
-          promptText || `Upscale ${label}`,
-          `${task.backend || upMode} | ${task.out_width}x${task.out_height} | ${dt}`
-        );
-      }
-      return task;
-    }
-    if (task.status === "cancelled") {
-      throw new Error("Upscale cancelled");
-    }
-    if (task.status === "failed") {
-      throw new Error(task.error || "Upscale failed");
-    }
-  }
+  applySnapshot(data);
+  notifyOtherTabs();
+  $("statusBar").className = "status-bar";
+  $("statusBar").textContent = queueState.queue_active
+    ? `Queued job ${data.id}.`
+    : `Queued job ${data.id} (queue is paused).`;
+  scheduleQueueSync();
+  return data;
 }
 
-async function runUpscaleJob(opts) {
-  if (busy) return;
-  busy = true;
-  $("runBtn").disabled = true;
-  setMode(mode);
-  $("statusBar").className = "status-bar";
-  setUpscaleProgressUi(true, 5);
-  try {
-    const task = await runApiUpscaleRequest(opts);
-    $("statusBar").textContent = `Upscaled to ${task.out_width}x${task.out_height} in ${formatDuration(task.elapsed_sec || 0)}.`;
-  } catch (err) {
-    $("statusBar").className = err.message === "Upscale cancelled" ? "status-bar" : "status-bar error";
-    $("statusBar").textContent = err.message === "Upscale cancelled" ? "Upscale cancelled." : `Error: ${err.message}`;
-  } finally {
-    activeUpscaleTaskId = null;
-    setUpscaleProgressUi(false, 0);
-    busy = false;
-    $("runBtn").disabled = false;
-    setMode(mode);
+async function enqueueFormJob(formData) {
+  const resp = await fetch("/api/queue", {
+    method: "POST",
+    body: formData,
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error((data && data.error && data.error.message) || `HTTP ${resp.status}`);
   }
-}
-
-async function runDiffusionUpscale(dataUrl, srcW, srcH, targetVal, promptText) {
-  if (busy) return;
-  const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
-  const dims = computeTargetDimsClient(srcW, srcH, targetVal, "diffusion");
-  const targetSize = `${dims.w}x${dims.h}`;
-  const stepsStr = $("steps").value.trim();
-  const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 16);
-  const guidance = parseFloat($("guidance").value || "1");
-  const neg = $("negativePrompt").value.trim();
-  const bg = $("background").value;
-  const seedStr = $("seed").value.trim();
-
-  busy = true;
-  $("runBtn").disabled = true;
-  setMode(mode);
+  applySnapshot(data);
+  notifyOtherTabs();
   $("statusBar").className = "status-bar";
-  const estTotal = estimateTotalSec(false, targetSize, stepsNum, guidance, 1);
-  const t0 = performance.now();
-  const updateTimer = () => {
-    const elapsed = (performance.now() - t0) / 1000;
-    const rem = estTotal - elapsed;
-    const etaText = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
-    $("statusBar").textContent = `Diffusion upscaling to ${targetSize}... Elapsed ${formatDuration(elapsed)} | ${etaText}`;
-  };
-  updateTimer();
-  const timerId = setInterval(updateTimer, 200);
-
-  try {
-    const payload = {
-      model,
-      prompt: promptText || "high resolution detailed image",
-      size: targetSize,
-      n: 1,
-      background: bg,
-      guidance_scale: guidance,
-      steps: stepsNum,
-      image: dataUrl,
-      strength: 0.35,
-    };
-    if (seedStr) payload.seed = parseInt(seedStr, 10);
-    if (neg) payload.negative_prompt = neg;
-    const loras = selectedLoras();
-    if (loras !== null) payload.loras = loras;
-
-    const resp = await fetch("/v1/images/generations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await resp.json();
-    if (!resp.ok) {
-      const msg = (data && data.error && data.error.message) || `HTTP ${resp.status}`;
-      throw new Error(msg);
-    }
-    const totalSec = (performance.now() - t0) / 1000;
-    recordTiming(false, targetSize, stepsNum, guidance, 1, totalSec);
-    const dt = formatDuration(totalSec);
-    const items = data.data || [];
-    for (const item of items) {
-      if (item.b64_json) addResult(item.b64_json, promptText, `diffusion upscale | ${targetSize} | ${dt}`);
-    }
-    $("statusBar").textContent = `Upscaled to ${targetSize} in ${dt}.`;
-  } catch (err) {
-    $("statusBar").className = "status-bar error";
-    $("statusBar").textContent = `Error: ${err.message}`;
-  } finally {
-    clearInterval(timerId);
-    busy = false;
-    $("runBtn").disabled = false;
-    setMode(mode);
-  }
+  $("statusBar").textContent = queueState.queue_active
+    ? `Queued job ${data.id}.`
+    : `Queued job ${data.id} (queue is paused).`;
+  scheduleQueueSync();
+  return data;
 }
 
 $("studioForm").onsubmit = async (e) => {
   e.preventDefault();
-  if (busy) return;
+  if (submitting) return;
 
+  $("statusBar").className = "status-bar";
   if (mode === "upscale") {
     if (!upscaleFile) {
       $("statusBar").className = "status-bar error";
@@ -1405,20 +1952,56 @@ $("studioForm").onsubmit = async (e) => {
     }
     const upMode = $("upscaleMode").value;
     const targetVal = $("upscaleTarget").value;
-    if (upMode === "diffusion") {
-      const dataUrl = await fileToDataUrl(upscaleFile);
-      const w = upscaleSrcDims.w || 1024;
-      const h = upscaleSrcDims.h || 1024;
-      const promptText = $("prompt").value.trim() || "high resolution detailed image";
-      await runDiffusionUpscale(dataUrl, w, h, targetVal, promptText);
-    } else {
-      await runUpscaleJob({
-        file: upscaleFile,
-        upMode,
-        targetVal,
-        seedStr: $("upscaleSeed").value.trim(),
-        promptText: upscaleFile.name || "Upscaled image",
-      });
+    submitting = true;
+    $("runBtn").disabled = true;
+    updateRunButtonLabel();
+    try {
+      const form = new FormData();
+      if (upMode === "diffusion") {
+        const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
+        const w = upscaleSrcDims.w || 1024;
+        const h = upscaleSrcDims.h || 1024;
+        const dims = computeTargetDimsClient(w, h, targetVal, "diffusion");
+        const targetSize = `${dims.w}x${dims.h}`;
+        const stepsStr = $("steps").value.trim();
+        const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 16);
+        const guidance = parseFloat($("guidance").value || "1");
+        const neg = $("negativePrompt").value.trim();
+        const bg = $("background").value;
+        const seedStr = $("seed").value.trim();
+        const promptText = $("prompt").value.trim() || "high resolution detailed image";
+        form.append("tab", "diffusion-upscale");
+        form.append("source_image", upscaleFile);
+        form.append("model", model);
+        form.append("prompt", promptText);
+        form.append("size", targetSize);
+        form.append("steps", String(stepsNum));
+        form.append("guidance_scale", String(guidance));
+        form.append("strength", "0.35");
+        form.append("background", bg);
+        form.append("upscale_target", targetVal);
+        form.append("est_total_sec", String(estimateTotalSec(false, targetSize, stepsNum, guidance, 1)));
+        if (seedStr) form.append("seed", seedStr);
+        if (neg) form.append("negative_prompt", neg);
+        const loras = selectedLoras();
+        if (loras !== null) form.append("loras", JSON.stringify(loras));
+      } else {
+        form.append("tab", "upscale");
+        form.append("source_image", upscaleFile);
+        form.append("upscale_mode", upMode);
+        form.append("upscale_target", targetVal);
+        form.append("prompt", upscaleFile.name || "Upscaled image");
+        const seedStr = $("upscaleSeed").value.trim();
+        if (seedStr) form.append("seed", seedStr);
+      }
+      await enqueueFormJob(form);
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error: ${err.message}`;
+    } finally {
+      submitting = false;
+      $("runBtn").disabled = false;
+      updateRunButtonLabel();
     }
     return;
   }
@@ -1440,6 +2023,8 @@ $("studioForm").onsubmit = async (e) => {
   const seedStr = $("seed").value.trim();
   const neg = $("negativePrompt").value.trim();
   const bg = $("background").value;
+  const postScale = $("postUpscaleScale").value;
+  const postMode = $("postUpscaleMode").value;
 
   if (mode === "edit" && editFiles.length === 0) {
     $("statusBar").className = "status-bar error";
@@ -1447,112 +2032,71 @@ $("studioForm").onsubmit = async (e) => {
     return;
   }
 
-  busy = true;
-  $("runBtn").disabled = true;
-  setMode(mode);
-  $("statusBar").className = "status-bar";
-  const label = mode === "edit" ? "Running image edit" : "Generating image";
   const estTotal = estimateTotalSec(mode === "edit", size, stepsNum, guidance, count);
-  const t0 = performance.now();
-  const updateTimer = () => {
-    const elapsed = (performance.now() - t0) / 1000;
-    const rem = estTotal - elapsed;
-    const etaText = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
-    $("statusBar").textContent = `${label}... Elapsed ${formatDuration(elapsed)} | ${etaText}`;
-  };
-  updateTimer();
-  const timerId = setInterval(updateTimer, 200);
-
+  submitting = true;
+  $("runBtn").disabled = true;
+  updateRunButtonLabel();
   try {
-    let resp;
-    if (mode === "generate") {
+    const loras = selectedLoras();
+    const initInput = mode === "generate" ? $("initFile").files[0] : null;
+    if (mode === "generate" && !initInput) {
       const payload = {
+        tab: "generate",
         model,
         prompt,
         size,
-        n: count,
+        count,
         background: bg,
         guidance_scale: guidance,
+        post_upscale_scale: postScale,
+        post_upscale_mode: postMode,
+        est_total_sec: estTotal,
       };
       if (stepsStr) payload.steps = parseInt(stepsStr, 10);
       if (seedStr) payload.seed = parseInt(seedStr, 10);
       if (neg) payload.negative_prompt = neg;
-      const loras = selectedLoras();
       if (loras !== null) payload.loras = loras;
-      const initInput = $("initFile").files[0];
-      if (initInput) {
-        payload.image = await fileToDataUrl(initInput);
-        payload.strength = strength;
-      }
-      resp = await fetch("/v1/images/generations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      await enqueueJsonJob(payload);
     } else {
       const form = new FormData();
+      form.append("tab", mode);
       form.append("model", model);
       form.append("prompt", prompt);
       form.append("size", size);
-      form.append("n", String(count));
+      form.append("count", String(count));
       form.append("background", bg);
       form.append("guidance_scale", String(guidance));
       form.append("strength", String(strength));
+      form.append("post_upscale_scale", postScale);
+      form.append("post_upscale_mode", postMode);
+      form.append("est_total_sec", String(estTotal));
       if (stepsStr) form.append("steps", stepsStr);
       if (seedStr) form.append("seed", seedStr);
       if (neg) form.append("negative_prompt", neg);
-      const loras = selectedLoras();
       if (loras !== null) form.append("loras", JSON.stringify(loras));
-      for (const f of editFiles) form.append("image[]", f);
-      resp = await fetch("/v1/images/edits", { method: "POST", body: form });
-    }
-
-    const data = await resp.json();
-    if (!resp.ok) {
-      const msg = (data && data.error && data.error.message) || `HTTP ${resp.status}`;
-      throw new Error(msg);
-    }
-
-    const totalSec = (performance.now() - t0) / 1000;
-    recordTiming(mode === "edit", size, stepsNum, guidance, count, totalSec);
-    const dt = formatDuration(totalSec);
-    const items = data.data || [];
-    const meta = `${mode} | ${size} | ${dt}` + (seedStr ? ` | seed ${seedStr}` : "");
-    for (const item of items) {
-      if (item.b64_json) addResult(item.b64_json, prompt, meta);
-    }
-
-    const postScale = $("postUpscaleScale").value;
-    if (postScale !== "none" && items.length > 0) {
-      clearInterval(timerId);
-      const postMode = $("postUpscaleMode").value;
-      setUpscaleProgressUi(true, 5);
-      for (let i = 0; i < items.length; i++) {
-        if (!items[i].b64_json) continue;
-        await runApiUpscaleRequest({
-          dataUrl: `data:image/png;base64,${items[i].b64_json}`,
-          upMode: postMode,
-          targetVal: `${postScale}x`,
-          seedStr,
-          promptText: `${prompt} (upscale ${postScale}x)`,
-        });
+      if (initInput) {
+        form.append("init_image", initInput);
+      } else {
+        for (const f of editFiles) form.append("image[]", f);
       }
-      $("statusBar").textContent = `Done + upscaled ${postScale}x (${items.length} image${items.length === 1 ? "" : "s"}).`;
-    } else {
-      $("statusBar").textContent = `Done in ${dt} (${items.length} image${items.length === 1 ? "" : "s"}).`;
+      await enqueueFormJob(form);
     }
   } catch (err) {
     $("statusBar").className = "status-bar error";
     $("statusBar").textContent = `Error: ${err.message}`;
   } finally {
-    clearInterval(timerId);
-    activeUpscaleTaskId = null;
-    setUpscaleProgressUi(false, 0);
-    busy = false;
+    submitting = false;
     $("runBtn").disabled = false;
-    setMode(mode);
+    updateRunButtonLabel();
   }
 };
+
+window.addEventListener("focus", () => syncQueue());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncQueue();
+});
+setInterval(updateLiveQueueTimers, 250);
+syncQueue().then(() => scheduleQueueSync());
 </script>
 </body>
 </html>
@@ -2292,13 +2836,15 @@ def _decode_base64_image(raw: str) -> bytes:
         raise ValueError(f"Invalid base64 image data: {exc}") from exc
 
 
-def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, bytes]]:
+def _parse_multipart_items(
+    content_type: str, body: bytes
+) -> tuple[dict[str, str], list[tuple[str, str, bytes]]]:
     header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
     msg = BytesParser(policy=email_default_policy).parsebytes(header_block + body)
     if not msg.is_multipart():
         raise ValueError("Invalid multipart/form-data payload")
     fields: dict[str, str] = {}
-    files: dict[str, bytes] = {}
+    files: list[tuple[str, str, bytes]] = []
     for part in msg.iter_parts():
         name = part.get_param("name", header="content-disposition")
         if not name:
@@ -2306,11 +2852,844 @@ def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str
         payload = part.get_payload(decode=True) or b""
         filename = part.get_filename()
         if filename is not None or name in ("image", "image[]"):
-            files[name] = payload
+            files.append((name, filename or f"{name}.png", payload))
         else:
             charset = part.get_content_charset() or "utf-8"
             fields[name] = payload.decode(charset, errors="replace")
     return fields, files
+
+
+def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, bytes]]:
+    fields, file_items = _parse_multipart_items(content_type, body)
+    files: dict[str, bytes] = {}
+    for name, _filename, payload in file_items:
+        files[name] = payload
+    return fields, files
+
+
+def _multipart_encode(fields: dict[str, str], files: list[tuple[str, str, str]]) -> tuple[str, bytes]:
+    boundary = f"----GufoImageBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(v).encode("utf-8"))
+        chunks.append(b"\r\n")
+    for field_name, filename, path in files:
+        safe_name = os.path.basename(filename or "image.png").replace('"', "_")
+        ext = os.path.splitext(safe_name)[1].lower()
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        )
+        with open(path, "rb") as f:
+            chunks.append(f.read())
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
+_QUEUE_COND = threading.Condition(threading.RLock())
+_SHARED_QUEUE_LOCK = _QUEUE_COND
+_SHARED_QUEUE: list[dict] = []
+_SHARED_RESULTS: list[dict] = []
+_QUEUE_SEQ = 1
+_RESULTS_SEQ = 1
+_QUEUE_ACTIVE = True
+_QUEUE_LAST_MESSAGE = ""
+_QUEUE_LAST_ERROR = False
+_QUEUE_WORKER_STARTED = False
+_QUEUE_RUNTIME_CFG: dict[str, str] = {
+    "backend_url": "http://127.0.0.1:8081",
+    "gufo_exe": "",
+    "seedvr2_dir": "",
+    "upscale_cache_dir": "",
+    "default_upscaler": "quality",
+}
+
+
+def _state_db_path() -> str:
+    explicit = os.environ.get("GUFO_IMAGE_WEBUI_DB_PATH")
+    if explicit:
+        return explicit
+    state_path = os.environ.get("GUFO_IMAGE_WEBUI_STATE_PATH")
+    if state_path:
+        base, _ = os.path.splitext(state_path)
+        return f"{base}.db"
+    return os.path.join(os.path.expanduser("~"), ".cache", "gufo", "image_webui_state.db")
+
+
+def _results_files_dir() -> str:
+    return os.path.join(os.path.dirname(_state_db_path()), "image_webui_results")
+
+
+def _queue_files_dir() -> str:
+    return os.path.join(os.path.dirname(_state_db_path()), "image_webui_queue_files")
+
+
+def _open_state_db() -> sqlite3.Connection:
+    db_path = _state_db_path()
+    parent = os.path.dirname(db_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS queue_items (pos INTEGER NOT NULL, id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS completed_results (pos INTEGER NOT NULL, id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+    )
+    return conn
+
+
+def _save_persistent_state_locked() -> None:
+    try:
+        conn = _open_state_db()
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [
+                        ("queue_seq", str(_QUEUE_SEQ)),
+                        ("results_seq", str(_RESULTS_SEQ)),
+                        ("last_message", str(_QUEUE_LAST_MESSAGE)),
+                        ("last_error", "1" if _QUEUE_LAST_ERROR else "0"),
+                    ],
+                )
+                conn.execute("DELETE FROM queue_items")
+                conn.executemany(
+                    "INSERT INTO queue_items (pos, id, payload_json) VALUES (?, ?, ?)",
+                    [
+                        (idx, str(item.get("id") or f"q_{idx}"), json.dumps(item))
+                        for idx, item in enumerate(_SHARED_QUEUE)
+                        if isinstance(item, dict)
+                    ],
+                )
+                conn.execute("DELETE FROM completed_results")
+                conn.executemany(
+                    "INSERT INTO completed_results (pos, id, payload_json) VALUES (?, ?, ?)",
+                    [
+                        (idx, str(res.get("id") or f"img_{idx}"), json.dumps(res))
+                        for idx, res in enumerate(_SHARED_RESULTS)
+                        if isinstance(res, dict)
+                    ],
+                )
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _load_persistent_state() -> None:
+    global _QUEUE_SEQ, _RESULTS_SEQ, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _QUEUE_ACTIVE
+    meta: dict[str, str] = {}
+    loaded_q: list[dict] = []
+    loaded_res: list[dict] = []
+    try:
+        conn = _open_state_db()
+        try:
+            for k, v in conn.execute("SELECT key, value FROM meta"):
+                meta[str(k)] = str(v)
+            for (raw,) in conn.execute("SELECT payload_json FROM queue_items ORDER BY pos ASC"):
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "id" in obj:
+                        loaded_q.append(obj)
+                except Exception:
+                    pass
+            for (raw,) in conn.execute("SELECT payload_json FROM completed_results ORDER BY pos ASC"):
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict) and "id" in obj:
+                        loaded_res.append(obj)
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+    except Exception:
+        return
+
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_SEQ = max(_QUEUE_SEQ, int(meta.get("queue_seq", "1") or 1))
+        _RESULTS_SEQ = max(_RESULTS_SEQ, int(meta.get("results_seq", "1") or 1))
+        _QUEUE_LAST_MESSAGE = str(meta.get("last_message", "") or "")
+        _QUEUE_LAST_ERROR = meta.get("last_error", "0") == "1"
+
+        restored_q: list[dict] = []
+        restored_pending = 0
+        for item in loaded_q:
+            if item.get("status") in ("running", "queued"):
+                if item.get("status") == "running":
+                    item["status"] = "queued"
+                    item["progress"] = 0
+                    item["started_at"] = 0
+                    item["status_text"] = "Queued (restored)"
+                restored_pending += 1
+            item["cancelled"] = False
+            restored_q.append(item)
+        _SHARED_QUEUE[:] = restored_q
+        _SHARED_RESULTS[:] = loaded_res
+        if restored_pending > 0:
+            _QUEUE_ACTIVE = False
+            _QUEUE_LAST_MESSAGE = (
+                f"Queue paused ({restored_pending} restored job{'s' if restored_pending != 1 else ''}). "
+                "Click Resume Queue to run."
+            )
+            _QUEUE_LAST_ERROR = False
+        else:
+            _QUEUE_ACTIVE = True
+
+
+def _cleanup_queue_item_files(item: dict) -> None:
+    temp_dir = str(item.get("temp_dir") or "")
+    if temp_dir and os.path.isdir(temp_dir):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _cleanup_result_files(res: dict) -> None:
+    fp = str(res.get("file_path") or "")
+    if fp and os.path.isfile(fp):
+        try:
+            os.remove(fp)
+        except OSError:
+            pass
+
+
+def _public_queue_item(item: dict) -> dict:
+    return {
+        "id": item.get("id", ""),
+        "tab": item.get("tab", "generate"),
+        "prompt": item.get("prompt", ""),
+        "negative_prompt": item.get("negative_prompt", ""),
+        "model": item.get("model", ""),
+        "size": item.get("size", ""),
+        "steps": item.get("steps"),
+        "guidance_scale": item.get("guidance_scale", 1.0),
+        "strength": item.get("strength", 1.0),
+        "count": item.get("count", 1),
+        "seed": item.get("seed"),
+        "background": item.get("background", "auto"),
+        "loras": item.get("loras"),
+        "post_upscale_scale": item.get("post_upscale_scale", "none"),
+        "post_upscale_mode": item.get("post_upscale_mode", "quality"),
+        "upscale_mode": item.get("upscale_mode", "quality"),
+        "upscale_target": item.get("upscale_target", "2x"),
+        "source_result_id": item.get("source_result_id", ""),
+        "source_name": item.get("source_name", ""),
+        "has_init_image": bool(item.get("init_file")),
+        "ref_count": len(item.get("ref_files") or []),
+        "status": item.get("status", "queued"),
+        "progress": item.get("progress", 0),
+        "status_text": item.get("status_text", ""),
+        "started_at": item.get("started_at", 0),
+        "est_total_sec": item.get("est_total_sec", 0),
+        "error": item.get("error", ""),
+        "cancelled": bool(item.get("cancelled")),
+        "created_at": item.get("created_at", 0),
+    }
+
+
+def _public_result_entry(res: dict) -> dict:
+    return {
+        "id": res.get("id", ""),
+        "prompt": res.get("prompt", ""),
+        "meta": res.get("meta", ""),
+        "mode": res.get("mode", "generate"),
+        "model": res.get("model", ""),
+        "size": res.get("size", ""),
+        "width": res.get("width", 0),
+        "height": res.get("height", 0),
+        "steps": res.get("steps"),
+        "guidance_scale": res.get("guidance_scale", 1.0),
+        "seed": res.get("seed"),
+        "elapsed_sec": res.get("elapsed_sec", 0.0),
+        "created_at": res.get("created_at", 0.0),
+        "image_url": res.get("image_url", ""),
+        "filename": res.get("filename", "gufo-image.png"),
+    }
+
+
+def _public_queue_snapshot() -> dict:
+    with _SHARED_QUEUE_LOCK:
+        return {
+            "queue": [_public_queue_item(item) for item in _SHARED_QUEUE],
+            "results": [_public_result_entry(r) for r in _SHARED_RESULTS],
+            "queue_active": _QUEUE_ACTIVE,
+            "last_message": _QUEUE_LAST_MESSAGE,
+            "last_error": _QUEUE_LAST_ERROR,
+        }
+
+
+def _start_queue() -> dict:
+    global _QUEUE_ACTIVE, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_ACTIVE = True
+        _QUEUE_LAST_MESSAGE = "Queue resumed."
+        _QUEUE_LAST_ERROR = False
+        _QUEUE_COND.notify_all()
+    return _public_queue_snapshot()
+
+
+def _pause_queue() -> dict:
+    global _QUEUE_ACTIVE, _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_ACTIVE = False
+        _QUEUE_LAST_MESSAGE = "Queue paused."
+        _QUEUE_LAST_ERROR = False
+        _QUEUE_COND.notify_all()
+    return _public_queue_snapshot()
+
+
+def _move_queue_item(item_id: str, direction: str) -> bool:
+    with _SHARED_QUEUE_LOCK:
+        queued_indices = [i for i, q in enumerate(_SHARED_QUEUE) if q.get("status") == "queued"]
+        idx = next((i for i, q in enumerate(_SHARED_QUEUE) if q.get("id") == item_id), -1)
+        if idx not in queued_indices:
+            return False
+        q_pos = queued_indices.index(idx)
+        if direction == "up" and q_pos > 0:
+            other = queued_indices[q_pos - 1]
+            _SHARED_QUEUE[other], _SHARED_QUEUE[idx] = _SHARED_QUEUE[idx], _SHARED_QUEUE[other]
+            _save_persistent_state_locked()
+            return True
+        if direction == "down" and q_pos < len(queued_indices) - 1:
+            other = queued_indices[q_pos + 1]
+            _SHARED_QUEUE[other], _SHARED_QUEUE[idx] = _SHARED_QUEUE[idx], _SHARED_QUEUE[other]
+            _save_persistent_state_locked()
+            return True
+        return False
+
+
+def _save_result_png_bytes(
+    img_bytes: bytes,
+    *,
+    prompt: str,
+    meta: str,
+    mode: str,
+    model: str = "",
+    width: int = 0,
+    height: int = 0,
+    steps: int | None = None,
+    guidance_scale: float = 1.0,
+    seed: int | None = None,
+    elapsed_sec: float = 0.0,
+) -> dict:
+    global _RESULTS_SEQ
+    if width <= 0 or height <= 0:
+        try:
+            width, height = _image_dims_from_bytes(img_bytes)
+        except Exception:
+            width, height = 0, 0
+
+    results_dir = _results_files_dir()
+    os.makedirs(results_dir, exist_ok=True)
+    with _SHARED_QUEUE_LOCK:
+        seq = _RESULTS_SEQ
+        _RESULTS_SEQ += 1
+        res_id = f"img_{seq}_{uuid.uuid4().hex[:6]}"
+        file_path = os.path.join(results_dir, f"{res_id}.png")
+        with open(file_path, "wb") as f:
+            f.write(img_bytes)
+        entry = {
+            "id": res_id,
+            "prompt": prompt,
+            "meta": meta,
+            "mode": mode,
+            "model": model,
+            "size": f"{width}x{height}" if (width > 0 and height > 0) else "",
+            "width": width,
+            "height": height,
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "seed": seed,
+            "elapsed_sec": round(float(elapsed_sec), 2),
+            "created_at": time.time(),
+            "file_path": file_path,
+            "image_url": f"/api/results/{res_id}/content",
+            "filename": f"gufo-{res_id}.png",
+        }
+        _SHARED_RESULTS.insert(0, entry)
+        _save_persistent_state_locked()
+        return entry
+
+
+def _format_duration_py(sec: float) -> str:
+    s = max(0.0, float(sec))
+    if s < 60.0:
+        return f"{s:.1f}s"
+    m = int(s // 60)
+    rem = int(s % 60)
+    return f"{m}m {rem:02d}s"
+
+
+def _parse_upscale_target_choice(target_val: str) -> tuple[int, int, str]:
+    tv = (target_val or "2x").strip().lower()
+    if tv == "2k":
+        return 2, 2048, "2K"
+    if tv == "4k":
+        return 4, 3840, "4K"
+    m = re.match(r"^(\d+)", tv)
+    scale = int(m.group(1)) if m else 2
+    scale = max(1, min(4, scale))
+    return scale, 0, f"{scale}x"
+
+
+def _file_to_data_url(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+    with open(path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _post_backend_request(
+    backend_url: str,
+    path: str,
+    body: bytes,
+    content_type: str,
+    timeout_sec: float = 3600.0,
+) -> dict:
+    parsed = urllib.parse.urlsplit(backend_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_sec)
+    try:
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+        }
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+    except OSError as exc:
+        raise RuntimeError(f"Backend unreachable: {exc}") from exc
+    finally:
+        conn.close()
+
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        data = {}
+
+    if resp.status < 200 or resp.status >= 300:
+        msg = (
+            (data.get("error") or {}).get("message")
+            if isinstance(data, dict) and isinstance(data.get("error"), dict)
+            else None
+        ) or (data.get("error") if isinstance(data, dict) else None) or f"HTTP {resp.status}"
+        raise RuntimeError(str(msg))
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_queue_source_bytes(item: dict) -> bytes:
+    src_file = str(item.get("source_file") or "")
+    if src_file and os.path.isfile(src_file):
+        with open(src_file, "rb") as f:
+            return f.read()
+    src_res_id = str(item.get("source_result_id") or "")
+    if src_res_id:
+        with _SHARED_QUEUE_LOCK:
+            res = next((r for r in _SHARED_RESULTS if r.get("id") == src_res_id), None)
+            fp = str(res.get("file_path") or "") if res else ""
+        if fp and os.path.isfile(fp):
+            with open(fp, "rb") as f:
+                return f.read()
+        raise RuntimeError("Source image from history is no longer available on disk.")
+    raise RuntimeError("Missing source image for upscale.")
+
+
+def _run_queue_upscale_bytes(
+    img_bytes: bytes,
+    up_mode: str,
+    target_val: str,
+    seed: int | None,
+    cfg: dict[str, str],
+    progress_cb=None,
+    backend_cb=None,
+    is_cancelled=None,
+) -> tuple[bytes, int, int, int, int, str]:
+    scale, target_long_edge, _ = _parse_upscale_target_choice(target_val)
+    with _UPSCALE_RUN_LOCK:
+        if is_cancelled and is_cancelled():
+            raise RuntimeError("Upscale cancelled")
+        if up_mode in ("seedvr2-3b", "seedvr2-7b"):
+            return _upscale_image_seedvr2(
+                img_bytes,
+                mode=up_mode,
+                scale=scale,
+                target_long_edge=target_long_edge,
+                req_out_w=0,
+                req_out_h=0,
+                gufo_exe=cfg.get("gufo_exe", ""),
+                seedvr2_dir=cfg.get("seedvr2_dir", ""),
+                seed=seed,
+                progress_cb=progress_cb,
+                backend_cb=backend_cb,
+                is_cancelled=is_cancelled,
+            )
+        return _upscale_image_onnx(
+            img_bytes,
+            mode=up_mode,
+            scale=scale,
+            target_long_edge=target_long_edge,
+            req_out_w=0,
+            req_out_h=0,
+            cache_dir=_resolve_upscale_cache_dir(cfg.get("upscale_cache_dir", "")),
+            progress_cb=progress_cb,
+            backend_cb=backend_cb,
+            is_cancelled=is_cancelled,
+        )
+
+
+def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    item_id = item["id"]
+    tab = item.get("tab", "generate")
+    backend_url = cfg.get("backend_url") or "http://127.0.0.1:8081"
+    t0 = time.monotonic()
+
+    def _is_cancelled() -> bool:
+        with _SHARED_QUEUE_LOCK:
+            cur = next((q for q in _SHARED_QUEUE if q.get("id") == item_id), None)
+            return bool(cur and cur.get("cancelled"))
+
+    def _set_progress(pct: int, status_text: str | None = None) -> None:
+        with _SHARED_QUEUE_LOCK:
+            cur = next((q for q in _SHARED_QUEUE if q.get("id") == item_id), None)
+            if cur and not cur.get("cancelled"):
+                cur["progress"] = max(0, min(100, int(pct)))
+                if status_text is not None:
+                    cur["status_text"] = status_text
+
+    try:
+        if tab == "upscale":
+            img_bytes = _resolve_queue_source_bytes(item)
+            up_mode = str(item.get("upscale_mode") or "quality")
+            target_val = str(item.get("upscale_target") or "2x")
+            _, _, label = _parse_upscale_target_choice(target_val)
+            seed = item.get("seed")
+            backend_name = [up_mode]
+
+            def _on_backend(lbl: str) -> None:
+                backend_name[0] = lbl
+                _set_progress(item.get("progress", 5), f"Upscaling with {lbl}...")
+
+            def _on_prog(pct: int) -> None:
+                _set_progress(pct, f"Upscaling with {backend_name[0]}... {pct}%")
+
+            _set_progress(5, f"Upscaling with {up_mode}...")
+            out_bytes, in_w, in_h, out_w, out_h, backend_label = _run_queue_upscale_bytes(
+                img_bytes,
+                up_mode=up_mode,
+                target_val=target_val,
+                seed=seed,
+                cfg=cfg,
+                progress_cb=_on_prog,
+                backend_cb=_on_backend,
+                is_cancelled=_is_cancelled,
+            )
+            if _is_cancelled():
+                raise RuntimeError("Job cancelled")
+            elapsed = time.monotonic() - t0
+            dt = _format_duration_py(elapsed)
+            prompt_text = str(item.get("prompt") or f"Upscale {label}")
+            _save_result_png_bytes(
+                out_bytes,
+                prompt=prompt_text,
+                meta=f"{backend_label} | {out_w}x{out_h} | {dt}",
+                mode="upscale",
+                model=backend_label,
+                width=out_w,
+                height=out_h,
+                seed=seed,
+                elapsed_sec=elapsed,
+            )
+            done_msg = f"Upscaled to {out_w}x{out_h} in {dt}."
+
+        elif tab == "diffusion-upscale":
+            img_bytes = _resolve_queue_source_bytes(item)
+            b64_src = base64.b64encode(img_bytes).decode("ascii")
+            model = str(item.get("model") or "qwen-image-2.1-turbo")
+            target_size = str(item.get("size") or "2048x2048")
+            prompt_text = str(item.get("prompt") or "high resolution detailed image")
+            steps = item.get("steps")
+            guidance = float(item.get("guidance_scale", 1.0))
+            strength = float(item.get("strength", 0.35))
+            seed = item.get("seed")
+            neg = str(item.get("negative_prompt") or "")
+            bg = str(item.get("background") or "auto")
+            loras = item.get("loras")
+
+            payload: dict = {
+                "model": model,
+                "prompt": prompt_text,
+                "size": target_size,
+                "n": 1,
+                "background": bg,
+                "guidance_scale": guidance,
+                "image": f"data:image/png;base64,{b64_src}",
+                "strength": strength,
+            }
+            if steps is not None:
+                payload["steps"] = int(steps)
+            if seed is not None:
+                payload["seed"] = int(seed)
+            if neg:
+                payload["negative_prompt"] = neg
+            if loras is not None:
+                payload["loras"] = loras
+
+            _set_progress(10, f"Diffusion upscaling to {target_size}...")
+            data = _post_backend_request(
+                backend_url,
+                "/v1/images/generations",
+                json.dumps(payload).encode("utf-8"),
+                "application/json",
+            )
+            if _is_cancelled():
+                raise RuntimeError("Job cancelled")
+            elapsed = time.monotonic() - t0
+            dt = _format_duration_py(elapsed)
+            items = data.get("data") or []
+            saved_count = 0
+            for res_item in items:
+                b64_out = res_item.get("b64_json") if isinstance(res_item, dict) else None
+                if not b64_out:
+                    continue
+                out_bytes = base64.b64decode(b64_out)
+                _save_result_png_bytes(
+                    out_bytes,
+                    prompt=prompt_text,
+                    meta=f"diffusion upscale | {target_size} | {dt}",
+                    mode="diffusion",
+                    model=model,
+                    steps=steps,
+                    guidance_scale=guidance,
+                    seed=seed,
+                    elapsed_sec=elapsed,
+                )
+                saved_count += 1
+            if saved_count == 0:
+                raise RuntimeError("Backend returned no image data.")
+            done_msg = f"Upscaled to {target_size} in {dt}."
+
+        else:
+            model = str(item.get("model") or "qwen-image-2.1-turbo")
+            prompt_text = str(item.get("prompt") or "")
+            size = str(item.get("size") or "1024x1024")
+            count = max(1, int(item.get("count", 1) or 1))
+            steps = item.get("steps")
+            guidance = float(item.get("guidance_scale", 1.0))
+            strength = float(item.get("strength", 1.0))
+            seed = item.get("seed")
+            neg = str(item.get("negative_prompt") or "")
+            bg = str(item.get("background") or "auto")
+            loras = item.get("loras")
+
+            if tab == "edit":
+                _set_progress(10, "Running image edit...")
+                fields: dict[str, str] = {
+                    "model": model,
+                    "prompt": prompt_text,
+                    "size": size,
+                    "n": str(count),
+                    "background": bg,
+                    "guidance_scale": str(guidance),
+                    "strength": str(strength),
+                }
+                if steps is not None:
+                    fields["steps"] = str(int(steps))
+                if seed is not None:
+                    fields["seed"] = str(int(seed))
+                if neg:
+                    fields["negative_prompt"] = neg
+                if loras is not None:
+                    fields["loras"] = json.dumps(loras)
+                ref_files = [
+                    (f[0], f[1], f[2])
+                    for f in (item.get("ref_files") or [])
+                    if len(f) >= 3 and os.path.isfile(f[2])
+                ]
+                if not ref_files:
+                    raise RuntimeError("Reference images missing for edit job.")
+                ctype, body = _multipart_encode(fields, ref_files)
+                data = _post_backend_request(backend_url, "/v1/images/edits", body, ctype)
+            else:
+                _set_progress(10, "Generating image...")
+                payload = {
+                    "model": model,
+                    "prompt": prompt_text,
+                    "size": size,
+                    "n": count,
+                    "background": bg,
+                    "guidance_scale": guidance,
+                }
+                if steps is not None:
+                    payload["steps"] = int(steps)
+                if seed is not None:
+                    payload["seed"] = int(seed)
+                if neg:
+                    payload["negative_prompt"] = neg
+                if loras is not None:
+                    payload["loras"] = loras
+                init_file = str(item.get("init_file") or "")
+                if init_file and os.path.isfile(init_file):
+                    payload["image"] = _file_to_data_url(init_file)
+                    payload["strength"] = strength
+                data = _post_backend_request(
+                    backend_url,
+                    "/v1/images/generations",
+                    json.dumps(payload).encode("utf-8"),
+                    "application/json",
+                )
+
+            if _is_cancelled():
+                raise RuntimeError("Job cancelled")
+
+            elapsed = time.monotonic() - t0
+            dt = _format_duration_py(elapsed)
+            items = data.get("data") or []
+            meta = f"{tab} | {size} | {dt}" + (f" | seed {seed}" if seed is not None else "")
+            generated_bytes_list: list[bytes] = []
+            for res_item in items:
+                b64_out = res_item.get("b64_json") if isinstance(res_item, dict) else None
+                if not b64_out:
+                    continue
+                out_bytes = base64.b64decode(b64_out)
+                generated_bytes_list.append(out_bytes)
+                _save_result_png_bytes(
+                    out_bytes,
+                    prompt=prompt_text,
+                    meta=meta,
+                    mode=tab,
+                    model=model,
+                    steps=steps,
+                    guidance_scale=guidance,
+                    seed=seed,
+                    elapsed_sec=elapsed,
+                )
+            if not generated_bytes_list:
+                raise RuntimeError("Backend returned no image data.")
+
+            post_scale = str(item.get("post_upscale_scale") or "none")
+            post_mode = str(item.get("post_upscale_mode") or "quality")
+            if post_scale != "none":
+                total_post = len(generated_bytes_list)
+                for idx, gen_bytes in enumerate(generated_bytes_list):
+                    if _is_cancelled():
+                        raise RuntimeError("Job cancelled")
+                    up_t0 = time.monotonic()
+
+                    def _post_prog(pct: int, i=idx) -> None:
+                        overall = int(((i + (pct / 100.0)) / max(1, total_post)) * 100)
+                        _set_progress(overall, f"Post-upscaling {i + 1}/{total_post} ({post_scale}x)... {pct}%")
+
+                    _set_progress(int((idx / max(1, total_post)) * 100), f"Post-upscaling {idx + 1}/{total_post} ({post_scale}x)...")
+                    up_bytes, _, _, out_w, out_h, backend_label = _run_queue_upscale_bytes(
+                        gen_bytes,
+                        up_mode=post_mode,
+                        target_val=f"{post_scale}x",
+                        seed=seed,
+                        cfg=cfg,
+                        progress_cb=_post_prog,
+                        is_cancelled=_is_cancelled,
+                    )
+                    if _is_cancelled():
+                        raise RuntimeError("Job cancelled")
+                    up_dt = _format_duration_py(time.monotonic() - up_t0)
+                    _save_result_png_bytes(
+                        up_bytes,
+                        prompt=f"{prompt_text} (upscale {post_scale}x)",
+                        meta=f"{backend_label} | {out_w}x{out_h} | {up_dt}",
+                        mode="upscale",
+                        model=backend_label,
+                        width=out_w,
+                        height=out_h,
+                        seed=seed,
+                        elapsed_sec=time.monotonic() - up_t0,
+                    )
+                done_msg = f"Done + upscaled {post_scale}x ({len(generated_bytes_list)} image{'' if len(generated_bytes_list) == 1 else 's'})."
+            else:
+                done_msg = f"Done in {dt} ({len(generated_bytes_list)} image{'' if len(generated_bytes_list) == 1 else 's'})."
+
+        with _SHARED_QUEUE_LOCK:
+            _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q.get("id") != item_id]
+            _cleanup_queue_item_files(item)
+            _QUEUE_LAST_MESSAGE = done_msg
+            _QUEUE_LAST_ERROR = False
+            _save_persistent_state_locked()
+
+    except Exception as exc:
+        with _SHARED_QUEUE_LOCK:
+            cur = next((q for q in _SHARED_QUEUE if q.get("id") == item_id), None)
+            was_cancelled = bool(cur and cur.get("cancelled")) or "cancelled" in str(exc).lower()
+            if was_cancelled:
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q.get("id") != item_id]
+                _cleanup_queue_item_files(item)
+                _QUEUE_LAST_MESSAGE = "Job cancelled."
+                _QUEUE_LAST_ERROR = False
+            elif cur is not None:
+                cur["status"] = "failed"
+                cur["error"] = str(exc)
+                cur["status_text"] = f"Error: {exc}"
+                _QUEUE_LAST_MESSAGE = f"Error: {exc}"
+                _QUEUE_LAST_ERROR = True
+            _save_persistent_state_locked()
+
+
+def _queue_worker_loop() -> None:
+    while True:
+        with _SHARED_QUEUE_LOCK:
+            while True:
+                next_item = (
+                    next((q for q in _SHARED_QUEUE if q.get("status") == "queued"), None)
+                    if _QUEUE_ACTIVE
+                    else None
+                )
+                if next_item is not None:
+                    next_item["status"] = "running"
+                    next_item["error"] = ""
+                    next_item["progress"] = 0
+                    next_item["started_at"] = time.time() * 1000.0
+                    next_item["status_text"] = "Starting..."
+                    cfg = dict(_QUEUE_RUNTIME_CFG)
+                    _save_persistent_state_locked()
+                    break
+                _QUEUE_COND.wait(timeout=1.0)
+        _execute_queue_item(next_item, cfg)
+
+
+def _ensure_queue_worker(
+    backend_url: str,
+    gufo_exe: str,
+    seedvr2_dir: str,
+    upscale_cache_dir: str,
+    default_upscaler: str,
+) -> None:
+    global _QUEUE_WORKER_STARTED
+    with _SHARED_QUEUE_LOCK:
+        _QUEUE_RUNTIME_CFG["backend_url"] = backend_url
+        _QUEUE_RUNTIME_CFG["gufo_exe"] = gufo_exe
+        _QUEUE_RUNTIME_CFG["seedvr2_dir"] = seedvr2_dir
+        _QUEUE_RUNTIME_CFG["upscale_cache_dir"] = upscale_cache_dir
+        _QUEUE_RUNTIME_CFG["default_upscaler"] = default_upscaler
+        if _QUEUE_WORKER_STARTED:
+            return
+    _load_persistent_state()
+    with _SHARED_QUEUE_LOCK:
+        if _QUEUE_WORKER_STARTED:
+            return
+        _QUEUE_WORKER_STARTED = True
+    t = threading.Thread(target=_queue_worker_loop, daemon=True)
+    t.start()
 
 
 def _prune_upscale_tasks_locked() -> None:
@@ -2444,6 +3823,13 @@ def make_handler(
     parsed = urllib.parse.urlsplit(backend_url)
     backend_host = parsed.hostname or "127.0.0.1"
     backend_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    _ensure_queue_worker(
+        backend_url=backend_url,
+        gufo_exe=gufo_exe,
+        seedvr2_dir=seedvr2_dir,
+        upscale_cache_dir=upscale_cache_dir,
+        default_upscaler=default_upscaler,
+    )
 
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2652,10 +4038,241 @@ def make_handler(
                     task["status"] = "cancelled"
             self._send_json(200, {"ok": True})
 
+        def _handle_queue_post(self) -> None:
+            global _QUEUE_SEQ
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                self._send_json(400, {"error": {"message": "Empty request body"}})
+                return
+            if length > 128 * 1024 * 1024:
+                self._send_json(413, {"error": {"message": "Queue request exceeds 128 MB limit"}})
+                return
+
+            body = self.rfile.read(length)
+            content_type = self.headers.get("Content-Type", "")
+            temp_dir = ""
+            init_file = ""
+            source_file = ""
+            source_name = ""
+            ref_files: list[tuple[str, str, str]] = []
+
+            try:
+                if content_type.lower().startswith("multipart/form-data"):
+                    fields, file_items = _parse_multipart_items(content_type, body)
+                    tab = str(fields.get("tab") or "generate").strip().lower()
+                    if file_items:
+                        os.makedirs(_queue_files_dir(), exist_ok=True)
+                        temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                        os.makedirs(temp_dir, exist_ok=True)
+                    for idx, (fname_field, orig_name, payload_bytes) in enumerate(file_items):
+                        if not payload_bytes:
+                            continue
+                        safe_fn = os.path.basename(orig_name or f"{fname_field}.png") or f"{fname_field}.png"
+                        dest = os.path.join(temp_dir, f"{idx}_{safe_fn}")
+                        with open(dest, "wb") as f:
+                            f.write(payload_bytes)
+                        if fname_field in ("image[]", "ref_image"):
+                            ref_files.append(("image[]", safe_fn, dest))
+                        elif fname_field == "init_image":
+                            init_file = dest
+                        elif fname_field in ("source_image", "image"):
+                            source_file = dest
+                            source_name = safe_fn
+                    if not source_file and fields.get("source_image_data"):
+                        raw_img = _decode_base64_image(fields["source_image_data"])
+                        os.makedirs(_queue_files_dir(), exist_ok=True)
+                        if not temp_dir:
+                            temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                            os.makedirs(temp_dir, exist_ok=True)
+                        source_file = os.path.join(temp_dir, "source.png")
+                        with open(source_file, "wb") as f:
+                            f.write(raw_img)
+                        source_name = "source.png"
+                    loras_raw = fields.get("loras", "")
+                    loras = json.loads(loras_raw) if loras_raw else None
+                else:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                    if not isinstance(req, dict):
+                        raise ValueError("JSON body must be an object")
+                    fields = {k: str(v) for k, v in req.items() if v is not None and k not in ("loras", "image")}
+                    tab = str(req.get("tab") or "generate").strip().lower()
+                    loras = req.get("loras")
+                    raw_data_url = str(req.get("image") or "")
+                    if raw_data_url:
+                        raw_img = _decode_base64_image(raw_data_url)
+                        os.makedirs(_queue_files_dir(), exist_ok=True)
+                        temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                        os.makedirs(temp_dir, exist_ok=True)
+                        dest = os.path.join(temp_dir, "input.png")
+                        with open(dest, "wb") as f:
+                            f.write(raw_img)
+                        if tab in ("upscale", "diffusion-upscale"):
+                            source_file = dest
+                            source_name = str(req.get("source_name") or "input.png")
+                        else:
+                            init_file = dest
+
+                if tab not in ("generate", "edit", "upscale", "diffusion-upscale"):
+                    raise ValueError(f"Unsupported queue tab '{tab}'")
+
+                prompt = str(fields.get("prompt") or "").strip()
+                source_result_id = str(fields.get("source_result_id") or "").strip()
+                if tab in ("generate", "edit") and not prompt:
+                    raise ValueError("Prompt is required.")
+                if tab == "diffusion-upscale" and not prompt:
+                    prompt = "high resolution detailed image"
+                if tab == "edit" and not ref_files:
+                    raise ValueError("Add at least one reference image to edit.")
+                if tab in ("upscale", "diffusion-upscale") and not source_file and not source_result_id:
+                    raise ValueError("Select a source image to upscale.")
+
+                upscale_mode = str(fields.get("upscale_mode") or default_upscaler or "quality").strip().lower()
+                if tab == "upscale" and upscale_mode not in ("quality", "fast", "seedvr2-3b", "seedvr2-7b"):
+                    raise ValueError(f"Unsupported upscale mode '{upscale_mode}'")
+                upscale_target = str(fields.get("upscale_target") or "2x").strip().lower()
+                if not prompt and tab == "upscale":
+                    _, _, label = _parse_upscale_target_choice(upscale_target)
+                    prompt = source_name or f"Upscale {label}"
+
+                steps_raw = str(fields.get("steps") or "").strip()
+                steps = int(steps_raw) if steps_raw else None
+                seed_raw = str(fields.get("seed") or "").strip()
+                seed = int(seed_raw) if seed_raw else None
+                guidance = float(fields.get("guidance_scale") or 1.0)
+                strength = float(fields.get("strength") or (0.35 if tab == "diffusion-upscale" else 1.0))
+                count = max(1, min(10, int(fields.get("count") or fields.get("n") or 1)))
+                est_total = float(fields.get("est_total_sec") or 0.0)
+                model = str(fields.get("model") or default_model or "qwen-image-2.1-turbo").strip()
+                size = str(fields.get("size") or ("auto" if tab == "edit" else "1024x1024")).strip()
+                neg = str(fields.get("negative_prompt") or "").strip()
+                bg = str(fields.get("background") or "auto").strip()
+                post_scale = str(fields.get("post_upscale_scale") or "none").strip().lower()
+                if post_scale not in ("none", "2", "3", "4"):
+                    post_scale = "none"
+                post_mode = str(fields.get("post_upscale_mode") or "quality").strip().lower()
+                if post_mode not in ("quality", "fast", "seedvr2-3b", "seedvr2-7b"):
+                    post_mode = "quality"
+            except ValueError as exc:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
+            except Exception as exc:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                self._send_json(400, {"error": {"message": f"Invalid queue request: {exc}"}})
+                return
+
+            with _SHARED_QUEUE_LOCK:
+                qid = f"q_{_QUEUE_SEQ}"
+                _QUEUE_SEQ += 1
+                item = {
+                    "id": qid,
+                    "tab": tab,
+                    "prompt": prompt,
+                    "negative_prompt": neg,
+                    "model": model,
+                    "size": size,
+                    "steps": steps,
+                    "guidance_scale": guidance,
+                    "strength": strength,
+                    "count": count,
+                    "seed": seed,
+                    "background": bg,
+                    "loras": loras,
+                    "post_upscale_scale": post_scale,
+                    "post_upscale_mode": post_mode,
+                    "upscale_mode": upscale_mode,
+                    "upscale_target": upscale_target,
+                    "source_result_id": source_result_id,
+                    "source_name": source_name,
+                    "source_file": source_file,
+                    "init_file": init_file,
+                    "ref_files": ref_files,
+                    "temp_dir": temp_dir,
+                    "status": "queued",
+                    "progress": 0,
+                    "status_text": "Queued" if _QUEUE_ACTIVE else "Queued (paused)",
+                    "started_at": 0,
+                    "est_total_sec": est_total,
+                    "error": "",
+                    "cancelled": False,
+                    "created_at": time.time(),
+                }
+                _SHARED_QUEUE.append(item)
+                _save_persistent_state_locked()
+                _QUEUE_COND.notify_all()
+            self._send_json(202, {"id": qid, **_public_queue_snapshot()})
+
+        def _handle_queue_action(self, path: str) -> None:
+            rest = path[len("/api/queue/"):]
+            parts = rest.split("/", 1)
+            item_id = urllib.parse.unquote(parts[0])
+            action = parts[1] if len(parts) > 1 else ""
+
+            if action == "move":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8") or "{}")
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}"}})
+                    return
+                _move_queue_item(item_id, str((req or {}).get("direction", "")))
+                self._send_json(200, _public_queue_snapshot())
+                return
+
+            if action == "retry":
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q.get("id") == item_id), None)
+                    if item and item.get("status") == "failed":
+                        item["status"] = "queued"
+                        item["error"] = ""
+                        item["progress"] = 0
+                        item["started_at"] = 0
+                        item["status_text"] = "Queued"
+                        _save_persistent_state_locked()
+                        _QUEUE_COND.notify_all()
+                self._send_json(200, _public_queue_snapshot())
+                return
+
+            self._send_json(404, {"error": {"message": "Unknown queue action"}})
+
+        def _handle_result_content_get(self, res_id: str, download: bool = False) -> None:
+            with _SHARED_QUEUE_LOCK:
+                res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                fp = str(res.get("file_path") or "") if res else ""
+                fn = str(res.get("filename") or f"gufo-{res_id}.png") if res else ""
+            if not res or not fp or not os.path.isfile(fp):
+                self._send_json(404, {"error": {"message": "Result image not found"}})
+                return
+            try:
+                with open(fp, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self._send_json(404, {"error": {"message": "Result image unreadable"}})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            if download:
+                safe_fn = re.sub(r"[^A-Za-z0-9_.-]+", "_", fn) or "gufo-image.png"
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
             if path == "/" or path == "/index.html":
                 self._send_html()
+            elif path == "/api/queue":
+                self._send_json(200, _public_queue_snapshot())
+            elif path.startswith("/api/results/") and path.endswith("/content"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/content")].strip("/"))
+                download = query.get("download", [""])[0] == "1"
+                self._handle_result_content_get(res_id, download=download)
             elif path == "/api/upscalers":
                 self._handle_upscalers_get()
             elif path.startswith("/api/upscale-image/"):
@@ -2679,13 +4296,68 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path == "/api/upscale-image":
+            if path == "/api/queue":
+                self._handle_queue_post()
+            elif path == "/api/queue/start":
+                self._send_json(200, _start_queue())
+            elif path == "/api/queue/pause":
+                self._send_json(200, _pause_queue())
+            elif path == "/api/queue/clear":
+                with _SHARED_QUEUE_LOCK:
+                    kept = []
+                    for q in _SHARED_QUEUE:
+                        if q.get("status") == "running":
+                            kept.append(q)
+                        else:
+                            _cleanup_queue_item_files(q)
+                    _SHARED_QUEUE[:] = kept
+                    _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+            elif path.startswith("/api/queue/"):
+                self._handle_queue_action(path)
+            elif path == "/api/results/clear":
+                with _SHARED_QUEUE_LOCK:
+                    for r in _SHARED_RESULTS:
+                        _cleanup_result_files(r)
+                    _SHARED_RESULTS.clear()
+                    _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+            elif path == "/api/upscale-image":
                 self._handle_upscale_post()
             elif path.startswith("/api/upscale-image/") and path.endswith("/cancel"):
                 task_id = path[len("/api/upscale-image/"):-len("/cancel")].strip("/")
                 self._handle_upscale_cancel_post(task_id)
             else:
                 self._proxy()
+
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/api/queue/"):
+                item_id = urllib.parse.unquote(path[len("/api/queue/"):].strip("/"))
+                with _SHARED_QUEUE_LOCK:
+                    item = next((q for q in _SHARED_QUEUE if q.get("id") == item_id), None)
+                    if item:
+                        if item.get("status") == "running":
+                            item["cancelled"] = True
+                            item["status_text"] = "Cancelling..."
+                            _save_persistent_state_locked()
+                        else:
+                            _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q.get("id") != item_id]
+                            _cleanup_queue_item_files(item)
+                            _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+                return
+            if path.startswith("/api/results/"):
+                res_id = urllib.parse.unquote(path[len("/api/results/"):].strip("/"))
+                with _SHARED_QUEUE_LOCK:
+                    removed = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                    if removed:
+                        _cleanup_result_files(removed)
+                        _SHARED_RESULTS[:] = [r for r in _SHARED_RESULTS if r.get("id") != res_id]
+                        _save_persistent_state_locked()
+                self._send_json(200, _public_queue_snapshot())
+                return
+            self._send_json(404, {"error": {"message": "Not found"}})
 
     return ProxyHandler
 

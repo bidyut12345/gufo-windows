@@ -329,6 +329,41 @@ textarea { min-height: 104px; resize: vertical; }
   font-size: 12px;
 }
 .detail-label { color: var(--muted); font-size: 11px; font-weight: 600; }
+.detail-media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+.detail-media-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.detail-media-role {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.detail-media-thumb {
+  width: 100%;
+  height: 110px;
+  object-fit: contain;
+  background: #0b0d12;
+  border-radius: 6px;
+  display: block;
+}
+.detail-media-name {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .video-item {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -1232,6 +1267,10 @@ textarea { min-height: 104px; resize: vertical; }
       <div id="detailNegPrompt" style="font-size:12px;color:var(--muted);white-space:pre-wrap;margin-top:2px;"></div>
     </div>
     <div class="detail-grid" id="detailMetaGrid"></div>
+    <div id="detailInputsWrap" style="display:none;margin-top:12px;">
+      <div class="detail-label" style="margin-bottom:6px;">Input Frames &amp; Reference Media</div>
+      <div class="detail-media-grid" id="detailInputsGrid"></div>
+    </div>
     <div class="actions" id="detailActions" style="margin-top:14px;flex-wrap:wrap;"></div>
   </div>
 </div>
@@ -2460,22 +2499,54 @@ function setBusy(isBusy, isPaused = false) {
   $("progressWrap").style.display = (isBusy || isPaused) ? "block" : "none";
 }
 
+const DEFAULT_NEGATIVE_PROMPT = "duplicate person, extra limbs, extra fingers, fused bodies, deformed anatomy, distorted face, waxy plastic skin, blurry, out of focus, low quality, worst quality, artifacts, watermark, text, overexposed, flickering";
+
 function closeVideoDetailDialog() {
   $("videoDetailModal").style.display = "none";
-  const v = $("detailVideoWrap").querySelector("video");
-  if (v) { try { v.pause(); } catch (_) {} }
+  for (const v of $("videoDetailModal").querySelectorAll("video")) {
+    try { v.pause(); } catch (_) {}
+  }
   $("detailVideoWrap").innerHTML = "";
+  if ($("detailInputsGrid")) $("detailInputsGrid").innerHTML = "";
+  if ($("detailInputsWrap")) $("detailInputsWrap").style.display = "none";
 }
 $("closeVideoDetailBtn").onclick = closeVideoDetailDialog;
 $("videoDetailModal").onclick = (e) => {
   if (e.target === $("videoDetailModal")) closeVideoDetailDialog();
 };
 
+function formatUpscaleModeLabel(mode) {
+  if (mode === "seedvr2-3b") return "SeedVR2 3B";
+  if (mode === "seedvr2-7b") return "SeedVR2 7B";
+  if (mode === "quality") return "Quality AI (Real-ESRGAN)";
+  if (mode === "fast") return "Fast AI (ESPCN)";
+  return mode || "-";
+}
+
+function formatResultFileRole(field, params) {
+  if (field === "first_frame") {
+    return params && params.chain_last_frame ? "First Frame (Chained)" : "First Frame";
+  }
+  if (field === "last_frame") return "Last Frame";
+  if (field === "reference_video_0") return "Source Video <Video 1>";
+  if (field && field.startsWith("reference_")) {
+    const idx = parseInt(field.slice("reference_".length), 10);
+    if (Number.isFinite(idx)) return `Reference <Picture ${idx + 1}>`;
+  }
+  return field || "Attachment";
+}
+
 function openVideoDetailDialog(job, promptText, preset, resId = "") {
-  const contentUrl = job.content_url || `/v1/videos/${encodeURIComponent(job.id)}/content`;
+  const res = resId ? (resultsById[resId] || null) : null;
+  const activeJob = (res && res.job) ? res.job : (job || {});
+  const activePrompt = (res && res.prompt !== undefined) ? res.prompt : (promptText || "");
+  const activePreset = (res && res.preset !== undefined) ? res.preset : (preset || "");
+  const params = (res && res.params && typeof res.params === "object") ? res.params : null;
+
+  const contentUrl = activeJob.content_url || `/v1/videos/${encodeURIComponent(activeJob.id)}/content`;
   const wrap = $("detailVideoWrap");
   wrap.innerHTML = "";
-  if (job.output_format === "mp4") {
+  if (activeJob.output_format === "mp4") {
     const video = document.createElement("video");
     video.controls = true;
     video.autoplay = false;
@@ -2486,13 +2557,14 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
   } else {
     const note = document.createElement("div");
     note.style.padding = "16px";
-    note.textContent = `Dev output (${job.output_format}) ready for download.`;
+    note.textContent = `Dev output (${activeJob.output_format}) ready for download.`;
     wrap.appendChild(note);
   }
 
-  $("detailPrompt").textContent = promptText || "";
-  if (job.negative_prompt) {
-    $("detailNegPrompt").textContent = job.negative_prompt;
+  $("detailPrompt").textContent = activePrompt || "";
+  const negPrompt = String((params && params.negative_prompt !== undefined ? params.negative_prompt : activeJob.negative_prompt) || "").trim();
+  if (negPrompt && negPrompt !== DEFAULT_NEGATIVE_PROMPT) {
+    $("detailNegPrompt").textContent = negPrompt;
     $("detailNegWrap").style.display = "block";
   } else {
     $("detailNegWrap").style.display = "none";
@@ -2500,39 +2572,223 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
 
   const grid = $("detailMetaGrid");
   grid.innerHTML = "";
-  const rows = [
-    ["Name / File", `${job.name || job.id}.${job.output_format || "mp4"}`],
-    ["Resolution", job.size || "-"],
-    ["Duration", `${job.seconds || "-"}s`],
-    ["Time Taken", job.elapsed || "-"],
-    ["Preset / Mode", preset || "-"],
-    ["Model", job.model || "-"],
-    ["Steps", job.steps || "-"],
-    ["Seed", job.seed !== undefined && job.seed !== "" ? String(job.seed) : "42 (default)"],
-    ["CFG Scale", job.cfg_scale !== undefined ? String(job.cfg_scale) : "1.0"],
-    ["Job ID", job.id || "-"],
-  ];
-  for (const [k, v] of rows) {
+  const addRow = (k, v, fullWidth = false) => {
     const cell = document.createElement("div");
+    if (fullWidth) cell.style.gridColumn = "1 / -1";
     const lbl = document.createElement("div");
     lbl.className = "detail-label";
     lbl.textContent = k;
     const val = document.createElement("div");
+    val.style.wordBreak = "break-word";
     val.textContent = v;
     cell.append(lbl, val);
     grid.appendChild(cell);
+  };
+
+  const tab = (params && params.tab) ? String(params.tab) : (activeJob.upscale_task_id ? "upscale" : "gen");
+  const isUpscale = tab === "upscale" || Boolean(activeJob.upscale_task_id);
+  const outFormat = String((params && params.output_format) || activeJob.output_format || "mp4");
+
+  addRow("Name / File", `${activeJob.name || activeJob.id}.${outFormat}`);
+  if (tab !== "gen") {
+    addRow("Mode", queueTabLabel(tab));
+  }
+
+  if (isUpscale) {
+    const p = params || {};
+    const outSize = activeJob.size || "-";
+    if (p.source_size && p.source_size !== outSize) {
+      addRow("Source Resolution", p.source_size);
+    }
+    addRow("Output Resolution", outSize);
+    addRow("Duration", `${activeJob.seconds || "-"}s`);
+    if (activeJob.elapsed) addRow("Time Taken", activeJob.elapsed);
+    if (p.upscale_mode) addRow("Upscaler Model", formatUpscaleModeLabel(p.upscale_mode));
+    if (p.upscale_target) {
+      addRow("Target Resolution", p.upscale_target === "2160p" ? "4K (2160p)" : p.upscale_target);
+    } else if (p.upscale_scale) {
+      addRow("Scale Factor", `${p.upscale_scale}x`);
+    }
+    if (p.upscale_steps && Number(p.upscale_steps) > 1) {
+      addRow("SeedVR2 Steps", String(p.upscale_steps));
+    }
+    const srcRef = p.upscale_source_file || p.upscale_source_job_id || p.upscale_source_task_id;
+    if (srcRef) addRow("Source Video", srcRef);
+    if (!params && activePreset) addRow("Preset / Mode", activePreset);
+    if (activeJob.id) addRow("Job ID", activeJob.id);
+  } else {
+    const p = params || {};
+    const genSize = String(p.size || activeJob.size || "");
+    const outSize = String(activeJob.size || p.size || "");
+    if (genSize && outSize && genSize !== outSize) {
+      addRow("Generation Size", genSize);
+      addRow("Output Size", outSize);
+    } else {
+      addRow("Resolution", outSize || genSize || "-");
+    }
+    const durVal = (p.seconds !== undefined && p.seconds !== "") ? p.seconds : activeJob.seconds;
+    addRow("Duration", `${durVal || "-"}s`);
+    const stepsVal = (p.steps !== undefined && p.steps !== "") ? p.steps : activeJob.steps;
+    addRow("Steps", stepsVal ? String(stepsVal) : "-");
+    const modelVal = p.model || activeJob.model || "-";
+    addRow("Model", modelVal);
+    if (activeJob.elapsed) addRow("Time Taken", activeJob.elapsed);
+    if (!params && activePreset) addRow("Preset / Mode", activePreset);
+
+    const seedVal = (p.seed !== undefined && p.seed !== null && p.seed !== "")
+      ? p.seed
+      : (activeJob.seed !== undefined && activeJob.seed !== null ? activeJob.seed : "");
+    if (seedVal !== "" && Number(seedVal) !== 42) {
+      addRow("Seed", String(seedVal));
+    }
+    const cfgRaw = (p.cfg_scale !== undefined && p.cfg_scale !== null)
+      ? Number(p.cfg_scale)
+      : (activeJob.cfg_scale !== undefined && activeJob.cfg_scale !== null ? Number(activeJob.cfg_scale) : 1.0);
+    if (Number.isFinite(cfgRaw) && cfgRaw > 1.0) {
+      addRow("CFG Scale", String(cfgRaw));
+    }
+    if (p.active_blocks !== undefined && p.active_blocks !== null && Number(p.active_blocks) !== 50) {
+      addRow("Active DiT Blocks", String(p.active_blocks));
+    }
+    if (p.step_reuse) {
+      addRow("Step Reuse", "Enabled (~2× faster)");
+    }
+    if (p.match_aspect) {
+      addRow("Match Frame Aspect", "Enabled");
+    }
+    if (p.vae_fp32) {
+      addRow("FP32 3D VAE Decoder", "Enabled");
+    }
+    if (p.ref_token_upscale === false) {
+      addRow("High-Res Reference Latents", "Disabled");
+    }
+    if (p.disable_teacache) {
+      addRow("TeaCache", "Disabled");
+    }
+    if (p.dense_attention) {
+      addRow("Dense Attention", "Forced (every step)");
+    }
+    if (p.hf_detail_boost !== undefined && p.hf_detail_boost !== null && Math.abs(Number(p.hf_detail_boost) - 0.18) > 1e-6) {
+      addRow("HF Detail Boost", String(p.hf_detail_boost));
+    }
+    if (p.face_refine) {
+      addRow("Face RoI Refine", "Enabled");
+      if (p.face_refine_size !== undefined && Number(p.face_refine_size) !== 384) {
+        addRow("Face Refine Size", `${p.face_refine_size}×${p.face_refine_size}`);
+      }
+      if (p.face_refine_denoise !== undefined && Math.abs(Number(p.face_refine_denoise) - 0.45) > 1e-6) {
+        addRow("Face Refine Denoise", String(p.face_refine_denoise));
+      }
+      if (p.face_refine_steps !== undefined && Number(p.face_refine_steps) !== 6) {
+        addRow("Face Refine Steps", String(p.face_refine_steps));
+      }
+    }
+    if (p.decode_audio === false) {
+      addRow("Audio Decoding", "Disabled (Silent)");
+    }
+    if (p.chain_last_frame) {
+      addRow("Chain Last Frame", p.chain_after_queue_id ? `After ${p.chain_after_queue_id}` : "Enabled");
+    }
+    if (p.post_upscale_target && p.post_upscale_target !== "none") {
+      addRow("Post-Gen Upscale", `${p.post_upscale_target} (${formatUpscaleModeLabel(p.post_upscale_mode || "quality")})`);
+    }
+    if (outFormat !== "mp4") {
+      addRow("Output Format", outFormat.toUpperCase());
+    }
+    if (p.gufo_preset && p.gufo_preset !== "exact" && !(genSize === "1344x768" && p.gufo_preset === "exact-1344x768")) {
+      addRow("Gufo Preset", String(p.gufo_preset));
+    }
+    if (Array.isArray(p.loras) && p.loras.length > 0) {
+      const loraText = p.loras.map((l) => `${l.name} (${l.scale ?? 1.0})`).join(", ");
+      addRow("LoRA Adapters", loraText, true);
+    }
+    if (p.extra_gufo && typeof p.extra_gufo === "object") {
+      for (const [ek, ev] of Object.entries(p.extra_gufo)) {
+        const valText = (typeof ev === "object" && ev !== null) ? JSON.stringify(ev) : String(ev);
+        addRow(ek, valText);
+      }
+    }
+    if (activeJob.id) addRow("Job ID", activeJob.id);
+  }
+
+  const inputsWrap = $("detailInputsWrap");
+  const inputsGrid = $("detailInputsGrid");
+  if (inputsWrap && inputsGrid) {
+    inputsGrid.innerHTML = "";
+    const rawFiles = (res && Array.isArray(res.attached_files)) ? res.attached_files : [];
+    const fieldOrder = (f) => {
+      const fld = String(f.field || "");
+      if (fld === "first_frame") return 0;
+      if (fld === "last_frame") return 1;
+      if (fld === "reference_video_0") return 2;
+      if (fld.startsWith("reference_")) {
+        const idx = parseInt(fld.slice("reference_".length), 10);
+        return 10 + (Number.isFinite(idx) ? idx : 999);
+      }
+      return 1000;
+    };
+    const sortedFiles = [...rawFiles].sort((a, b) => fieldOrder(a) - fieldOrder(b));
+    if (resId && sortedFiles.length > 0) {
+      for (const f of sortedFiles) {
+        const field = String(f.field || "");
+        const fileName = String(f.name || field || "file");
+        const fileUrl = f.url || `/api/results/${encodeURIComponent(resId)}/files/${encodeURIComponent(field)}`;
+        const isVideo = field === "reference_video_0" || /\.(mp4|mov|webm|mkv)$/i.test(fileName);
+
+        const card = document.createElement("div");
+        card.className = "detail-media-card";
+
+        const roleEl = document.createElement("div");
+        roleEl.className = "detail-media-role";
+        roleEl.textContent = formatResultFileRole(field, params);
+        card.appendChild(roleEl);
+
+        if (isVideo) {
+          const vid = document.createElement("video");
+          vid.className = "detail-media-thumb";
+          vid.controls = true;
+          vid.muted = true;
+          vid.preload = "metadata";
+          vid.src = fileUrl;
+          card.appendChild(vid);
+        } else {
+          const link = document.createElement("a");
+          link.href = fileUrl;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.title = `Open full image: ${fileName}`;
+          const img = document.createElement("img");
+          img.className = "detail-media-thumb";
+          img.src = fileUrl;
+          img.alt = fileName;
+          link.appendChild(img);
+          card.appendChild(link);
+        }
+
+        const nameEl = document.createElement("div");
+        nameEl.className = "detail-media-name";
+        nameEl.textContent = fileName;
+        nameEl.title = fileName;
+        card.appendChild(nameEl);
+
+        inputsGrid.appendChild(card);
+      }
+      inputsWrap.style.display = "block";
+    } else {
+      inputsWrap.style.display = "none";
+    }
   }
 
   const acts = $("detailActions");
   acts.innerHTML = "";
-  if (job.output_format === "mp4") {
+  if (activeJob.output_format === "mp4") {
     const upBtn = document.createElement("button");
     upBtn.type = "button";
     upBtn.className = "btn secondary";
     upBtn.textContent = "Upscale";
     upBtn.onclick = () => {
       closeVideoDetailDialog();
-      openUpscaleDialog(job, promptText);
+      openUpscaleDialog(activeJob, activePrompt);
     };
     acts.appendChild(upBtn);
   }
@@ -2540,16 +2796,16 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
   dl.className = "btn";
   dl.style.cssText = "text-align:center;text-decoration:none;";
   dl.href = contentUrl;
-  const dlBase = (job.name || `${job.model || $("modelName").value.trim() || "video"}-${job.id}`).replace(/[^A-Za-z0-9_.-]+/g, "_");
-  dl.download = `${dlBase}.${job.output_format || "mp4"}`;
-  dl.textContent = `Download ${String(job.output_format || "mp4").toUpperCase()}`;
+  const dlBase = (activeJob.name || `${activeJob.model || $("modelName").value.trim() || "video"}-${activeJob.id}`).replace(/[^A-Za-z0-9_.-]+/g, "_");
+  dl.download = `${dlBase}.${activeJob.output_format || "mp4"}`;
+  dl.textContent = `Download ${String(activeJob.output_format || "mp4").toUpperCase()}`;
   acts.appendChild(dl);
   if (resId) {
     const renameWrap = document.createElement("div");
     renameWrap.style.cssText = "display:flex;gap:6px;align-items:center;flex:1 1 220px;";
     const renameInp = document.createElement("input");
     renameInp.type = "text";
-    renameInp.value = job.name || "";
+    renameInp.value = activeJob.name || "";
     renameInp.placeholder = "Video name...";
     renameInp.style.cssText = "margin:0;padding:6px 8px;font-size:12px;flex:1;";
     const renameBtn = document.createElement("button");
@@ -2570,8 +2826,8 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
         return;
       }
       const data = await resp.json();
-      job.name = data.name || nextName;
-      dl.download = `${job.name}.${job.output_format || "mp4"}`;
+      activeJob.name = data.name || nextName;
+      dl.download = `${activeJob.name}.${activeJob.output_format || "mp4"}`;
       await syncQueue();
     };
     renameWrap.append(renameInp, renameBtn);
@@ -2640,6 +2896,17 @@ function addVideoResult(job, promptText, preset, resId = "") {
 
   const actionsWrap = document.createElement("div");
   actionsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex-shrink:0;";
+
+  const detailsBtn = document.createElement("button");
+  detailsBtn.type = "button";
+  detailsBtn.className = "mini-btn";
+  detailsBtn.textContent = "Details";
+  detailsBtn.title = "View video, generation parameters, and frame/reference images";
+  detailsBtn.onclick = (e) => {
+    e.stopPropagation();
+    openVideoDetailDialog(job, promptText, preset, resId);
+  };
+  actionsWrap.appendChild(detailsBtn);
 
   if (job.output_format === "mp4") {
     const upBtn = document.createElement("button");
@@ -5687,6 +5954,9 @@ def _public_queue_item(item: dict) -> dict:
         "face_refine_denoise": float(gufo_opts["face_refine_denoise"]) if gufo_opts.get("face_refine_denoise") is not None else 0.45,
         "face_refine_steps": int(gufo_opts.get("face_refine_steps", 6) or 6),
         "face_refine_size": int(gufo_opts.get("face_refine_size", 384) or 384),
+        "decode_audio": bool(gufo_opts.get("decode_audio", True)),
+        "output_format": str(gufo_opts.get("output_format", "") or ""),
+        "gufo_preset": str(gufo_opts.get("preset", "") or ""),
         "chain_last_frame": bool(item.get("chain_last_frame", False)),
         "chain_after_queue_id": str(item.get("chain_after_queue_id", "") or ""),
         "post_upscale_target": str(item.get("post_upscale_target", "none") or "none"),
@@ -5721,7 +5991,9 @@ def _extract_item_loras(item: dict) -> object | None:
 
 def _build_result_params(item: dict) -> dict:
     pub = _public_queue_item(item)
+    gufo_opts = _extract_gufo_opts(item)
     params = {
+        "tab": pub["tab"],
         "prompt": pub["prompt"],
         "negative_prompt": pub["negative_prompt"],
         "model": pub["model"],
@@ -5742,9 +6014,39 @@ def _build_result_params(item: dict) -> dict:
         "face_refine_denoise": pub["face_refine_denoise"],
         "face_refine_steps": pub["face_refine_steps"],
         "face_refine_size": pub["face_refine_size"],
+        "decode_audio": pub["decode_audio"],
+        "chain_last_frame": pub["chain_last_frame"],
+        "chain_after_queue_id": pub["chain_after_queue_id"],
         "post_upscale_target": pub["post_upscale_target"],
         "post_upscale_mode": pub["post_upscale_mode"],
     }
+    if pub.get("output_format"):
+        params["output_format"] = pub["output_format"]
+    if pub.get("gufo_preset"):
+        params["gufo_preset"] = pub["gufo_preset"]
+    known_gufo_keys = {
+        "preset",
+        "steps",
+        "lock_resolution",
+        "step_reuse",
+        "vae_fp32",
+        "ref_token_upscale",
+        "disable_teacache",
+        "dense_attention",
+        "hf_detail_boost",
+        "face_refine",
+        "face_refine_denoise",
+        "face_refine_steps",
+        "face_refine_size",
+        "cfg_scale",
+        "active_blocks",
+        "output_format",
+        "seed",
+        "decode_audio",
+    }
+    extra_gufo = {k: v for k, v in gufo_opts.items() if k not in known_gufo_keys}
+    if extra_gufo:
+        params["extra_gufo"] = extra_gufo
     loras = _extract_item_loras(item)
     if loras is not None:
         params["loras"] = loras
@@ -5832,6 +6134,11 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
             return False, "Seed must be a valid integer.", {}
     else:
         gufo_opts.pop("seed", None)
+    if "decode_audio" in updates:
+        if updates.get("decode_audio") is False:
+            gufo_opts["decode_audio"] = False
+        else:
+            gufo_opts.pop("decode_audio", None)
 
     return True, "", {
         "prompt": prompt,
@@ -6301,6 +6608,24 @@ def _run_upscale_queue_item(item: dict, backend_url: str) -> None:
                     "prompt": item["prompt"],
                     "preset": f"upscale {target_label} ({sj.get('backend') or mode}" + (f", {upscale_steps} steps)" if upscale_steps > 0 else ")"),
                     "cached_path": cached_out if os.path.isfile(cached_out) else sj.get("output_path", ""),
+                    "params": {
+                        "tab": "upscale",
+                        "upscale_mode": mode,
+                        "upscale_target": upscale_target,
+                        "upscale_scale": scale,
+                        "upscale_steps": upscale_steps,
+                        "source_size": (
+                            f"{sj['in_width']}x{sj['in_height']}"
+                            if sj.get("in_width") and sj.get("in_height")
+                            else ""
+                        ),
+                        "upscale_source_job_id": prev_job_id,
+                        "upscale_source_task_id": prev_task_id,
+                        "upscale_source_file": str(
+                            item.get("upscale_source_name", "")
+                            or (os.path.basename(up_file) if up_file else "")
+                        ),
+                    },
                 }
                 with _SHARED_QUEUE_LOCK:
                     _RESULTS_SEQ += 1
@@ -7503,7 +7828,12 @@ def make_handler(
             finally:
                 conn.close()
 
-        def _send_file_with_range(self, file_path: str, download_name: str = "") -> None:
+        def _send_file_with_range(
+            self,
+            file_path: str,
+            download_name: str = "",
+            content_type: str = "video/mp4",
+        ) -> None:
             size = os.path.getsize(file_path)
             range_hdr = self.headers.get("Range", "")
             start = 0
@@ -7531,7 +7861,7 @@ def make_handler(
                         partial = False
             length = max(0, end - start + 1) if size > 0 else 0
             self.send_response(206 if partial else 200)
-            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Type", content_type or "video/mp4")
             if download_name:
                 safe_dl = _sanitize_video_name(download_name, "video")
                 self.send_header("Content-Disposition", f'inline; filename="{safe_dl}.mp4"')
@@ -7586,6 +7916,47 @@ def make_handler(
                 ctype, _ = mimetypes.guess_type(orig_name or file_path)
                 if not ctype:
                     ctype = "application/octet-stream"
+                with open(file_path, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            elif path.startswith("/api/results/") and "/files/" in path:
+                rest = path[len("/api/results/"):]
+                rid_part, key_part = rest.split("/files/", 1)
+                res_id = urllib.parse.unquote(rid_part)
+                file_key = urllib.parse.unquote(key_part)
+                file_path = ""
+                orig_name = ""
+                with _SHARED_QUEUE_LOCK:
+                    res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                    files_list = (res or {}).get("files") or []
+                    matched = None
+                    for entry in files_list:
+                        if isinstance(entry, (list, tuple)) and len(entry) >= 3 and str(entry[0]) == file_key:
+                            matched = entry
+                            break
+                    if matched is None and file_key.isdigit():
+                        idx = int(file_key)
+                        if 0 <= idx < len(files_list):
+                            matched = files_list[idx]
+                    if matched is not None and isinstance(matched, (list, tuple)) and len(matched) >= 3:
+                        orig_name = str(matched[1])
+                        cand = str(matched[2])
+                        if cand and os.path.isfile(cand):
+                            file_path = cand
+                if not file_path:
+                    self._send_json(404, {"error": "Result file not found"})
+                    return
+                ctype, _ = mimetypes.guess_type(orig_name or file_path)
+                if not ctype:
+                    ctype = "application/octet-stream"
+                if ctype.startswith("video/"):
+                    self._send_file_with_range(file_path, content_type=ctype)
+                    return
                 with open(file_path, "rb") as f:
                     data = f.read()
                 self.send_response(200)
@@ -7788,9 +8159,13 @@ def make_handler(
                     "face_refine_denoise",
                     "face_refine_steps",
                     "face_refine_size",
+                    "decode_audio",
                 )
                 if k in base_defaults
             }
+            if isinstance(base_defaults.get("extra_gufo"), dict):
+                for ek, ev in base_defaults["extra_gufo"].items():
+                    base_gufo.setdefault(ek, ev)
             ok, err_msg, normalized = _normalize_gen_params(req, base_gufo, base_defaults)
             if not ok:
                 self._send_json(400, {"error": err_msg})
@@ -8028,6 +8403,7 @@ def make_handler(
             fields: dict[str, str] = {}
             files: list[tuple[str, str, str]] = []
             upscale_file = ""
+            upscale_source_name = ""
             temp_dir = ""
 
             if "multipart/form-data" in content_type.lower():
@@ -8054,6 +8430,7 @@ def make_handler(
                                 f.write(bytes(payload))
                             if name == "upscale_video":
                                 upscale_file = dest
+                                upscale_source_name = safe_fn
                             else:
                                 files.append((name, safe_fn, dest))
                         else:
@@ -8150,6 +8527,7 @@ def make_handler(
                     "upscale_source_job_id": str(json_payload.get("upscale_source_job_id", "") or ""),
                     "upscale_source_task_id": str(json_payload.get("upscale_source_task_id", "") or ""),
                     "upscale_file": upscale_file,
+                    "upscale_source_name": upscale_source_name,
                     "payload_type": payload_type,
                     "form_fields": fields,
                     "files": files,

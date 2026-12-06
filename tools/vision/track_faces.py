@@ -207,14 +207,17 @@ def _build_tracks(
             )
             _, faces = detector.detect(det_img)
             primary_count = 0 if faces is None else len(faces)
-            recent_tracks = sum(1 for tr in tracks if 0 < (t - tr["last_frame"]) <= 6)
-            needed_faces = max(recent_tracks, expected_refs)
-            if primary_count < needed_faces:
+            is_fallback_row: list[bool] = [False] * primary_count
+            recent_tracks = sum(1 for tr in tracks if 0 < (t - tr["last_frame"]) <= 24)
+            need_extend = recent_tracks > primary_count
+            need_cold_start = len(tracks) == 0 and primary_count == 0
+            if need_extend or need_cold_start:
                 _, fb_faces = fallback_detector.detect(det_img)
                 if fb_faces is not None and len(fb_faces) > 0:
                     fb_arr = np.asarray(fb_faces, dtype=np.float32)
                     if primary_count == 0:
                         faces = fb_arr
+                        is_fallback_row = [True] * len(fb_arr)
                     else:
                         prim_arr = np.asarray(faces, dtype=np.float32)
                         merged = [prim_arr]
@@ -232,6 +235,7 @@ def _build_tracks(
                                     break
                             if not overlaps:
                                 merged.append(fb_row.reshape(1, -1))
+                                is_fallback_row.append(True)
                         faces = np.vstack(merged)
             if faces is None or len(faces) == 0:
                 continue
@@ -243,7 +247,7 @@ def _build_tracks(
                 faces_full[:, 4:14] *= inv_scale
 
             dets: list[dict[str, Any]] = []
-            for row in faces_full:
+            for r_idx, row in enumerate(faces_full):
                 x, y, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
                 if w < 12.0 or h < 12.0:
                     continue
@@ -260,6 +264,7 @@ def _build_tracks(
                         "row": row,
                         "feat": None,
                         "score": float(row[14]),
+                        "is_fallback": (r_idx < len(is_fallback_row) and is_fallback_row[r_idx]),
                     }
                 )
 
@@ -274,7 +279,7 @@ def _build_tracks(
             active_tracks = [
                 (tr_idx, tr)
                 for tr_idx, tr in enumerate(tracks)
-                if 0 < (t - tr["last_frame"]) <= 6
+                if 0 < (t - tr["last_frame"]) <= 12
             ]
             for tr_idx, tr in active_tracks:
                 nearby_dets: list[tuple[float, int]] = []
@@ -330,24 +335,24 @@ def _build_tracks(
                 det["feat"] = feat
                 remaining_dets.append(det_idx)
 
-            # Associate remaining detections greedily with active tracks (gap <= 16 frames)
+            # Associate remaining detections greedily with active tracks (gap <= 24 frames)
             candidates: list[tuple[float, int, int]] = []
             for tr_idx, tr in enumerate(tracks):
                 if tr_idx in used_tracks:
                     continue
                 gap = t - tr["last_frame"]
-                if gap <= 0 or gap > 16:
+                if gap <= 0 or gap > 24:
                     continue
                 for det_idx in remaining_dets:
                     det = dets[det_idx]
                     denom = max(32.0, tr["last_size"], det["size"])
                     dist = math.hypot(det["cx"] - tr["last_cx"], det["cy"] - tr["last_cy"]) / denom
-                    if dist > 1.8:
+                    if dist > 2.2:
                         continue
                     sim = float(np.dot(det["feat"], tr["mean_feat"]))
                     if sim < 0.16 and dist > 0.70:
                         continue
-                    cost = dist - 0.8 * sim + 0.02 * gap
+                    cost = dist - 0.8 * sim + 0.015 * gap
                     candidates.append((cost, tr_idx, det_idx))
 
             candidates.sort(key=lambda item: item[0])
@@ -370,10 +375,13 @@ def _build_tracks(
                 tr["last_embed_frame"] = t
                 tr["embed_count"] += 1
 
+            has_primary_track = any(not tr.get("from_fallback", False) for tr in tracks)
             for det_idx in remaining_dets:
                 if det_idx in used_dets:
                     continue
                 det = dets[det_idx]
+                if det.get("is_fallback", False) and (has_primary_track or len(tracks) >= max(1, expected_refs)):
+                    continue
                 tracks.append(
                     {
                         "dets": {
@@ -390,11 +398,17 @@ def _build_tracks(
                         "mean_feat": det["feat"].copy(),
                         "last_embed_frame": t,
                         "embed_count": 1,
+                        "from_fallback": bool(det.get("is_fallback", False)),
                     }
                 )
 
-    min_dets = min(3, max(1, (frame_count + frame_stride - 1) // frame_stride))
-    return [tr for tr in tracks if len(tr["dets"]) >= min_dets]
+    sampled_frames = max(1, (frame_count + frame_stride - 1) // frame_stride)
+    min_dets = min(sampled_frames, max(3, min(10, sampled_frames // 8)))
+    kept = [tr for tr in tracks if len(tr["dets"]) >= min_dets]
+    if not kept and tracks:
+        fallback_min = min(3, sampled_frames)
+        kept = [tr for tr in tracks if len(tr["dets"]) >= fallback_min]
+    return kept
 
 
 def _assign_references(
@@ -473,6 +487,114 @@ def _assign_references(
     return assigned
 
 
+def _merge_and_cap_assigned_tracks(
+    assigned: list[tuple[dict[str, Any], int, float]],
+    expected_refs: int,
+    frame_count: int,
+) -> list[tuple[dict[str, Any], int, float]]:
+    if not assigned:
+        return []
+
+    def _track_bounds(tr: dict[str, Any]) -> tuple[int, int, float, float, float, float]:
+        keys = sorted(tr["dets"].keys())
+        first_d = tr["dets"][keys[0]]
+        last_d = tr["dets"][keys[-1]]
+        mean_det_score = sum(float(d.get("score", 0.5)) for d in tr["dets"].values()) / max(1, len(keys))
+        avg_size = sum(float(d.get("size", 32.0)) for d in tr["dets"].values()) / max(1, len(keys))
+        return keys[0], keys[-1], mean_det_score, avg_size, float(first_d["cx"]), float(last_d["cx"])
+
+    # Step 1: Filter tiny/low-confidence fragments per reference when a solid track exists,
+    # then merge short-gap fragments belonging to the same reference person.
+    by_ref: dict[int, list[tuple[dict[str, Any], float]]] = {}
+    for tr, ref_idx, score in assigned:
+        by_ref.setdefault(ref_idx, []).append((tr, score))
+
+    merged_all: list[tuple[dict[str, Any], int, float]] = []
+    min_keep_span = max(4, int(round(0.05 * max(1, frame_count))))
+    for ref_idx, entries in by_ref.items():
+        strong_exists = any(len(tr["dets"]) >= 6 or sc >= 0.20 for tr, sc in entries)
+        filtered_entries: list[tuple[dict[str, Any], float]] = []
+        for tr, score in entries:
+            keys = sorted(tr["dets"].keys())
+            span = keys[-1] - keys[0] + 1
+            if strong_exists and len(entries) > 1:
+                if (score < 0.16 and len(keys) < 8) or (span < min_keep_span and len(keys) < 6):
+                    continue
+            filtered_entries.append((tr, score))
+        if not filtered_entries:
+            filtered_entries = entries
+
+        entries_sorted = sorted(filtered_entries, key=lambda item: min(item[0]["dets"].keys()))
+        merged_ref: list[tuple[dict[str, Any], float]] = []
+        for tr, score in entries_sorted:
+            cur_keys = sorted(tr["dets"].keys())
+            cur_start = cur_keys[0]
+            cd = tr["dets"][cur_start]
+            best_idx = -1
+            best_dist = 2.51
+            for mi, (cand_tr, _) in enumerate(merged_ref):
+                prev_end = max(cand_tr["dets"].keys())
+                gap = cur_start - prev_end
+                if 0 < gap <= 28:
+                    pd = cand_tr["dets"][prev_end]
+                    denom = max(32.0, float(pd["size"]), float(cd["size"]))
+                    dist = math.hypot(float(cd["cx"]) - float(pd["cx"]), float(cd["cy"]) - float(pd["cy"])) / denom
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_idx = mi
+            if best_idx >= 0:
+                prev_tr, prev_score = merged_ref[best_idx]
+                n_prev = len(prev_tr["dets"])
+                n_cur = len(tr["dets"])
+                prev_tr["dets"].update(tr["dets"])
+                combined_score = (prev_score * n_prev + score * n_cur) / max(1, n_prev + n_cur)
+                merged_ref[best_idx] = (prev_tr, combined_score)
+            else:
+                merged_ref.append(({**tr, "dets": dict(tr["dets"])}, score))
+
+        for tr, score in merged_ref:
+            merged_all.append((tr, ref_idx, score))
+
+    if not merged_all:
+        merged_all = list(assigned)
+
+    # Step 3: Rank by persistence * det confidence * identity similarity, avoid duplicate
+    # overlapping tracks for the same person at the same position, and cap total active tracks.
+    scored: list[tuple[float, dict[str, Any], int, float, int, int, float, float, float]] = []
+    for tr, ref_idx, sim_score in merged_all:
+        keys = sorted(tr["dets"].keys())
+        start_f, end_f = keys[0], keys[-1]
+        mean_det = sum(float(d.get("score", 0.5)) for d in tr["dets"].values()) / max(1, len(keys))
+        mean_cx = sum(float(d["cx"]) for d in tr["dets"].values()) / max(1, len(keys))
+        mean_cy = sum(float(d["cy"]) for d in tr["dets"].values()) / max(1, len(keys))
+        mean_sz = sum(float(d["size"]) for d in tr["dets"].values()) / max(1, len(keys))
+        weight = float(len(keys)) * max(0.05, mean_det) * max(0.15, sim_score)
+        scored.append((weight, tr, ref_idx, sim_score, start_f, end_f, mean_cx, mean_cy, mean_sz))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    max_tracks = max(expected_refs * 2, 4)
+    selected: list[tuple[dict[str, Any], int, float, int, int, float, float, float]] = []
+    for _, tr, ref_idx, sim_score, s_f, e_f, m_cx, m_cy, m_sz in scored:
+        duplicate = False
+        for _, k_ref, _, ks, ke, k_cx, k_cy, k_sz in selected:
+            if k_ref != ref_idx:
+                continue
+            ov = min(e_f, ke) - max(s_f, ks) + 1
+            min_len = max(1, min(e_f - s_f + 1, ke - ks + 1))
+            if ov > 0.40 * min_len:
+                dist = math.hypot(m_cx - k_cx, m_cy - k_cy) / max(32.0, m_sz, k_sz)
+                if dist <= 1.8:
+                    duplicate = True
+                    break
+        if duplicate:
+            continue
+        selected.append((tr, ref_idx, sim_score, s_f, e_f, m_cx, m_cy, m_sz))
+        if len(selected) >= max_tracks:
+            break
+
+    return [(tr, ref_idx, sim_score) for tr, ref_idx, sim_score, *_ in selected]
+
+
 def _smooth_track_boxes(
     tr: dict[str, Any],
     width: int,
@@ -547,6 +669,7 @@ def main() -> int:
         expected_refs=len(args.refs),
     )
     assigned = _assign_references(tracks, ref_feats)
+    assigned = _merge_and_cap_assigned_tracks(assigned, len(args.refs), args.frames)
 
     out_tracks: list[dict[str, Any]] = []
     for tr, ref_idx, score in assigned:
