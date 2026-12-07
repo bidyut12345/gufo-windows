@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "src/models/minimax_h3/conditioning.hpp"
+#include "src/models/minimax_h3/corrector.hpp"
 #include "src/models/minimax_h3/face_refine.hpp"
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/json.hpp"
@@ -417,7 +418,9 @@ bool WriteLatentsAtomic(const std::filesystem::path& directory,
              << EscapeJson(context->conditioning_sha256) << "\",\n"
              << "  \"geometry\": {\"width\": " << geometry.width
              << ", \"height\": " << geometry.height
-             << ", \"frames\": " << geometry.temporal.frames << "},\n"
+             << ", \"frames\": " << geometry.temporal.frames
+             << ", \"output_width\": " << parameters.output_width
+             << ", \"output_height\": " << parameters.output_height << "},\n"
              << "  \"steps\": " << parameters.evaluations << ",\n"
              << "  \"blocks\": " << parameters.active_blocks << ",\n"
              << "  \"reuse_interval\": " << parameters.reuse_interval << ",\n"
@@ -1050,6 +1053,11 @@ std::string GenerationParametersJson(const GenerationParameters& parameters,
          << ",\n"
          << "  \"face_refine_steps\": " << parameters.face_refine_steps << ",\n"
          << "  \"face_refine_size\": " << parameters.face_refine_size << ",\n"
+         << "  \"s3_corrector\": "
+         << (parameters.s3_corrector.has_value()
+                 ? (*parameters.s3_corrector ? "true" : "false")
+                 : "null")
+         << ",\n"
          << "  \"attention_kernel\": \""
          << (parameters.row_parallel_attention ? "row_parallel" : "scalar")
          << "\",\n"
@@ -1085,7 +1093,6 @@ bool WriteDiagnosticLatents(const std::filesystem::path& directory,
   return WriteLatentsAtomic(directory, geometry, video, audio, nullptr,
                             cancellation, error);
 }
-
 
 #if defined(ENGINE_ENABLE_HIP)
 namespace {
@@ -1212,6 +1219,8 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
   int width = request.parameters.internal_width;
   int height = request.parameters.internal_height;
   int frames = request.parameters.frames;
+  int manifest_out_w = 0;
+  int manifest_out_h = 0;
   if (const json::Value* geom = manifest.Find("geometry")) {
     if (const json::Value* w = geom->Find("width"); w && w->IsInteger()) {
       width = static_cast<int>(w->AsInt64());
@@ -1221,6 +1230,14 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
     }
     if (const json::Value* f = geom->Find("frames"); f && f->IsInteger()) {
       frames = static_cast<int>(f->AsInt64());
+    }
+    if (const json::Value* ow = geom->Find("output_width");
+        ow && ow->IsInteger()) {
+      manifest_out_w = static_cast<int>(ow->AsInt64());
+    }
+    if (const json::Value* oh = geom->Find("output_height");
+        oh && oh->IsInteger()) {
+      manifest_out_h = static_cast<int>(oh->AsInt64());
     }
   }
   const auto geometry = ResolveGenerationGeometry(width, height, frames, error);
@@ -1265,11 +1282,15 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
     return false;
   }
   VideoFrames decoded_frames;
-  if (!video_decoder->Decode(video_latent, cancellation, nullptr, nullptr,
-                             &decoded_frames, &telemetry->video_vae, error)) {
+  ProgressBridge video_progress{progress, progress_opaque, "video_vae"};
+  if (!video_decoder->Decode(video_latent, cancellation, ForwardVideoProgress,
+                             &video_progress, &decoded_frames,
+                             &telemetry->video_vae, error)) {
     return false;
   }
   telemetry->video_vae_ms = Milliseconds(begin, Clock::now());
+  telemetry->internal_width = decoded_frames.width;
+  telemetry->internal_height = decoded_frames.height;
   video_decoder.reset();
   std::vector<std::uint8_t> rgb24 = ToRgb24(decoded_frames);
   if (request.parameters.face_refine && !ref_images.empty()) {
@@ -1301,9 +1322,11 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
     auto audio_decoder = AudioVaeDecoder::Create(
         inventory, geometry->temporal.audio_latent_frames, cancellation,
         &telemetry->audio_vae, error);
+    ProgressBridge audio_progress{progress, progress_opaque, "audio_vae"};
     if (audio_decoder == nullptr ||
-        !audio_decoder->Decode(audio_latent, cancellation, nullptr, nullptr,
-                               &waveform, &telemetry->audio_vae, error)) {
+        !audio_decoder->Decode(audio_latent, cancellation, ForwardAudioProgress,
+                               &audio_progress, &waveform,
+                               &telemetry->audio_vae, error)) {
       return false;
     }
     telemetry->audio_vae_ms = Milliseconds(begin, Clock::now());
@@ -1320,14 +1343,18 @@ bool DecodeLatentsDirectory(const GenerationRequest& request,
     waveform.pcm.assign(
         static_cast<std::size_t>(waveform.samples) * kSilentChannels, 0.0F);
   }
+  const int out_w =
+      request.parameters.output_width > 0
+          ? request.parameters.output_width
+          : (manifest_out_w > 0 ? manifest_out_w : decoded_frames.width);
+  const int out_h =
+      request.parameters.output_height > 0
+          ? request.parameters.output_height
+          : (manifest_out_h > 0 ? manifest_out_h : decoded_frames.height);
+  telemetry->output_width = out_w;
+  telemetry->output_height = out_h;
   if (request.parameters.mux) {
     begin = Clock::now();
-    const int out_w = request.parameters.output_width > 0
-                          ? request.parameters.output_width
-                          : decoded_frames.width;
-    const int out_h = request.parameters.output_height > 0
-                          ? request.parameters.output_height
-                          : decoded_frames.height;
     if (!WriteSynchronizedMp4(
             request.output_path, rgb24,
             static_cast<int>(decoded_frames.frame_indices.size()),
@@ -1517,12 +1544,11 @@ bool GenerateTextVideo(const GenerationRequest& request,
     local.internal_height = input_video.height;
     local.output_width = input_video.width;
     local.output_height = input_video.height;
-    if (!RefineRgb24VideoFaces(request, *inventory, ref_images, dit_loras,
-                               parameters, input_video.frame_count,
-                               input_video.width, input_video.height,
-                               &input_video.rgb24, cancellation, progress,
-                               progress_opaque, &local.face_refine_ms, error,
-                               nullptr, &local.face_refine)) {
+    if (!RefineRgb24VideoFaces(
+            request, *inventory, ref_images, dit_loras, parameters,
+            input_video.frame_count, input_video.width, input_video.height,
+            &input_video.rgb24, cancellation, progress, progress_opaque,
+            &local.face_refine_ms, error, nullptr, &local.face_refine)) {
       return false;
     }
     if (!request.frames_directory.empty() &&
@@ -1580,7 +1606,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
       std::ifstream meta_in(seg_checkpoint_dir / "meta.bin", std::ios::binary);
       CheckpointMeta meta;
       if (meta_in.is_open() && ReadPod(meta_in, &meta) &&
-          CheckpointMetaMatches(meta, seg_params, seg_seed, seg_prompt_sha256)) {
+          CheckpointMetaMatches(meta, seg_params, seg_seed,
+                                seg_prompt_sha256)) {
         resumed_stage = static_cast<CheckpointStage>(meta.stage);
       }
     }
@@ -1666,9 +1693,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
             if (i > 0U) {
               std::cerr << ", ";
             }
-            const int vtokens =
-                (target_sizes[i].width / kH3CanvasMultiple) *
-                (target_sizes[i].height / kH3CanvasMultiple);
+            const int vtokens = (target_sizes[i].width / kH3CanvasMultiple) *
+                                (target_sizes[i].height / kH3CanvasMultiple);
             std::cerr << "<Picture " << (i + 1U)
                       << ">: " << target_sizes[i].width << 'x'
                       << target_sizes[i].height << " (" << vtokens << "tok)";
@@ -2103,9 +2129,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                           target_temporal_origin, 1});
             }
             if (seg_has_last) {
-              auto anchors = KeyframeAnchorTimes(
-                  1, geometry->temporal.video_latent_frames, false, true,
-                  error);
+              auto anchors =
+                  KeyframeAnchorTimes(1, geometry->temporal.video_latent_frames,
+                                      false, true, error);
               if (!anchors.has_value() || anchors->empty()) {
                 return false;
               }
@@ -2228,6 +2254,19 @@ bool GenerateTextVideo(const GenerationRequest& request,
             }
           }
         }
+        std::filesystem::path resolved_s3_corrector;
+        const bool enable_s3_corrector = seg_params.s3_corrector.value_or(
+            inventory->is_sulphur() || !request.s3_corrector_path.empty());
+        if (enable_s3_corrector) {
+          auto found_corrector = ResolveS3CorrectorPath(
+              inventory->model_root(), inventory->variant_dir(),
+              inventory->source_manifest_path(), request.s3_corrector_path,
+              error);
+          if (!found_corrector.has_value()) {
+            return false;
+          }
+          resolved_s3_corrector = std::move(*found_corrector);
+        }
         auto denoiser = DenoiserSession::Create(
             *inventory,
             {.geometry = *geometry,
@@ -2243,7 +2282,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
              .dense_attention = seg_params.dense_attention,
              .hf_detail_boost = seg_params.hf_detail_boost,
              .hf_detail_start_ratio = seg_params.hf_detail_start_ratio,
-             .loras = dit_loras},
+             .loras = dit_loras,
+             .s3_corrector_path = resolved_s3_corrector},
             {.layer50 = embedding.values,
              .tags = tags,
              .uncond_layer50 = uncond_embedding.values,
@@ -2539,46 +2579,41 @@ std::string GenerationTelemetryJson(const GenerationTelemetry& telemetry) {
     }
     output << telemetry.denoiser.forward_ms[index];
   }
-  output << "],\n"
-         << "  \"denoiser_core_weight_bytes\": "
-         << telemetry.denoiser.core_weight_bytes << ",\n"
-         << "  \"denoiser_persistent_bytes\": "
-         << telemetry.denoiser.persistent_bytes << ",\n"
-         << "  \"denoiser_scratch_bytes\": " << telemetry.denoiser.scratch_bytes
-         << ",\n"
-         << "  \"denoiser_cumulative_allocation_bytes\": "
-         << telemetry.denoiser.cumulative_allocation_bytes << ",\n"
-         << "  \"denoiser_core_gemm_plan_validations\": "
-         << telemetry.denoiser.core_gemm_plan_validations << ",\n"
-         << "  \"video_vae_ms\": " << telemetry.video_vae_ms << ",\n"
-         << "  \"face_refine_ms\": " << telemetry.face_refine_ms << ",\n"
-         << "  \"face_refine_detail\": {\n"
-         << "    \"track_ms\": " << telemetry.face_refine.track_ms << ",\n"
-         << "    \"resize_up_ms\": " << telemetry.face_refine.resize_up_ms
-         << ",\n"
-         << "    \"vae_enc_ms\": " << telemetry.face_refine.vae_enc_ms << ",\n"
-         << "    \"prompt_ms\": " << telemetry.face_refine.prompt_ms << ",\n"
-         << "    \"dit_setup_ms\": " << telemetry.face_refine.dit_setup_ms
-         << ",\n"
-         << "    \"dit_denoise_ms\": " << telemetry.face_refine.dit_denoise_ms
-         << ",\n"
-         << "    \"vae_dec_ms\": " << telemetry.face_refine.vae_dec_ms << ",\n"
-         << "    \"blend_ms\": " << telemetry.face_refine.blend_ms << ",\n"
-         << "    \"tracks_total\": " << telemetry.face_refine.tracks_total
-         << ",\n"
-         << "    \"tracks_skipped_closeup\": "
-         << telemetry.face_refine.tracks_skipped_closeup << ",\n"
-         << "    \"chunks_processed\": "
-         << telemetry.face_refine.chunks_processed << ",\n"
-         << "    \"refine_size\": " << telemetry.face_refine.refine_size
-         << ",\n"
-         << "    \"refine_steps\": " << telemetry.face_refine.refine_steps
-         << "\n"
-         << "  },\n"
-         << "  \"video_vae_load_ms\": " << telemetry.video_vae.load_ms << ",\n"
-         << "  \"video_vae_decode_ms\": " << telemetry.video_vae.decode_ms
-         << ",\n"
-         << "  \"video_vae_tile_ms\": [";
+  output
+      << "],\n"
+      << "  \"denoiser_core_weight_bytes\": "
+      << telemetry.denoiser.core_weight_bytes << ",\n"
+      << "  \"denoiser_persistent_bytes\": "
+      << telemetry.denoiser.persistent_bytes << ",\n"
+      << "  \"denoiser_scratch_bytes\": " << telemetry.denoiser.scratch_bytes
+      << ",\n"
+      << "  \"denoiser_cumulative_allocation_bytes\": "
+      << telemetry.denoiser.cumulative_allocation_bytes << ",\n"
+      << "  \"denoiser_core_gemm_plan_validations\": "
+      << telemetry.denoiser.core_gemm_plan_validations << ",\n"
+      << "  \"video_vae_ms\": " << telemetry.video_vae_ms << ",\n"
+      << "  \"face_refine_ms\": " << telemetry.face_refine_ms << ",\n"
+      << "  \"face_refine_detail\": {\n"
+      << "    \"track_ms\": " << telemetry.face_refine.track_ms << ",\n"
+      << "    \"resize_up_ms\": " << telemetry.face_refine.resize_up_ms << ",\n"
+      << "    \"vae_enc_ms\": " << telemetry.face_refine.vae_enc_ms << ",\n"
+      << "    \"prompt_ms\": " << telemetry.face_refine.prompt_ms << ",\n"
+      << "    \"dit_setup_ms\": " << telemetry.face_refine.dit_setup_ms << ",\n"
+      << "    \"dit_denoise_ms\": " << telemetry.face_refine.dit_denoise_ms
+      << ",\n"
+      << "    \"vae_dec_ms\": " << telemetry.face_refine.vae_dec_ms << ",\n"
+      << "    \"blend_ms\": " << telemetry.face_refine.blend_ms << ",\n"
+      << "    \"tracks_total\": " << telemetry.face_refine.tracks_total << ",\n"
+      << "    \"tracks_skipped_closeup\": "
+      << telemetry.face_refine.tracks_skipped_closeup << ",\n"
+      << "    \"chunks_processed\": " << telemetry.face_refine.chunks_processed
+      << ",\n"
+      << "    \"refine_size\": " << telemetry.face_refine.refine_size << ",\n"
+      << "    \"refine_steps\": " << telemetry.face_refine.refine_steps << "\n"
+      << "  },\n"
+      << "  \"video_vae_load_ms\": " << telemetry.video_vae.load_ms << ",\n"
+      << "  \"video_vae_decode_ms\": " << telemetry.video_vae.decode_ms << ",\n"
+      << "  \"video_vae_tile_ms\": [";
   for (std::size_t index = 0; index < telemetry.video_vae.tile_ms.size();
        ++index) {
     if (index != 0) {

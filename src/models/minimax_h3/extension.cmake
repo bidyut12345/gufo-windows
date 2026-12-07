@@ -5,6 +5,7 @@ gufo_extension_target(
   SOURCES
     audio_vae.cpp
     conditioning.cpp
+    corrector.cpp
     denoiser.cpp
     dit.cpp
     face_refine.cpp
@@ -49,6 +50,7 @@ if(TARGET gufo_minimax_h3_hip)
   gufo_extension_hip_sources(gufo_minimax_h3_hip
     SOURCES
       audio_vae.hip
+      corrector.hip
       denoiser.hip
       dit.hip
       dense.hip

@@ -690,6 +690,8 @@ void PrintServeHelp(std::string_view program_name,
     std::filesystem::path video_root = "video-jobs";
     std::filesystem::path video_manifest = DefaultH3SourceManifest();
     std::uint64_t video_ttl_seconds = 3600;
+    bool video_no_s3_corrector = false;
+    std::filesystem::path video_s3_corrector_path;
 
     gufo::cli::ArgParser parser(
         std::string(program_name) + " serve video",
@@ -706,6 +708,14 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--ttl", "SEC",
                      "Completed-artifact TTL in seconds (default: 3600)",
                      "Storage", &video_ttl_seconds);
+    parser.AddFlag("", "--no-s3-corrector",
+                   "Disable Sulphur-3 S3 corrector velocity refinement by "
+                   "default even when serving Sulphur models",
+                   "Model", &video_no_s3_corrector);
+    parser.AddOption("", "--s3-corrector", "PATH",
+                     "Path to s3_corrector.safetensors (auto-detected from "
+                     "model/manifest directories when omitted)",
+                     "Model", &video_s3_corrector_path);
     std::vector<std::string> video_names;
     AddServedModelNamesOption(parser, &video_names);
     ServerOptionHelpTargets server_help;
@@ -1320,6 +1330,8 @@ int RunServe(std::span<const char* const> args) {
     std::filesystem::path video_root = "video-jobs";
     std::filesystem::path video_manifest = DefaultH3SourceManifest();
     std::uint64_t video_ttl_seconds = 3600;
+    bool video_no_s3_corrector = false;
+    std::filesystem::path video_s3_corrector_path;
 
     gufo::cli::ArgParser video_parser(
         "gufo serve video", "Start the MiniMax H3 video generation server.");
@@ -1335,6 +1347,14 @@ int RunServe(std::span<const char* const> args) {
     video_parser.AddOption("", "--ttl", "SEC",
                            "Completed-artifact TTL in seconds", "Storage",
                            &video_ttl_seconds);
+    video_parser.AddFlag("", "--no-s3-corrector",
+                         "Disable Sulphur-3 S3 corrector velocity refinement "
+                         "by default even when serving Sulphur models",
+                         "Model", &video_no_s3_corrector);
+    video_parser.AddOption("", "--s3-corrector", "PATH",
+                           "Path to s3_corrector.safetensors (auto-detected "
+                           "from model/manifest directories when omitted)",
+                           "Model", &video_s3_corrector_path);
     std::vector<std::string> video_names;
     AddServedModelNamesOption(video_parser, &video_names);
     std::vector<std::pair<std::string, std::filesystem::path>> video_lora_files;
@@ -1381,6 +1401,9 @@ int RunServe(std::span<const char* const> args) {
         });
 
     add_server_options(video_parser);
+    if (max_request_body_bytes == static_cast<std::size_t>(8) * 1024 * 1024) {
+      max_request_body_bytes = 256ULL << 20;
+    }
     if (!video_parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << "\n";
       PrintServeHelp("gufo", "video");
@@ -1439,6 +1462,8 @@ int RunServe(std::span<const char* const> args) {
             .model_aliases = video_names,
             .lora_files = std::move(video_lora_files),
             .default_loras = std::move(resolved_video_defaults),
+            .no_s3_corrector = video_no_s3_corrector,
+            .s3_corrector_path = std::move(video_s3_corrector_path),
             .validate_model_inventory = true,
             .id_factory = {},
             .now = {},

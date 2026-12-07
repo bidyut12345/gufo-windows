@@ -69,6 +69,7 @@ public:
                 .face_refine_steps = request.parameters.face_refine_steps,
                 .face_refine_size = request.parameters.face_refine_size,
                 .selected_frames = request.parameters.selected_frames,
+                .s3_corrector = request.parameters.s3_corrector,
             },
         .first_frame_path = request.first_frame_path,
         .last_frame_path = request.last_frame_path,
@@ -81,6 +82,7 @@ public:
         .decode_latents_directory = request.decode_latents_directory,
         .face_detector_model = request.face_detector_model,
         .face_embedder_model = request.face_embedder_model,
+        .s3_corrector_path = request.s3_corrector_path,
     };
     req.loras.reserve(request.loras.size());
     for (const auto& lora : request.loras) {

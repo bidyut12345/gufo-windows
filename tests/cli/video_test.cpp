@@ -174,6 +174,25 @@ void TestSharedOptionParsing() {
   Expect(!gufo::cli::ParseVideoOptions(std::array{"--help"}, &error) &&
              error.empty(),
          "actual help request succeeds without requiring a model");
+
+  const auto s3_default = gufo::cli::ParseVideoOptions(
+      std::array{"--model", "/models/Sulphur-3", "--preset=dev",
+                 "--frames-dir=frames", "A fox"},
+      &error);
+  Expect(s3_default.has_value() &&
+             !s3_default->request.parameters.s3_corrector.has_value(),
+         "s3_corrector omitted lets Sulphur auto-enable during generation");
+
+  const auto s3_disabled = gufo::cli::ParseVideoOptions(
+      std::array{"--model", "/models/Sulphur-3", "--preset=dev",
+                 "--frames-dir=frames", "--no-s3-corrector",
+                 "--s3-corrector", "custom_s3_corr.safetensors", "A fox"},
+      &error);
+  Expect(s3_disabled.has_value() &&
+             s3_disabled->request.parameters.s3_corrector == false &&
+             s3_disabled->request.s3_corrector_path ==
+                 "custom_s3_corr.safetensors",
+         "--no-s3-corrector overrides and --s3-corrector path parses");
 }
 
 }  // namespace

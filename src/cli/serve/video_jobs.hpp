@@ -57,6 +57,13 @@ struct VideoJobRequest {
   std::vector<std::vector<std::uint8_t>> reference_video_bytes;
   bool lock_canvas_to_preset{false};
   std::vector<ext::VideoLora> loras;
+  bool save_latents{false};
+  bool face_refine_only{false};
+  std::string source_job_id;
+  std::vector<std::uint8_t> latent_manifest_bytes;
+  std::vector<std::uint8_t> latent_video_bytes;
+  std::vector<std::uint8_t> latent_audio_bytes;
+  std::vector<std::uint8_t> input_video_bytes;
 };
 
 struct VideoJobSnapshot {
@@ -81,6 +88,7 @@ struct VideoJobSnapshot {
   std::string checkpoint_stage;
   int checkpoint_step{0};
   int checkpoint_total{0};
+  bool has_latents{false};
 };
 
 struct VideoJobContent {
@@ -100,6 +108,8 @@ struct VideoJobServiceOptions {
   std::vector<std::string> model_aliases;
   std::vector<std::pair<std::string, std::filesystem::path>> lora_files;
   std::vector<ext::VideoLora> default_loras;
+  bool no_s3_corrector{false};
+  std::filesystem::path s3_corrector_path;
   bool validate_model_inventory{true};
   std::function<std::string()> id_factory;
   std::function<std::int64_t()> now;
@@ -146,14 +156,22 @@ public:
   /// provider model name, unknown names are returned unchanged for rejection.
   [[nodiscard]] std::string normalize_model(std::string_view name) const;
   [[nodiscard]] const std::vector<std::string>& model_aliases() const;
-  [[nodiscard]] const std::vector<std::pair<std::string, std::filesystem::path>>&
+  [[nodiscard]] const std::vector<
+      std::pair<std::string, std::filesystem::path>>&
   lora_files() const;
   [[nodiscard]] const std::vector<ext::VideoLora>& default_loras() const;
+  [[nodiscard]] bool is_sulphur() const noexcept;
+  [[nodiscard]] bool s3_corrector_default() const noexcept;
+  [[nodiscard]] bool s3_corrector_available() const noexcept;
+  [[nodiscard]] bool s3_corrector_disabled_by_cli() const noexcept;
+  [[nodiscard]] const std::filesystem::path& s3_corrector_path() const;
   [[nodiscard]] std::optional<std::filesystem::path> FindLora(
       std::string_view name) const;
   [[nodiscard]] VideoJobCreateResult Create(const VideoJobRequest& request);
   [[nodiscard]] VideoJobLookupResult Get(std::string_view id);
   [[nodiscard]] VideoJobContentResult Content(std::string_view id);
+  [[nodiscard]] VideoJobContentResult LatentFile(std::string_view id,
+                                                 std::string_view filename);
   [[nodiscard]] VideoJobLookupResult Pause(std::string_view id);
   [[nodiscard]] VideoJobLookupResult Resume(std::string_view id);
   [[nodiscard]] VideoJobLookupResult Delete(std::string_view id);

@@ -604,8 +604,57 @@ textarea { min-height: 104px; resize: vertical; }
       <button type="button" class="tab" id="tabEdit">Video Edit</button>
       <button type="button" class="tab" id="tabSwap">Character Swap</button>
       <button type="button" class="tab" id="tabUpscale">Upscale</button>
+      <button type="button" class="tab" id="tabFaceRefine">Face Refine</button>
     </div>
     <form id="videoForm">
+      <div id="faceRefineSection" style="display:none;margin-bottom:12px;">
+        <label for="frTabVideo">Source Video to Face Refine (MP4/MOV/WebM)</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input id="frTabVideo" type="file" accept="video/mp4,video/webm,video/quicktime" style="flex:1;">
+          <button class="btn secondary" id="clearFrTabVideoBtn" type="button" style="padding:7px 10px;font-size:12px;">Clear</button>
+        </div>
+        <video id="frTabVideoPreview" class="video-preview" controls muted></video>
+        <label style="margin-top:10px;">Reference Face Image(s) (1–9 required)</label>
+        <input id="frTabRefPicker" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+        <div style="display:flex;gap:8px;margin-top:4px;align-items:center;flex-wrap:wrap;">
+          <button class="btn secondary" id="frTabAddRefBtn" type="button" style="padding:7px 12px;font-size:12px;">+ Add Reference Image(s)</button>
+          <button class="btn secondary" id="frTabClearRefBtn" type="button" style="padding:7px 12px;font-size:12px;">Clear All</button>
+          <label class="swap-check" style="margin:0;"><input id="frTabAutoFaceCrop" type="checkbox" checked><span>Auto-crop face from wide photos</span></label>
+        </div>
+        <div class="ref-list" id="frTabRefList"></div>
+        <div id="frTabRefWarning" class="warn-note" style="display:block;">Add at least one Reference Image to match face identity during refinement.</div>
+        <div class="row" style="margin-top:10px;grid-template-columns:1fr 1fr 1fr;">
+          <div>
+            <label for="frTabSize">Face Refine Size</label>
+            <select id="frTabSize">
+              <option value="256">256&times;256 (Fast)</option>
+              <option value="384" selected>384&times;384 (Balanced)</option>
+              <option value="512">512&times;512 (High)</option>
+              <option value="768">768&times;768 (Ultra)</option>
+              <option value="1024">1024&times;1024 (Max)</option>
+            </select>
+          </div>
+          <div>
+            <label for="frTabDenoise">Denoise (0.05–0.95)</label>
+            <input id="frTabDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.45">
+          </div>
+          <div>
+            <label for="frTabSteps">Steps (2–32)</label>
+            <input id="frTabSteps" type="number" min="2" max="32" step="1" value="6">
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <div>
+            <label for="frTabSeed">Seed</label>
+            <input id="frTabSeed" type="number" min="0" value="42">
+          </div>
+          <div>
+            <label for="frTabName">Output Name (optional)</label>
+            <input id="frTabName" type="text" placeholder="e.g. clip_face_refined">
+          </div>
+        </div>
+        <div class="small-note" style="margin-top:8px;">Runs MiniMax H3 Face RoI Refine (Ref2VA) directly on the uploaded video and preserves original audio.</div>
+      </div>
       <div id="upscaleSection" style="display:none;margin-bottom:12px;">
         <label for="upscaleVideo">Source Video to Upscale (MP4/MOV/WebM)</label>
         <div style="display:flex;gap:8px;align-items:center;">
@@ -638,12 +687,12 @@ textarea { min-height: 104px; resize: vertical; }
       <div class="preset-bar" id="quickProfileBar">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <span style="font-size:12px;font-weight:700;color:var(--text);">Quick Quality Profile</span>
-          <span id="qProfileSummary" class="small-note" style="margin:0;">35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · HF 0.18</span>
+          <span id="qProfileSummary" class="small-note" style="margin:0;">35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · TeaCache On · HF 0.18</span>
         </div>
         <div class="preset-grid">
           <button type="button" class="preset-card active" data-qprofile="balanced">
             <span class="preset-title">Balanced (Recommended)</span>
-            <span class="preset-desc">35 steps · CFG 3.0 · Real skin + fast hybrid attention</span>
+            <span class="preset-desc">35 steps · CFG 3.0 · Hybrid Attn · TeaCache on</span>
           </button>
           <button type="button" class="preset-card" data-qprofile="comfy">
             <span class="preset-title">ComfyUI Max Face Fidelity</span>
@@ -651,7 +700,7 @@ textarea { min-height: 104px; resize: vertical; }
           </button>
           <button type="button" class="preset-card" data-qprofile="fast">
             <span class="preset-title">Fast Preview</span>
-            <span class="preset-desc">20 steps · CFG 1.0 · Quick draft check</span>
+            <span class="preset-desc">20 steps · CFG 1.0 · TeaCache on · Quick draft</span>
           </button>
         </div>
       </div>
@@ -912,10 +961,14 @@ textarea { min-height: 104px; resize: vertical; }
           <label for="activeBlocks">Active DiT Blocks (3–50; lower saves VRAM &amp; speed on 8s+)</label>
           <input id="activeBlocks" type="number" min="3" max="50" step="1" value="50">
         </div>
-        <div style="display:flex;align-items:flex-end;">
+        <div style="display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;">
           <label style="display:flex;align-items:center;gap:8px;margin:0 0 8px;cursor:pointer;">
             <input id="stepReuse" type="checkbox" style="width:auto;">
             <span>Step reuse (~2× faster)</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0 0 8px;cursor:pointer;">
+            <input id="teaCache" type="checkbox" checked style="width:auto;">
+            <span title="TeaCache reuses block residuals across similar adjacent denoising steps for faster generation. Uncheck to compute all 50 DiT blocks on every step.">TeaCache (faster)</span>
           </label>
         </div>
       </div>
@@ -925,9 +978,10 @@ textarea { min-height: 104px; resize: vertical; }
         <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;">
           <label class="swap-check"><input id="vaeFp32" type="checkbox"><span>FP32 3D VAE Decoder (slow debug; BF16 default)</span></label>
           <label class="swap-check"><input id="refTokenUpscale" type="checkbox" checked><span>Preserve High-Res Reference Latents (&ge;768px)</span></label>
-          <label class="swap-check"><input id="noTeacache" type="checkbox"><span>Disable TeaCache (exact Ref2VA attention)</span></label>
           <label class="swap-check"><input id="denseAttention" type="checkbox"><span>Force Dense Attention (every step)</span></label>
+          <label class="swap-check"><input id="s3Corrector" type="checkbox"><span>S3 Velocity Corrector (Sulphur-3)</span></label>
         </div>
+        <div id="s3CorrectorStatus" class="small-note" style="margin:6px 0 0;color:var(--muted);"></div>
         <div class="row" style="margin-top:8px;">
           <div>
             <label for="hfDetailBoost">Late-Step HF Detail Boost (0–1.5, default 0.18)</label>
@@ -961,8 +1015,9 @@ textarea { min-height: 104px; resize: vertical; }
           <ul style="margin:6px 0 0 16px;padding:0;font-size:11px;line-height:1.45;color:var(--muted);">
             <li><strong>Preserve High-Res Reference Latents (&ge;768px)</strong>: Keeps reference photos crisp in latent space so eyes/skin stay sharp (recommended ON).</li>
             <li><strong>Hybrid vs Force Dense Attention</strong>: By default, Gufo automatically uses exact dense attention on early face/layout steps and late skin-detail steps, and fast sparse attention in between. Check <em>Force Dense Attention</em> to run dense on every step (matching ComfyUI).</li>
-            <li><strong>Disable TeaCache</strong>: Disables step residual caching; every step computes all 50 DiT blocks.</li>
+            <li><strong>TeaCache</strong>: Caches and reuses DiT block residuals across similar adjacent denoising steps for speed (checked by default). Uncheck <em>TeaCache</em> to compute all 50 DiT blocks on every step for maximum fidelity.</li>
             <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Adds natural pore/eye crispness in late steps (<code>0.18</code> default; set <code>0</code> to turn off).</li>
+            <li><strong>S3 Velocity Corrector (Sulphur-3)</strong>: Automatically enabled when serving Sulphur-3 models to refine post-CFG latent velocities (unless started with <code>--no-s3-corrector</code>); toggle here per job.</li>
             <li><strong>Face RoI Refine Pass</strong>: Tracks each face, crops/upscales to Face Refine Size (default <code>384&times;384</code>), runs a <code>6</code>-step conditioned portrait pass (<code>0.45</code> denoise), and blends seamlessly.</li>
           </ul>
         </details>
@@ -1083,6 +1138,37 @@ textarea { min-height: 104px; resize: vertical; }
             <option value="seedvr2-3b">SeedVR2 3B (BF16/FP16, Gufo)</option>
             <option value="seedvr2-7b">SeedVR2 7B (BF16/FP16, Gufo)</option>
           </select>
+        </div>
+      </div>
+    </div>
+    <div id="editQFaceRefineFields" style="display:none;">
+      <div class="row" style="grid-template-columns:1fr 1fr 1fr;">
+        <div>
+          <label for="editQFrOnlySize">Face Refine Size</label>
+          <select id="editQFrOnlySize">
+            <option value="256">256&times;256</option>
+            <option value="384">384&times;384</option>
+            <option value="512">512&times;512</option>
+            <option value="768">768&times;768</option>
+            <option value="1024">1024&times;1024</option>
+          </select>
+        </div>
+        <div>
+          <label for="editQFrOnlyDenoise">Denoise (0.05–0.95)</label>
+          <input id="editQFrOnlyDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.45">
+        </div>
+        <div>
+          <label for="editQFrOnlySteps">Steps (2–32)</label>
+          <input id="editQFrOnlySteps" type="number" min="2" max="32" step="1" value="6">
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <div>
+          <label for="editQFrOnlySeed">Seed</label>
+          <input id="editQFrOnlySeed" type="number" min="0" value="42">
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <label class="swap-check" style="margin:0 0 8px;"><input id="editQFrOnlyVaeFp32" type="checkbox"><span>FP32 3D VAE Decoder</span></label>
         </div>
       </div>
     </div>
@@ -1207,8 +1293,9 @@ textarea { min-height: 104px; resize: vertical; }
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;">
           <label class="swap-check" style="margin:0;"><input id="editQVaeFp32" type="checkbox"><span>FP32 3D VAE</span></label>
           <label class="swap-check" style="margin:0;"><input id="editQRefTokenUpscale" type="checkbox" checked><span>High-Res Refs (&ge;768px)</span></label>
-          <label class="swap-check" style="margin:0;"><input id="editQNoTeacache" type="checkbox"><span>Disable TeaCache</span></label>
+          <label class="swap-check" style="margin:0;"><input id="editQTeaCache" type="checkbox" checked><span title="TeaCache reuses block residuals across similar adjacent steps; uncheck to run all 50 DiT blocks every step.">TeaCache (faster)</span></label>
           <label class="swap-check" style="margin:0;"><input id="editQDenseAttention" type="checkbox"><span>Dense Attention</span></label>
+          <label class="swap-check" style="margin:0;"><input id="editQS3Corrector" type="checkbox"><span>S3 Corrector (Sulphur-3)</span></label>
         </div>
         <div class="row" style="margin-top:6px;">
           <div>
@@ -1316,6 +1403,68 @@ textarea { min-height: 104px; resize: vertical; }
   </div>
 </div>
 
+<div class="modal-backdrop" id="faceRefineDialogModal">
+  <div class="modal-card" style="max-width:520px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 style="margin:0;font-size:16px;">Face Refine Video</h3>
+      <button class="mini-btn" id="closeFaceRefineDlgBtn" type="button">×</button>
+    </div>
+    <div id="frDlgSourceNote" class="small-note" style="margin:0 0 8px;"></div>
+    <div id="frDlgModeWrap" style="margin-bottom:10px;display:none;">
+      <label for="frDlgMode" style="margin-top:0;">Source Pipeline</label>
+      <select id="frDlgMode">
+        <option value="latents" selected>Saved Post-Denoise Latents (Exact uncompressed VAE + Face Refine)</option>
+        <option value="mp4">Generated MP4 Video (Re-encode via --input-video)</option>
+      </select>
+    </div>
+    <label style="margin-top:0;">Reference Face Image(s) (1–9 required)</label>
+    <input id="frDlgRefPicker" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+    <div style="display:flex;gap:8px;margin-top:4px;align-items:center;flex-wrap:wrap;">
+      <button class="btn secondary" id="frDlgAddRefBtn" type="button" style="padding:7px 12px;font-size:12px;">+ Add Reference Image(s)</button>
+      <button class="btn secondary" id="frDlgClearRefBtn" type="button" style="padding:7px 12px;font-size:12px;">Clear All</button>
+    </div>
+    <div class="ref-list" id="frDlgRefList"></div>
+    <div id="frDlgRefWarning" class="warn-note">At least one Reference Image is required to run Face Refine.</div>
+    <div class="row" style="margin-top:10px;grid-template-columns:1fr 1fr 1fr;">
+      <div>
+        <label for="frDlgSize">Face Refine Size</label>
+        <select id="frDlgSize">
+          <option value="256">256&times;256 (Fast)</option>
+          <option value="384" selected>384&times;384 (Balanced)</option>
+          <option value="512">512&times;512 (High)</option>
+          <option value="768">768&times;768 (Ultra)</option>
+          <option value="1024">1024&times;1024 (Max)</option>
+        </select>
+      </div>
+      <div>
+        <label for="frDlgDenoise">Denoise (0.05–0.95)</label>
+        <input id="frDlgDenoise" type="number" min="0.05" max="0.95" step="0.05" value="0.45">
+      </div>
+      <div>
+        <label for="frDlgSteps">Steps (2–32)</label>
+        <input id="frDlgSteps" type="number" min="2" max="32" step="1" value="6">
+      </div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <div>
+        <label for="frDlgSeed">Seed</label>
+        <input id="frDlgSeed" type="number" min="0" value="42">
+      </div>
+      <div>
+        <label for="frDlgName">Output Name (optional)</label>
+        <input id="frDlgName" type="text" placeholder="e.g. clip_face_refined">
+      </div>
+    </div>
+    <div style="margin-top:8px;">
+      <label class="swap-check" style="margin:0;"><input id="frDlgVaeFp32" type="checkbox"><span>FP32 3D VAE Decoder</span></label>
+    </div>
+    <div class="actions" style="margin-top:16px;">
+      <button class="btn secondary" id="cancelFaceRefineDlgBtn" type="button">Cancel</button>
+      <button class="btn" id="confirmFaceRefineDlgBtn" type="button">Queue Face Refine</button>
+    </div>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -1335,6 +1484,9 @@ let activeTab = "gen";
 let editVideoUrl = null;
 let swapVideoUrl = null;
 let upscaleVideoUrl = null;
+let frTabVideoUrl = null;
+let frTabRefItems = []; // { file, url }
+let frDlgRefItems = []; // { kind: "existing" | "new", field?, name, url, file? }
 let swapChars = []; // { id, selected, label, description, note, sourceThumbUrl, file, url }
 let nextCharSeq = 1;
 let lastExtractedFrames = [];
@@ -1476,6 +1628,7 @@ function tabRunLabel() {
   if (activeTab === "edit") return "Add Edit to Queue";
   if (activeTab === "swap") return "Add Swap to Queue";
   if (activeTab === "upscale") return "Add Upscale to Queue";
+  if (activeTab === "face_refine") return "Add Face Refine to Queue";
   return "Add to Queue";
 }
 
@@ -1485,8 +1638,10 @@ function switchTab(tab) {
   $("tabEdit").className = tab === "edit" ? "tab active" : "tab";
   $("tabSwap").className = tab === "swap" ? "tab active" : "tab";
   $("tabUpscale").className = tab === "upscale" ? "tab active" : "tab";
+  if ($("tabFaceRefine")) $("tabFaceRefine").className = tab === "face_refine" ? "tab active" : "tab";
   $("upscaleSection").style.display = tab === "upscale" ? "block" : "none";
-  $("genFieldsWrap").style.display = tab === "upscale" ? "none" : "block";
+  if ($("faceRefineSection")) $("faceRefineSection").style.display = tab === "face_refine" ? "block" : "none";
+  $("genFieldsWrap").style.display = (tab === "upscale" || tab === "face_refine") ? "none" : "block";
   $("editSection").style.display = tab === "edit" ? "block" : "none";
   $("swapSection").style.display = tab === "swap" ? "block" : "none";
   $("keyframeSection").style.display = tab === "gen" ? "block" : "none";
@@ -1501,6 +1656,107 @@ $("tabGen").onclick = () => switchTab("gen");
 $("tabEdit").onclick = () => switchTab("edit");
 $("tabSwap").onclick = () => switchTab("swap");
 $("tabUpscale").onclick = () => switchTab("upscale");
+if ($("tabFaceRefine")) $("tabFaceRefine").onclick = () => switchTab("face_refine");
+
+if ($("frTabVideo")) {
+  $("frTabVideo").onchange = (e) => {
+    if (frTabVideoUrl) { URL.revokeObjectURL(frTabVideoUrl); frTabVideoUrl = null; }
+    const f = e.target.files[0];
+    if (f) {
+      frTabVideoUrl = URL.createObjectURL(f);
+      $("frTabVideoPreview").src = frTabVideoUrl;
+      $("frTabVideoPreview").style.display = "block";
+    } else {
+      $("frTabVideoPreview").style.display = "none";
+    }
+  };
+}
+if ($("clearFrTabVideoBtn")) {
+  $("clearFrTabVideoBtn").onclick = () => {
+    $("frTabVideo").value = "";
+    if (frTabVideoUrl) { URL.revokeObjectURL(frTabVideoUrl); frTabVideoUrl = null; }
+    $("frTabVideoPreview").removeAttribute("src");
+    $("frTabVideoPreview").style.display = "none";
+  };
+}
+
+function renderFrTabRefList() {
+  const container = $("frTabRefList");
+  if (!container) return;
+  container.innerHTML = "";
+  frTabRefItems.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "ref-item";
+    const img = document.createElement("img");
+    img.src = item.url;
+    const info = document.createElement("div");
+    info.className = "ref-info";
+    const tag = document.createElement("div");
+    tag.className = "ref-tag";
+    tag.textContent = `Ref ${idx + 1}`;
+    const name = document.createElement("div");
+    name.className = "ref-name";
+    name.textContent = item.file.name;
+    info.append(tag, name);
+    const btns = document.createElement("div");
+    btns.className = "ref-btns";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "mini-btn del";
+    del.textContent = "×";
+    del.onclick = () => {
+      URL.revokeObjectURL(item.url);
+      frTabRefItems.splice(idx, 1);
+      renderFrTabRefList();
+    };
+    btns.appendChild(del);
+    row.append(img, info, btns);
+    container.appendChild(row);
+  });
+  if ($("frTabRefWarning")) {
+    $("frTabRefWarning").style.display = frTabRefItems.length === 0 ? "block" : "none";
+  }
+}
+
+async function maybeCropNormalRefFile(file) {
+  try {
+    const form = new FormData();
+    form.append("image", file);
+    const resp = await fetch("/api/crop-face", { method: "POST", body: form });
+    if (!resp.ok) return file;
+    const data = await resp.json();
+    if (!data || !data.cropped || !data.image_b64) return file;
+    const bin = atob(data.image_b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const baseName = (file.name || "ref").replace(/\.[^.]+$/, "");
+    return new File([bytes], `${baseName}_face.png`, { type: "image/png" });
+  } catch {
+    return file;
+  }
+}
+
+if ($("frTabAddRefBtn") && $("frTabRefPicker")) {
+  $("frTabAddRefBtn").onclick = () => $("frTabRefPicker").click();
+  $("frTabRefPicker").onchange = async (e) => {
+    const files = Array.from(e.target.files || []);
+    const autoCrop = Boolean($("frTabAutoFaceCrop") && $("frTabAutoFaceCrop").checked);
+    for (const rawFile of files) {
+      if (frTabRefItems.length >= 9) break;
+      const finalFile = autoCrop ? await maybeCropNormalRefFile(rawFile) : rawFile;
+      frTabRefItems.push({ file: finalFile, url: URL.createObjectURL(finalFile) });
+    }
+    e.target.value = "";
+    renderFrTabRefList();
+  };
+}
+if ($("frTabClearRefBtn")) {
+  $("frTabClearRefBtn").onclick = () => {
+    for (const item of frTabRefItems) URL.revokeObjectURL(item.url);
+    frTabRefItems = [];
+    renderFrTabRefList();
+  };
+}
 
 $("upscaleVideo").onchange = (e) => {
   if (upscaleVideoUrl) { URL.revokeObjectURL(upscaleVideoUrl); upscaleVideoUrl = null; }
@@ -2471,6 +2727,50 @@ function selectedLoras() {
   return out;
 }
 
+let s3CorrectorDefault = false;
+let s3CorrectorInfoLoaded = false;
+
+async function loadVideoModelCapabilities() {
+  if (s3CorrectorInfoLoaded) return;
+  try {
+    const r = await fetch("/v1/models");
+    if (!r.ok) return;
+    const data = await r.json();
+    const models = Array.isArray(data && data.data) ? data.data : [];
+    const rootModel = models.find((m) => m && m.capability === "video" && !m.root) || models.find((m) => m && m.capability === "video");
+    if (!rootModel) return;
+    s3CorrectorInfoLoaded = true;
+    const isSulphur = Boolean(rootModel.is_sulphur);
+    s3CorrectorDefault = Boolean(rootModel.s3_corrector_default);
+    const available = Boolean(rootModel.s3_corrector_available);
+    const disabledByCli = Boolean(rootModel.s3_corrector_disabled_by_cli);
+    const cb = $("s3Corrector");
+    if (cb && cb.dataset.touched !== "1") {
+      cb.checked = s3CorrectorDefault;
+    }
+    const note = $("s3CorrectorStatus");
+    if (note) {
+      if (isSulphur) {
+        if (s3CorrectorDefault) {
+          note.textContent = available
+            ? "Sulphur-3 detected: S3 Corrector is enabled by default."
+            : "Sulphur-3 detected: S3 Corrector is enabled by default (place s3_corrector.safetensors in model folder).";
+        } else if (disabledByCli) {
+          note.textContent = "Sulphur-3 detected: disabled by default via --no-s3-corrector (toggle above to re-enable).";
+        } else {
+          note.textContent = "Sulphur-3 detected: S3 Corrector currently off by default.";
+        }
+      } else if (s3CorrectorDefault) {
+        note.textContent = "S3 Corrector enabled via --s3-corrector.";
+      } else if (available) {
+        note.textContent = "Standard H3 model: s3_corrector.safetensors found (toggle above to enable).";
+      } else {
+        note.textContent = "Standard H3 model: S3 Corrector inactive unless Sulphur-3 is served.";
+      }
+    }
+  } catch (_) {}
+}
+
 async function pollHealth() {
   try {
     const r = await fetch("/ready");
@@ -2478,6 +2778,7 @@ async function pollHealth() {
       $("healthDot").className = "dot ok";
       $("healthText").textContent = "Server ready";
       loadLoras();
+      loadVideoModelCapabilities();
     } else {
       $("healthDot").className = "dot";
       $("healthText").textContent = "Loading model...";
@@ -2587,6 +2888,7 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
 
   const tab = (params && params.tab) ? String(params.tab) : (activeJob.upscale_task_id ? "upscale" : "gen");
   const isUpscale = tab === "upscale" || Boolean(activeJob.upscale_task_id);
+  const isFaceRefineOnly = tab === "face_refine";
   const outFormat = String((params && params.output_format) || activeJob.output_format || "mp4");
 
   addRow("Name / File", `${activeJob.name || activeJob.id}.${outFormat}`);
@@ -2615,6 +2917,25 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
     const srcRef = p.upscale_source_file || p.upscale_source_job_id || p.upscale_source_task_id;
     if (srcRef) addRow("Source Video", srcRef);
     if (!params && activePreset) addRow("Preset / Mode", activePreset);
+    if (activeJob.id) addRow("Job ID", activeJob.id);
+  } else if (isFaceRefineOnly) {
+    const p = params || {};
+    addRow("Resolution", activeJob.size || p.size || "-");
+    addRow("Duration", `${activeJob.seconds || p.seconds || "-"}s`);
+    if (activeJob.elapsed) addRow("Time Taken", activeJob.elapsed);
+    addRow(
+      "Source Pipeline",
+      p.face_refine_used_latents ? "Saved Post-Denoise Latents" : "MP4 Video (--input-video)"
+    );
+    const srcRef = p.face_refine_source_name || p.face_refine_source_job_id;
+    if (srcRef) addRow("Source Video", srcRef);
+    addRow("Face Refine Size", `${p.face_refine_size || 384}×${p.face_refine_size || 384}`);
+    addRow("Face Refine Denoise", String(p.face_refine_denoise !== undefined ? p.face_refine_denoise : 0.45));
+    addRow("Face Refine Steps", String(p.face_refine_steps || 6));
+    if (p.seed !== undefined && p.seed !== "" && Number(p.seed) !== 42) {
+      addRow("Seed", String(p.seed));
+    }
+    if (p.vae_fp32) addRow("FP32 3D VAE Decoder", "Enabled");
     if (activeJob.id) addRow("Job ID", activeJob.id);
   } else {
     const p = params || {};
@@ -2662,11 +2983,15 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
     if (p.ref_token_upscale === false) {
       addRow("High-Res Reference Latents", "Disabled");
     }
-    if (p.disable_teacache) {
-      addRow("TeaCache", "Disabled");
-    }
+    addRow(
+      "TeaCache",
+      p.disable_teacache ? "Disabled (all 50 blocks/step)" : "Enabled (step residual cache)"
+    );
     if (p.dense_attention) {
       addRow("Dense Attention", "Forced (every step)");
+    }
+    if (p.s3_corrector !== undefined && p.s3_corrector !== null) {
+      addRow("S3 Corrector (Sulphur-3)", p.s3_corrector ? "Enabled" : "Disabled");
     }
     if (p.hf_detail_boost !== undefined && p.hf_detail_boost !== null && Math.abs(Number(p.hf_detail_boost) - 0.18) > 1e-6) {
       addRow("HF Detail Boost", String(p.hf_detail_boost));
@@ -2791,6 +3116,16 @@ function openVideoDetailDialog(job, promptText, preset, resId = "") {
       openUpscaleDialog(activeJob, activePrompt);
     };
     acts.appendChild(upBtn);
+
+    const frBtn = document.createElement("button");
+    frBtn.type = "button";
+    frBtn.className = "btn secondary";
+    frBtn.textContent = "Face Refine";
+    frBtn.onclick = () => {
+      closeVideoDetailDialog();
+      openFaceRefineDialog(activeJob, activePrompt, resId);
+    };
+    acts.appendChild(frBtn);
   }
   const dl = document.createElement("a");
   dl.className = "btn";
@@ -2919,6 +3254,17 @@ function addVideoResult(job, promptText, preset, resId = "") {
       openUpscaleDialog(job, promptText);
     };
     actionsWrap.appendChild(upBtn);
+
+    const frBtn = document.createElement("button");
+    frBtn.type = "button";
+    frBtn.className = "mini-btn";
+    frBtn.textContent = "Face Refine";
+    frBtn.title = "Open Face Refine options dialog";
+    frBtn.onclick = (e) => {
+      e.stopPropagation();
+      openFaceRefineDialog(job, promptText, resId);
+    };
+    actionsWrap.appendChild(frBtn);
   }
 
   const dl = document.createElement("a");
@@ -3177,10 +3523,190 @@ async function enqueueVideoUpscaleFromResult(job, promptText, targetRes, mode, s
   }
 }
 
+let faceRefineDialogCtx = null;
+
+function revokeFrDlgObjectUrls() {
+  for (const r of frDlgRefItems) {
+    if (r.kind === "new" && r.url) URL.revokeObjectURL(r.url);
+  }
+}
+
+function renderFrDlgRefList() {
+  const container = $("frDlgRefList");
+  if (!container) return;
+  container.innerHTML = "";
+  frDlgRefItems.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "ref-item";
+    const img = document.createElement("img");
+    img.src = item.url;
+    const info = document.createElement("div");
+    info.className = "ref-info";
+    const tag = document.createElement("div");
+    tag.className = "ref-tag";
+    tag.textContent = item.kind === "existing" ? "Saved Ref" : "Added Ref";
+    const name = document.createElement("div");
+    name.className = "ref-name";
+    name.textContent = item.name || item.field || `ref_${idx + 1}`;
+    info.append(tag, name);
+    const btns = document.createElement("div");
+    btns.className = "ref-btns";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "mini-btn del";
+    del.textContent = "×";
+    del.onclick = () => {
+      if (item.kind === "new" && item.url) URL.revokeObjectURL(item.url);
+      frDlgRefItems.splice(idx, 1);
+      renderFrDlgRefList();
+    };
+    btns.appendChild(del);
+    row.append(img, info, btns);
+    container.appendChild(row);
+  });
+  if ($("frDlgRefWarning")) {
+    $("frDlgRefWarning").style.display = frDlgRefItems.length === 0 ? "block" : "none";
+  }
+  if ($("confirmFaceRefineDlgBtn")) {
+    $("confirmFaceRefineDlgBtn").disabled = frDlgRefItems.length === 0;
+  }
+}
+
+function openFaceRefineDialog(job, promptText, resId = "") {
+  revokeFrDlgObjectUrls();
+  frDlgRefItems = [];
+  const res = resId ? (resultsById[resId] || null) : null;
+  const p = (res && res.params) ? res.params : {};
+  const hasLatents = Boolean(res && res.has_latents);
+  const hadPostUpscale = Boolean(p.post_upscale_target && p.post_upscale_target !== "none");
+  faceRefineDialogCtx = { job, promptText, resId, res, hasLatents };
+
+  const label = job.name || job.id || "video";
+  if (hasLatents) {
+    $("frDlgSourceNote").textContent = hadPostUpscale
+      ? `Source: ${label} (${job.size || "-"}, ${job.seconds || "-"}s) — Saved post-denoise latents available (runs at native generation size) or refine upscaled MP4.`
+      : `Source: ${label} (${job.size || "-"}, ${job.seconds || "-"}s) — Saved post-denoise latents found (exact pipeline without MP4 re-encode).`;
+    $("frDlgModeWrap").style.display = hadPostUpscale ? "block" : "none";
+    $("frDlgMode").value = "latents";
+  } else {
+    $("frDlgSourceNote").textContent = `Source: ${label} (${job.size || "-"}, ${job.seconds || "-"}s) — No saved latent state; will refine from MP4 (--input-video).`;
+    $("frDlgModeWrap").style.display = "none";
+    $("frDlgMode").value = "mp4";
+  }
+
+  const attached = (res && Array.isArray(res.attached_files)) ? res.attached_files : [];
+  for (const f of attached) {
+    if (String(f.field || "").startsWith("reference_") && f.field !== "reference_video_0") {
+      const fileUrl = f.url || `/api/results/${encodeURIComponent(resId)}/files/${encodeURIComponent(f.field)}`;
+      frDlgRefItems.push({ kind: "existing", field: f.field, name: f.name, url: fileUrl });
+    }
+  }
+  const szVal = String(p.face_refine_size || ($("faceRefineSize") ? $("faceRefineSize").value : "384") || "384");
+  if ([...$("frDlgSize").options].some((o) => o.value === szVal)) {
+    $("frDlgSize").value = szVal;
+  }
+  $("frDlgDenoise").value = String(p.face_refine_denoise !== undefined ? p.face_refine_denoise : ($("faceRefineDenoise") ? $("faceRefineDenoise").value : "0.45"));
+  $("frDlgSteps").value = String(p.face_refine_steps !== undefined ? p.face_refine_steps : ($("faceRefineSteps") ? $("faceRefineSteps").value : "6"));
+  const origSeed = (p.seed !== undefined && p.seed !== "") ? p.seed : (job.seed !== undefined && job.seed !== "" ? job.seed : 42);
+  $("frDlgSeed").value = String(origSeed);
+  $("frDlgVaeFp32").checked = Boolean(p.vae_fp32);
+  $("frDlgName").value = job.name ? `${job.name}_face_refine` : "";
+  renderFrDlgRefList();
+  $("faceRefineDialogModal").style.display = "flex";
+}
+
+function closeFaceRefineDialog() {
+  revokeFrDlgObjectUrls();
+  frDlgRefItems = [];
+  faceRefineDialogCtx = null;
+  $("faceRefineDialogModal").style.display = "none";
+}
+
+if ($("frDlgAddRefBtn") && $("frDlgRefPicker")) {
+  $("frDlgAddRefBtn").onclick = () => $("frDlgRefPicker").click();
+  $("frDlgRefPicker").onchange = (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files) {
+      if (frDlgRefItems.length >= 9) break;
+      frDlgRefItems.push({ kind: "new", file, name: file.name, url: URL.createObjectURL(file) });
+    }
+    e.target.value = "";
+    renderFrDlgRefList();
+  };
+}
+if ($("frDlgClearRefBtn")) {
+  $("frDlgClearRefBtn").onclick = () => {
+    revokeFrDlgObjectUrls();
+    frDlgRefItems = [];
+    renderFrDlgRefList();
+  };
+}
+if ($("closeFaceRefineDlgBtn")) $("closeFaceRefineDlgBtn").onclick = closeFaceRefineDialog;
+if ($("cancelFaceRefineDlgBtn")) $("cancelFaceRefineDlgBtn").onclick = closeFaceRefineDialog;
+if ($("faceRefineDialogModal")) {
+  $("faceRefineDialogModal").onclick = (e) => {
+    if (e.target === $("faceRefineDialogModal")) closeFaceRefineDialog();
+  };
+}
+if ($("confirmFaceRefineDlgBtn")) {
+  $("confirmFaceRefineDlgBtn").onclick = async () => {
+    if (!faceRefineDialogCtx || frDlgRefItems.length === 0) return;
+    const ctx = faceRefineDialogCtx;
+    const frSize = parseInt($("frDlgSize").value, 10) || 384;
+    const frDenoiseRaw = parseFloat($("frDlgDenoise").value);
+    const frDenoise = Number.isFinite(frDenoiseRaw) ? Math.min(0.95, Math.max(0.05, frDenoiseRaw)) : 0.45;
+    const frSteps = Math.min(32, Math.max(2, parseInt($("frDlgSteps").value, 10) || 6));
+    const frSeed = parseInt($("frDlgSeed").value, 10);
+    const vaeFp32 = Boolean($("frDlgVaeFp32").checked);
+    const outName = $("frDlgName").value.trim();
+    const mode = ctx.hasLatents ? ($("frDlgMode").value || "latents") : "mp4";
+
+    const keptFields = frDlgRefItems.filter((r) => r.kind === "existing").map((r) => r.field);
+    const newFiles = frDlgRefItems.filter((r) => r.kind === "new" && r.file).map((r) => r.file);
+
+    const form = new FormData();
+    form.append("tab", "face_refine");
+    form.append("name", outName);
+    form.append("prompt", `[Face Refine ${frSize}] ${ctx.promptText || ctx.job.name || ctx.job.id}`);
+    form.append("size", ctx.job.size || "512x512");
+    form.append("seconds", String(ctx.job.seconds || "5"));
+    form.append("model", ctx.job.model || $("modelName").value.trim() || "minimax-h3");
+    form.append("face_refine_source_res_id", ctx.resId || "");
+    form.append("face_refine_source_job_id", ctx.job.upscale_task_id ? "" : (ctx.job.id || ""));
+    form.append("face_refine_mode", mode);
+    form.append("kept_ref_fields", JSON.stringify(keptFields));
+    form.append("gufo", JSON.stringify({
+      face_refine: true,
+      face_refine_size: frSize,
+      face_refine_denoise: frDenoise,
+      face_refine_steps: frSteps,
+      seed: Number.isFinite(frSeed) && frSeed >= 0 ? frSeed : 42,
+      vae_fp32: vaeFp32,
+    }));
+    newFiles.forEach((f, idx) => form.append(`reference_${idx}`, f));
+
+    closeFaceRefineDialog();
+    try {
+      const resp = await fetch("/api/queue", { method: "POST", body: form });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      await syncQueue();
+      $("statusBar").className = "status-bar";
+      $("statusBar").textContent = "Queued Face Refine job (kept original video in history).";
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error: ${err.message}`;
+    }
+  };
+}
+
 function queueTabLabel(tab) {
   if (tab === "edit") return "Edit";
   if (tab === "swap") return "Swap";
   if (tab === "upscale") return "Upscale";
+  if (tab === "face_refine") return "Face Refine";
   return "Create";
 }
 
@@ -3236,7 +3762,9 @@ function renderQueue() {
     const upStepsLabel = (upMode === "seedvr2-3b" || upMode === "seedvr2-7b") && upSteps > 0 ? ` · ${upSteps}st` : "";
     sub.textContent = item.tab === "upscale"
       ? `${upTargetLabel} · ${upMode === "seedvr2-3b" ? "SeedVR2 3B" : (upMode === "seedvr2-7b" ? "SeedVR2 7B" : (upMode === "quality" ? "Quality AI" : "Fast AI"))}${upStepsLabel} · ${item.size}`
-      : `${item.size} · ${item.seconds}s · ${item.steps} steps${stepReuse ? " · reuse" : ""}`;
+      : (item.tab === "face_refine"
+          ? `${item.face_refine_size || 384}×${item.face_refine_size || 384} · ${item.face_refine_steps || 6} steps · denoise ${item.face_refine_denoise ?? 0.45} · ${item.face_refine_mode === "mp4" || !item.face_refine_source_res_id ? "Video MP4" : "Latents"}`
+          : `${item.size} · ${item.seconds}s · ${item.steps} steps${stepReuse ? " · reuse" : ""}`);
 
     main.append(head, p, sub);
     if (item.status === "failed" && item.error) {
@@ -3793,8 +4321,13 @@ function populateGenModalFields(p) {
   if ($("editQPostUpscaleMode")) $("editQPostUpscaleMode").value = p.post_upscale_mode || "quality";
   $("editQVaeFp32").checked = Boolean(p.vae_fp32);
   $("editQRefTokenUpscale").checked = p.ref_token_upscale !== undefined ? Boolean(p.ref_token_upscale) : true;
-  $("editQNoTeacache").checked = Boolean(p.disable_teacache);
+  $("editQTeaCache").checked = !Boolean(p.disable_teacache);
   $("editQDenseAttention").checked = Boolean(p.dense_attention);
+  if ($("editQS3Corrector")) {
+    $("editQS3Corrector").checked = (p.s3_corrector !== undefined && p.s3_corrector !== null)
+      ? Boolean(p.s3_corrector)
+      : Boolean(s3CorrectorDefault);
+  }
   $("editQHfDetailBoost").value = String(p.hf_detail_boost !== undefined && p.hf_detail_boost !== null ? p.hf_detail_boost : 0.18);
   $("editQFaceRefine").checked = Boolean(p.face_refine);
   $("editQFaceRefineSize").value = String(p.face_refine_size !== undefined && p.face_refine_size !== null ? p.face_refine_size : 384);
@@ -3813,11 +4346,22 @@ function openQueueEditDialog(item) {
   $("regenExtraOptions").style.display = "none";
   $("editQName").value = item.name || item.id || "";
   const isUpscale = item.tab === "upscale";
+  const isFaceRefineOnly = item.tab === "face_refine";
   $("editQUpscaleFields").style.display = isUpscale ? "block" : "none";
-  $("editQGenFields").style.display = isUpscale ? "none" : "block";
+  if ($("editQFaceRefineFields")) $("editQFaceRefineFields").style.display = isFaceRefineOnly ? "block" : "none";
+  $("editQGenFields").style.display = (isUpscale || isFaceRefineOnly) ? "none" : "block";
   if (isUpscale) {
     $("editQUpscaleScale").value = String(item.upscale_scale || 2);
     $("editQUpscaleMode").value = item.upscale_mode || "fast";
+  } else if (isFaceRefineOnly) {
+    const frSizeStr = String(item.face_refine_size || 384);
+    if ([...$("editQFrOnlySize").options].some((o) => o.value === frSizeStr)) {
+      $("editQFrOnlySize").value = frSizeStr;
+    }
+    $("editQFrOnlyDenoise").value = String(item.face_refine_denoise !== undefined ? item.face_refine_denoise : 0.45);
+    $("editQFrOnlySteps").value = String(item.face_refine_steps || 6);
+    $("editQFrOnlySeed").value = String(item.seed !== undefined && item.seed !== "" ? item.seed : 42);
+    $("editQFrOnlyVaeFp32").checked = Boolean(item.vae_fp32);
   } else {
     populateGenModalFields(item);
     if ($("editQKeyframeSection")) $("editQKeyframeSection").style.display = "block";
@@ -3854,6 +4398,7 @@ function openRegenerateDialog(resId) {
   $("saveQueueEditBtn").textContent = "Add Regeneration to Queue";
   $("editQName").value = "";
   $("editQUpscaleFields").style.display = "none";
+  if ($("editQFaceRefineFields")) $("editQFaceRefineFields").style.display = "none";
   $("editQGenFields").style.display = "block";
   if ($("editQKeyframeSection")) $("editQKeyframeSection").style.display = "none";
   if ($("editQRefSection")) $("editQRefSection").style.display = "none";
@@ -3925,8 +4470,9 @@ function readGenModalPayload() {
     post_upscale_mode: $("editQPostUpscaleMode") ? $("editQPostUpscaleMode").value : "quality",
     vae_fp32: $("editQVaeFp32").checked,
     ref_token_upscale: $("editQRefTokenUpscale").checked,
-    disable_teacache: $("editQNoTeacache").checked,
+    disable_teacache: !$("editQTeaCache").checked,
     dense_attention: $("editQDenseAttention").checked,
+    s3_corrector: $("editQS3Corrector") ? $("editQS3Corrector").checked : Boolean(s3CorrectorDefault),
     hf_detail_boost: (() => {
       const v = parseFloat($("editQHfDetailBoost").value);
       return Number.isFinite(v) ? Math.min(2.0, Math.max(0.0, v)) : 0.18;
@@ -3983,14 +4529,26 @@ $("saveQueueEditBtn").onclick = async () => {
         upscale_scale: parseInt($("editQUpscaleScale").value, 10) || 2,
         upscale_mode: $("editQUpscaleMode").value || "fast",
       }
-    : readGenModalPayload();
-  if (item.tab !== "upscale" && !payload.prompt) {
+    : (item.tab === "face_refine"
+        ? {
+            name: $("editQName").value.trim(),
+            face_refine_size: parseInt($("editQFrOnlySize").value, 10) || 384,
+            face_refine_denoise: (() => {
+              const v = parseFloat($("editQFrOnlyDenoise").value);
+              return Number.isFinite(v) ? Math.min(0.95, Math.max(0.05, v)) : 0.45;
+            })(),
+            face_refine_steps: Math.min(32, Math.max(2, parseInt($("editQFrOnlySteps").value, 10) || 6)),
+            seed: parseInt($("editQFrOnlySeed").value, 10) || 42,
+            vae_fp32: Boolean($("editQFrOnlyVaeFp32").checked),
+          }
+        : readGenModalPayload());
+  if (item.tab !== "upscale" && item.tab !== "face_refine" && !payload.prompt) {
     $("editQPrompt").focus();
     return;
   }
   try {
     let resp;
-    if (item.tab !== "upscale") {
+    if (item.tab !== "upscale" && item.tab !== "face_refine") {
       if (editFirstFrameState.removed && !editFirstFrameState.file) payload.remove_first_frame = true;
       if (editLastFrameState.removed && !editLastFrameState.file) payload.remove_last_frame = true;
       const newRefs = [];
@@ -4090,6 +4648,54 @@ $("runBtn").onclick = async () => {
     }
     return;
   }
+  if (activeTab === "face_refine") {
+    const frVideo = $("frTabVideo").files[0] || null;
+    if (!frVideo) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = "Error: Please select a Source Video for Face Refine.";
+      return;
+    }
+    if (frTabRefItems.length === 0) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = "Error: Please add at least one Reference Image for Face Refine.";
+      return;
+    }
+    const frSize = parseInt($("frTabSize").value, 10) || 384;
+    const frDenoiseRaw = parseFloat($("frTabDenoise").value);
+    const frDenoise = Number.isFinite(frDenoiseRaw) ? Math.min(0.95, Math.max(0.05, frDenoiseRaw)) : 0.45;
+    const frSteps = Math.min(32, Math.max(2, parseInt($("frTabSteps").value, 10) || 6));
+    const frSeed = parseInt($("frTabSeed").value, 10);
+    const outName = $("frTabName").value.trim();
+    const form = new FormData();
+    form.append("tab", "face_refine");
+    if (outName) form.append("name", outName);
+    form.append("prompt", `[Face Refine ${frSize}] ${frVideo.name}`);
+    form.append("model", $("modelName").value.trim() || "minimax-h3");
+    form.append("size", frVideo.name);
+    form.append("seconds", "-");
+    form.append("face_refine_mode", "mp4");
+    form.append("face_refine_video", frVideo);
+    form.append("gufo", JSON.stringify({
+      face_refine: true,
+      face_refine_size: frSize,
+      face_refine_denoise: frDenoise,
+      face_refine_steps: frSteps,
+      seed: Number.isFinite(frSeed) && frSeed >= 0 ? frSeed : 42,
+    }));
+    frTabRefItems.forEach((item, idx) => form.append(`reference_${idx}`, item.file));
+    try {
+      const resp = await fetch("/api/queue", { method: "POST", body: form });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${resp.status}`);
+      }
+      await syncQueue();
+    } catch (err) {
+      $("statusBar").className = "status-bar error";
+      $("statusBar").textContent = `Error: ${err.message}`;
+    }
+    return;
+  }
 
   const userPrompt = $("prompt").value.trim();
   if (!userPrompt) return;
@@ -4150,8 +4756,11 @@ $("runBtn").onclick = async () => {
 
   const vaeFp32 = $("vaeFp32") ? $("vaeFp32").checked : false;
   const refTokenUpscale = $("refTokenUpscale") ? $("refTokenUpscale").checked : true;
-  const noTeacache = $("noTeacache") ? $("noTeacache").checked : false;
+  const teaCache = $("teaCache") ? $("teaCache").checked : true;
   const denseAttention = $("denseAttention") ? $("denseAttention").checked : false;
+  const s3CorrectorEl = $("s3Corrector");
+  const s3Corrector = s3CorrectorEl ? s3CorrectorEl.checked : false;
+  const s3CorrectorTouched = Boolean(s3CorrectorEl && s3CorrectorEl.dataset.touched === "1");
   const hfParsed = parseFloat($("hfDetailBoost") ? $("hfDetailBoost").value : "0.18");
   const hfDetailBoost = Number.isFinite(hfParsed) ? Math.min(2.0, Math.max(0.0, hfParsed)) : 0.18;
   const faceRefine = $("faceRefine") ? $("faceRefine").checked : false;
@@ -4175,8 +4784,11 @@ $("runBtn").onclick = async () => {
     ref_token_upscale: refTokenUpscale,
     hf_detail_boost: hfDetailBoost
   };
-  if (noTeacache) gufoOpts.disable_teacache = true;
+  if (!teaCache) gufoOpts.disable_teacache = true;
   if (denseAttention) gufoOpts.dense_attention = true;
+  if (s3Corrector || s3CorrectorDefault || s3CorrectorTouched) {
+    gufoOpts.s3_corrector = s3Corrector;
+  }
   if (faceRefine) {
     gufoOpts.face_refine = true;
     gufoOpts.face_refine_denoise = faceRefineDenoise;
@@ -4271,20 +4883,20 @@ function applyQuickQualityProfile(name) {
       steps: "35",
       cfg: "3.0",
       refUpscale: true,
-      noTeacache: false,
+      teaCache: true,
       denseAttention: false,
       hf: "0.18",
       faceSize: "384",
       faceDenoise: "0.45",
       faceSteps: "6",
       faceRefine: refItems.length > 0 ? true : null,
-      summary: "35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · HF 0.18",
+      summary: "35 steps · CFG 3.0 · High-Res Refs · Hybrid Attention · TeaCache On · HF 0.18",
     },
     comfy: {
       steps: "35",
       cfg: "3.5",
       refUpscale: true,
-      noTeacache: true,
+      teaCache: false,
       denseAttention: true,
       hf: "0.18",
       faceSize: "384",
@@ -4297,14 +4909,14 @@ function applyQuickQualityProfile(name) {
       steps: "20",
       cfg: "1.0",
       refUpscale: true,
-      noTeacache: false,
+      teaCache: true,
       denseAttention: false,
       hf: "0.18",
       faceSize: "384",
       faceDenoise: "0.45",
       faceSteps: "6",
       faceRefine: false,
-      summary: "20 steps · CFG 1.0 · Fast Draft Preview",
+      summary: "20 steps · CFG 1.0 · TeaCache On · Fast Draft Preview",
     },
   };
   const cfg = profiles[name];
@@ -4312,7 +4924,7 @@ function applyQuickQualityProfile(name) {
   if ($("steps")) $("steps").value = cfg.steps;
   if ($("cfgScale")) $("cfgScale").value = cfg.cfg;
   if ($("refTokenUpscale")) $("refTokenUpscale").checked = cfg.refUpscale;
-  if ($("noTeacache")) $("noTeacache").checked = cfg.noTeacache;
+  if ($("teaCache")) $("teaCache").checked = cfg.teaCache;
   if ($("denseAttention")) $("denseAttention").checked = cfg.denseAttention;
   if ($("hfDetailBoost")) $("hfDetailBoost").value = cfg.hf;
   if ($("faceRefineSize")) $("faceRefineSize").value = cfg.faceSize;
@@ -4330,7 +4942,12 @@ document.querySelectorAll("[data-qprofile]").forEach((btn) => {
   btn.addEventListener("click", () => applyQuickQualityProfile(btn.dataset.qprofile));
 });
 if ($("faceRefine")) $("faceRefine").addEventListener("change", updateFaceRefineWarning);
-["steps", "cfgScale", "refTokenUpscale", "noTeacache", "denseAttention", "hfDetailBoost", "faceRefine"].forEach((id) => {
+if ($("s3Corrector")) {
+  $("s3Corrector").addEventListener("change", () => {
+    $("s3Corrector").dataset.touched = "1";
+  });
+}
+["steps", "cfgScale", "refTokenUpscale", "teaCache", "denseAttention", "hfDetailBoost", "faceRefine"].forEach((id) => {
   const el = $(id);
   if (el) {
     el.addEventListener("change", () => {
@@ -5558,6 +6175,23 @@ def _results_files_dir() -> str:
     return os.path.join(os.path.dirname(_state_file_path()), "video_webui_result_files")
 
 
+def _results_latents_dir() -> str:
+    return os.path.join(os.path.dirname(_state_file_path()), "video_webui_result_latents")
+
+
+def _has_cached_latents(res: dict | None) -> bool:
+    if not res:
+        return False
+    res_id = str(res.get("id", "") or "")
+    if not res_id:
+        return False
+    lat_dir = str(res.get("latents_dir", "") or os.path.join(_results_latents_dir(), res_id))
+    return (
+        os.path.isfile(os.path.join(lat_dir, "manifest.json"))
+        and os.path.isfile(os.path.join(lat_dir, "video_final.f32"))
+    )
+
+
 def _sanitize_video_name(raw: str, fallback: str) -> str:
     cleaned = re.sub(r"[\\/]+", "_", str(raw or "").strip())
     cleaned = re.sub(r"\.mp4$", "", cleaned, flags=re.IGNORECASE)
@@ -5598,6 +6232,9 @@ def _cleanup_result_artifacts(res: dict) -> None:
         rf_dir = os.path.join(_results_files_dir(), res_id)
         if os.path.isdir(rf_dir):
             shutil.rmtree(rf_dir, ignore_errors=True)
+        lat_dir = str(res.get("latents_dir", "") or os.path.join(_results_latents_dir(), res_id))
+        if os.path.isdir(lat_dir):
+            shutil.rmtree(lat_dir, ignore_errors=True)
 
 
 def _resolve_result_mp4_path(res: dict | None, save_dir: str = "") -> str:
@@ -5765,6 +6402,7 @@ def _public_result_entry(res: dict) -> dict:
             if path and os.path.isfile(path):
                 attached.append({"field": field, "name": name})
     out["attached_files"] = attached
+    out["has_latents"] = bool(_has_cached_latents(res))
     return out
 
 
@@ -5949,6 +6587,7 @@ def _public_queue_item(item: dict) -> dict:
         "ref_token_upscale": bool(gufo_opts.get("ref_token_upscale", True)),
         "disable_teacache": bool(gufo_opts.get("disable_teacache", False)),
         "dense_attention": bool(gufo_opts.get("dense_attention", False)),
+        "s3_corrector": gufo_opts["s3_corrector"] if "s3_corrector" in gufo_opts else None,
         "hf_detail_boost": float(gufo_opts["hf_detail_boost"]) if gufo_opts.get("hf_detail_boost") is not None else 0.18,
         "face_refine": bool(gufo_opts.get("face_refine", False)),
         "face_refine_denoise": float(gufo_opts["face_refine_denoise"]) if gufo_opts.get("face_refine_denoise") is not None else 0.45,
@@ -5967,6 +6606,10 @@ def _public_queue_item(item: dict) -> dict:
         "upscale_scale": item.get("upscale_scale", 2),
         "upscale_mode": item.get("upscale_mode", "fast"),
         "upscale_steps": int(item.get("upscale_steps", 0) or 0),
+        "face_refine_source_res_id": str(item.get("face_refine_source_res_id", "") or ""),
+        "face_refine_source_job_id": str(item.get("face_refine_source_job_id", "") or ""),
+        "face_refine_mode": str(item.get("face_refine_mode", "auto") or "auto"),
+        "face_refine_source_name": str(item.get("face_refine_source_name", "") or ""),
         "status": item["status"],
         "progress": item.get("progress", 0),
         "status_text": item.get("status_text", ""),
@@ -6009,6 +6652,7 @@ def _build_result_params(item: dict) -> dict:
         "ref_token_upscale": pub["ref_token_upscale"],
         "disable_teacache": pub["disable_teacache"],
         "dense_attention": pub["dense_attention"],
+        "s3_corrector": pub["s3_corrector"],
         "hf_detail_boost": pub["hf_detail_boost"],
         "face_refine": pub["face_refine"],
         "face_refine_denoise": pub["face_refine_denoise"],
@@ -6033,6 +6677,7 @@ def _build_result_params(item: dict) -> dict:
         "ref_token_upscale",
         "disable_teacache",
         "dense_attention",
+        "s3_corrector",
         "hf_detail_boost",
         "face_refine",
         "face_refine_denoise",
@@ -6043,6 +6688,7 @@ def _build_result_params(item: dict) -> dict:
         "output_format",
         "seed",
         "decode_audio",
+        "save_latents",
     }
     extra_gufo = {k: v for k, v in gufo_opts.items() if k not in known_gufo_keys}
     if extra_gufo:
@@ -6077,6 +6723,12 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
     ref_token_upscale = bool(updates.get("ref_token_upscale", base_gufo.get("ref_token_upscale", True)))
     disable_teacache = bool(updates.get("disable_teacache", base_gufo.get("disable_teacache", False)))
     dense_attention = bool(updates.get("dense_attention", base_gufo.get("dense_attention", False)))
+    if "s3_corrector" in updates:
+        s3_corrector_val = updates.get("s3_corrector")
+    elif "s3_corrector" in base_gufo:
+        s3_corrector_val = base_gufo.get("s3_corrector")
+    else:
+        s3_corrector_val = None
     raw_hf = updates.get("hf_detail_boost", base_gufo.get("hf_detail_boost"))
     hf_detail_boost = min(2.0, max(0.0, float(raw_hf))) if raw_hf not in (None, "") else 0.18
     face_refine = bool(updates.get("face_refine", base_gufo.get("face_refine", False)))
@@ -6104,6 +6756,10 @@ def _normalize_gen_params(updates: dict, base_gufo: dict, defaults: dict) -> tup
         gufo_opts["dense_attention"] = True
     else:
         gufo_opts.pop("dense_attention", None)
+    if s3_corrector_val is None:
+        gufo_opts.pop("s3_corrector", None)
+    else:
+        gufo_opts["s3_corrector"] = bool(s3_corrector_val)
     gufo_opts["hf_detail_boost"] = hf_detail_boost
     if face_refine:
         gufo_opts["face_refine"] = True
@@ -6240,6 +6896,44 @@ def _update_queue_item(
                 )
             )
             item["prompt"] = re.sub(r"^\[Upscale \d+x\]", f"[Upscale {scale}x]", item["prompt"])
+            _save_persistent_state_locked()
+            return True, ""
+
+        if item["tab"] == "face_refine":
+            if upload_temp_dir and os.path.isdir(upload_temp_dir):
+                shutil.rmtree(upload_temp_dir, ignore_errors=True)
+            if "name" in updates:
+                item["name"] = _sanitize_video_name(str(updates.get("name", "") or ""), str(item.get("name") or item["id"]))
+            gufo_opts = _extract_gufo_opts(item)
+            if "face_refine_size" in updates:
+                raw_sz = int(updates.get("face_refine_size", 384) or 384)
+                gufo_opts["face_refine_size"] = min(1024, max(256, ((raw_sz + 16) // 32) * 32))
+            if "face_refine_denoise" in updates:
+                try:
+                    gufo_opts["face_refine_denoise"] = min(0.95, max(0.05, float(updates["face_refine_denoise"])))
+                except (TypeError, ValueError):
+                    pass
+            if "face_refine_steps" in updates:
+                try:
+                    gufo_opts["face_refine_steps"] = min(32, max(2, int(updates["face_refine_steps"])))
+                except (TypeError, ValueError):
+                    pass
+            if "seed" in updates:
+                try:
+                    sv = int(updates["seed"])
+                    if sv >= 0:
+                        gufo_opts["seed"] = sv
+                except (TypeError, ValueError):
+                    pass
+            if "vae_fp32" in updates:
+                gufo_opts["vae_fp32"] = bool(updates["vae_fp32"])
+            gufo_opts["face_refine"] = True
+            if item.get("payload_type") == "multipart":
+                item.setdefault("form_fields", {})["gufo"] = json.dumps(gufo_opts)
+            else:
+                item.setdefault("json_payload", {})["gufo"] = gufo_opts
+            fr_sz = gufo_opts.get("face_refine_size", 384)
+            item["prompt"] = re.sub(r"^\[Face Refine \d+\]", f"[Face Refine {fr_sz}]", item["prompt"])
             _save_persistent_state_locked()
             return True, ""
 
@@ -6661,32 +7355,365 @@ def _align_h3_frames(requested: int) -> int:
     return ((requested - 5 + 16) // 17) * 17 + 5
 
 
+def _wait_backend_ready(item: dict, backend_url: str) -> bool:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    ready_url = f"{backend_url.rstrip('/')}/ready"
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        with _SHARED_QUEUE_LOCK:
+            if item.get("cancelled"):
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                _cleanup_queue_item_files(item)
+                _QUEUE_LAST_MESSAGE = "Job cancelled."
+                _QUEUE_LAST_ERROR = False
+                _save_persistent_state_locked()
+                return False
+        try:
+            with urllib.request.urlopen(ready_url, timeout=2) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        with _SHARED_QUEUE_LOCK:
+            item["status_text"] = "Waiting for video backend to be ready..."
+        time.sleep(1.0)
+    return True
+
+
+def _submit_backend_video_request(submit_url: str, ctype: str, body: bytes) -> str:
+    req = urllib.request.Request(submit_url, data=body, headers={"Content-Type": ctype}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            job = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as http_exc:
+        err_msg = f"HTTP {http_exc.code}"
+        try:
+            err_data = json.loads(http_exc.read().decode("utf-8"))
+            err_msg = (err_data.get("error") or {}).get("message") or err_msg
+        except Exception:
+            pass
+        raise RuntimeError(err_msg) from http_exc
+    job_id = str(job.get("id") or "")
+    if not job_id:
+        raise RuntimeError("Backend did not return a job id.")
+    return job_id
+
+
+def _poll_backend_video_job(item: dict, backend_url: str, job_id: str) -> dict | None:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR
+    poll_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}"
+    while True:
+        with _SHARED_QUEUE_LOCK:
+            if item.get("cancelled"):
+                try:
+                    del_req = urllib.request.Request(poll_url, method="DELETE")
+                    urllib.request.urlopen(del_req, timeout=10).close()
+                except Exception:
+                    pass
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                _cleanup_queue_item_files(item)
+                _QUEUE_LAST_MESSAGE = "Job cancelled."
+                _QUEUE_LAST_ERROR = False
+                return None
+            if item["status"] == "paused":
+                _QUEUE_COND.wait(timeout=1.0)
+                continue
+
+        try:
+            with urllib.request.urlopen(poll_url, timeout=30) as sr:
+                sj = json.loads(sr.read().decode("utf-8"))
+        except urllib.error.HTTPError as http_exc:
+            err_msg = f"HTTP {http_exc.code}"
+            try:
+                err_data = json.loads(http_exc.read().decode("utf-8"))
+                err_msg = (err_data.get("error") or {}).get("message") or err_msg
+            except Exception:
+                pass
+            raise RuntimeError(err_msg) from http_exc
+
+        pct = sj.get("progress")
+        pct = int(pct) if isinstance(pct, (int, float)) else 0
+        stage = sj.get("checkpoint_stage")
+        step = sj.get("checkpoint_step")
+        total = sj.get("checkpoint_total")
+        stage_info = f" [{stage}{f' {step}/{total}' if total else ''}]" if stage else ""
+        status = sj.get("status", "")
+
+        if status == "paused":
+            with _SHARED_QUEUE_LOCK:
+                item["status"] = "paused"
+                item["progress"] = pct
+                item["status_text"] = f"Paused{stage_info} ({pct}%). Click Resume to continue."
+            continue
+
+        if status == "completed":
+            return sj
+
+        if status == "failed":
+            msg = (sj.get("error") or {}).get("message") or "Video generation failed"
+            raise RuntimeError(msg)
+
+        elapsed_ms = max(0.0, time.time() * 1000.0 - float(item.get("started_at") or (time.time() * 1000.0)))
+        elapsed_str = _format_duration_py(elapsed_ms)
+        rem_pct = max(0, 100 - pct)
+        eta_str = (
+            _format_duration_py(elapsed_ms * (100 - pct) / pct)
+            if (pct >= 2 and elapsed_ms >= 500.0)
+            else "--"
+        )
+        with _SHARED_QUEUE_LOCK:
+            item["status"] = "running"
+            item["progress"] = pct
+            item["status_text"] = (
+                f"Job {job_id}: in_progress (0% done, 100% rem · elapsed {elapsed_str}) — encoding prompt & loading weights"
+                if pct == 0 and status == "in_progress"
+                else f"Job {job_id}: {status} ({pct}% done, {rem_pct}% rem · elapsed {elapsed_str} · eta {eta_str}){stage_info}"
+            )
+        time.sleep(1.2)
+
+
+def _persist_item_result_files(item: dict, res_id: str) -> list[list[str]]:
+    if not item.get("files"):
+        return []
+    rf_dir = os.path.join(_results_files_dir(), res_id)
+    persisted_files: list[list[str]] = []
+    for idx, file_entry in enumerate(item.get("files") or []):
+        if not isinstance(file_entry, (list, tuple)) or len(file_entry) < 3:
+            continue
+        field, orig_name, src_path = str(file_entry[0]), str(file_entry[1]), str(file_entry[2])
+        if not src_path or not os.path.isfile(src_path):
+            continue
+        try:
+            os.makedirs(rf_dir, exist_ok=True)
+            safe_name = os.path.basename(orig_name) or f"{field}.bin"
+            dest_path = os.path.join(rf_dir, f"{idx}_{safe_name}")
+            shutil.copy2(src_path, dest_path)
+            persisted_files.append([field, orig_name, dest_path])
+        except OSError:
+            pass
+    return persisted_files
+
+
+def _cache_backend_result_latents(backend_url: str, job_id: str, res_id: str) -> tuple[bool, str]:
+    lat_dir = os.path.join(_results_latents_dir(), res_id)
+    tmp_dir = lat_dir + ".partial"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    try:
+        for fname in ("manifest.json", "video_final.f32", "audio_final.f32"):
+            url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/latents/{fname}"
+            with urllib.request.urlopen(url, timeout=60) as resp, open(os.path.join(tmp_dir, fname), "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+        if os.path.isdir(lat_dir):
+            shutil.rmtree(lat_dir, ignore_errors=True)
+        os.replace(tmp_dir, lat_dir)
+        return True, lat_dir
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _log_line(f"Warning: could not cache latents for {job_id}: {exc}")
+        return False, ""
+
+
+def _inject_save_latents(item: dict) -> tuple[str, bytes]:
+    if item["payload_type"] == "multipart":
+        fields = dict(item["form_fields"])
+        try:
+            gufo_obj = json.loads(fields.get("gufo") or "{}")
+            if isinstance(gufo_obj, dict) and gufo_obj.get("output_format", "mp4") != "ppm":
+                gufo_obj["save_latents"] = True
+                fields["gufo"] = json.dumps(gufo_obj)
+        except Exception:
+            pass
+        return _multipart_encode(fields, item["files"])
+    jp = copy.deepcopy(item["json_payload"])
+    gufo_obj = jp.get("gufo")
+    if not isinstance(gufo_obj, dict):
+        gufo_obj = {}
+        jp["gufo"] = gufo_obj
+    if gufo_obj.get("output_format", "mp4") != "ppm":
+        gufo_obj["save_latents"] = True
+    return "application/json", json.dumps(jp).encode("utf-8")
+
+
+def _run_face_refine_queue_item(item: dict, backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
+    global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
+    if vlm_manager is not None:
+        vlm_manager.stop()
+
+    try:
+        if not _wait_backend_ready(item, backend_url):
+            return
+
+        src_res_id = str(item.get("face_refine_source_res_id", "") or "")
+        src_job_id = str(item.get("face_refine_source_job_id", "") or "")
+        fr_mode = str(item.get("face_refine_mode", "auto") or "auto").lower()
+
+        target_res = None
+        if src_res_id:
+            with _SHARED_QUEUE_LOCK:
+                target_res = next((r for r in _SHARED_RESULTS if r.get("id") == src_res_id), None)
+
+        gufo_opts = _extract_gufo_opts(item)
+        fields = {
+            "model": str((item.get("form_fields") or {}).get("model") or "minimax-h3"),
+            "gufo": json.dumps({
+                k: gufo_opts[k]
+                for k in (
+                    "face_refine_size",
+                    "face_refine_denoise",
+                    "face_refine_steps",
+                    "seed",
+                    "vae_fp32",
+                    "dense_attention",
+                    "hf_detail_boost",
+                )
+                if k in gufo_opts
+            }),
+        }
+        if item.get("size") and "x" in str(item["size"]):
+            fields["size"] = str(item["size"])
+        if item.get("seconds") and str(item["seconds"]) != "-":
+            fields["seconds"] = str(item["seconds"])
+
+        upload_files: list[tuple[str, str, str]] = []
+        used_latents = False
+
+        if fr_mode != "mp4" and (src_job_id or src_res_id):
+            server_has_latents = False
+            if src_job_id:
+                try:
+                    chk_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(src_job_id, safe='')}"
+                    with urllib.request.urlopen(chk_url, timeout=10) as cr:
+                        cj = json.loads(cr.read().decode("utf-8"))
+                        server_has_latents = bool(cj.get("has_latents")) and cj.get("status") == "completed"
+                except Exception:
+                    server_has_latents = False
+            if server_has_latents:
+                fields["source_job_id"] = src_job_id
+                used_latents = True
+            elif src_res_id:
+                lat_dir = str((target_res or {}).get("latents_dir") or os.path.join(_results_latents_dir(), src_res_id))
+                m_path = os.path.join(lat_dir, "manifest.json")
+                v_path = os.path.join(lat_dir, "video_final.f32")
+                a_path = os.path.join(lat_dir, "audio_final.f32")
+                if os.path.isfile(m_path) and os.path.isfile(v_path):
+                    upload_files.append(("latent_manifest", "manifest.json", m_path))
+                    upload_files.append(("latent_video", "video_final.f32", v_path))
+                    if os.path.isfile(a_path):
+                        upload_files.append(("latent_audio", "audio_final.f32", a_path))
+                    used_latents = True
+
+        if not used_latents:
+            src_video = str(item.get("face_refine_video_file", "") or "")
+            if not src_video or not os.path.isfile(src_video):
+                src_video = _resolve_result_mp4_path(target_res)
+            if not src_video or not os.path.isfile(src_video):
+                raise RuntimeError("Source video MP4 and latent state were not found for Face Refine.")
+            upload_files.append(("input_video", os.path.basename(src_video), src_video))
+
+        ref_idx = 0
+        for entry in item.get("files") or []:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            fld, orig_name, src_path = str(entry[0]), str(entry[1]), str(entry[2])
+            if fld.startswith("reference_") and fld != "reference_video_0" and src_path and os.path.isfile(src_path):
+                upload_files.append((f"reference_{ref_idx}", orig_name, src_path))
+                ref_idx += 1
+                if ref_idx >= 9:
+                    break
+        if ref_idx == 0 and not fields.get("source_job_id"):
+            raise RuntimeError("Face Refine requires at least one Reference Image.")
+
+        submit_url = f"{backend_url.rstrip('/')}/v1/videos/face-refine"
+        ctype, body = _multipart_encode(fields, upload_files)
+        job_id = _submit_backend_video_request(submit_url, ctype, body)
+
+        with _SHARED_QUEUE_LOCK:
+            item["backend_job_id"] = job_id
+            item["status_text"] = f"Job {job_id}: Face Refine submitted ({'latents' if used_latents else 'MP4'})"
+        _log_line(f"Queue {item['id']}: submitted face_refine job {job_id} ({'latents' if used_latents else 'MP4'})")
+
+        sj = _poll_backend_video_job(item, backend_url, job_id)
+        if sj is None:
+            return
+
+        elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
+        fr_sz = int(gufo_opts.get("face_refine_size", 384) or 384)
+        fr_steps = int(gufo_opts.get("face_refine_steps", 6) or 6)
+        fr_denoise = float(gufo_opts.get("face_refine_denoise", 0.45) or 0.45)
+        pub = _public_queue_item(item)
+        res_id = f"res_{_RESULTS_SEQ}"
+        video_name = _sanitize_video_name(str(item.get("name", "") or ""), item["id"])
+        job_out = dict(sj)
+        job_out["name"] = video_name
+        job_out["elapsed"] = elapsed
+        job_out["model"] = pub.get("model", "minimax-h3")
+        job_out["seed"] = gufo_opts.get("seed", 42)
+        cached_path = ""
+        try:
+            os.makedirs(_results_cache_dir(), exist_ok=True)
+            cand = _unique_mp4_path(_results_cache_dir(), video_name)
+            c_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
+            with urllib.request.urlopen(c_url, timeout=60) as cr, open(cand, "wb") as cf:
+                shutil.copyfileobj(cr, cf)
+            cached_path = cand
+            job_out["content_url"] = f"/api/results/{res_id}/content"
+        except Exception:
+            pass
+
+        params_out = _build_result_params(item)
+        params_out["face_refine_used_latents"] = used_latents
+        params_out["face_refine_source_name"] = str(item.get("face_refine_source_name", "") or src_res_id or src_job_id)
+        params_out["face_refine_source_job_id"] = src_job_id
+        params_out["face_refine_size"] = fr_sz
+        params_out["face_refine_denoise"] = fr_denoise
+        params_out["face_refine_steps"] = fr_steps
+
+        res_entry = {
+            "id": res_id,
+            "name": video_name,
+            "source_queue_id": item["id"],
+            "job": job_out,
+            "prompt": item["prompt"],
+            "preset": f"face-refine {fr_sz} ({'latents' if used_latents else 'mp4'}, {fr_steps}st, d={fr_denoise})",
+            "cached_path": cached_path,
+            "params": params_out,
+            "files": _persist_item_result_files(item, res_id),
+            "has_latents": False,
+        }
+        with _SHARED_QUEUE_LOCK:
+            _RESULTS_SEQ += 1
+            _SHARED_RESULTS.append(res_entry)
+            _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+            _cleanup_queue_item_files(item)
+            _QUEUE_LAST_MESSAGE = f"Face Refine completed ({sj.get('size', item['size'])}) in {elapsed}."
+            _QUEUE_LAST_ERROR = False
+            _save_persistent_state_locked()
+        _log_line(f"Queue {item['id']}: completed face_refine job {job_id} in {elapsed}")
+    except Exception as exc:
+        with _SHARED_QUEUE_LOCK:
+            if item.get("cancelled"):
+                _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+                _QUEUE_LAST_MESSAGE = "Job cancelled."
+                _QUEUE_LAST_ERROR = False
+            else:
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                item["status_text"] = f"Error: {exc}"
+                _QUEUE_LAST_MESSAGE = f"Error: {exc}"
+                _QUEUE_LAST_ERROR = True
+                _save_persistent_state_locked()
+                _log_line(f"Queue {item['id']}: face_refine failed ({exc})")
+
+
 def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: ManagedVlmServer | None) -> None:
     global _QUEUE_LAST_MESSAGE, _QUEUE_LAST_ERROR, _RESULTS_SEQ
     if vlm_manager is not None:
         vlm_manager.stop()
 
     try:
-        ready_url = f"{backend_url.rstrip('/')}/ready"
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            with _SHARED_QUEUE_LOCK:
-                if item.get("cancelled"):
-                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
-                    _cleanup_queue_item_files(item)
-                    _QUEUE_LAST_MESSAGE = "Job cancelled."
-                    _QUEUE_LAST_ERROR = False
-                    _save_persistent_state_locked()
-                    return
-            try:
-                with urllib.request.urlopen(ready_url, timeout=2) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                pass
-            with _SHARED_QUEUE_LOCK:
-                item["status_text"] = "Waiting for video backend to be ready..."
-            time.sleep(1.0)
+        if not _wait_backend_ready(item, backend_url):
+            return
 
         if item.get("chain_last_frame"):
             with _SHARED_QUEUE_LOCK:
@@ -6732,210 +7759,117 @@ def _run_generation_queue_item(item: dict, backend_url: str, vlm_manager: Manage
                 _log_line(f"Queue {item['id']}: attached last frame from {target_res.get('id', '?')} as first_frame")
 
         submit_url = f"{backend_url.rstrip('/')}/v1/videos"
-        if item["payload_type"] == "multipart":
-            ctype, body = _multipart_encode(item["form_fields"], item["files"])
-        else:
-            ctype = "application/json"
-            body = json.dumps(item["json_payload"]).encode("utf-8")
-
-        req = urllib.request.Request(submit_url, data=body, headers={"Content-Type": ctype}, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                job = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as http_exc:
-            err_msg = f"HTTP {http_exc.code}"
-            try:
-                err_data = json.loads(http_exc.read().decode("utf-8"))
-                err_msg = (err_data.get("error") or {}).get("message") or err_msg
-            except Exception:
-                pass
-            raise RuntimeError(err_msg) from http_exc
-
-        job_id = str(job.get("id") or "")
-        if not job_id:
-            raise RuntimeError("Backend did not return a job id.")
+        ctype, body = _inject_save_latents(item)
+        job_id = _submit_backend_video_request(submit_url, ctype, body)
 
         with _SHARED_QUEUE_LOCK:
             item["backend_job_id"] = job_id
             item["status_text"] = f"Job {job_id}: submitted"
         _log_line(f"Queue {item['id']}: submitted {item['tab']} job {job_id} ({item['size']}, {item['seconds']}s)")
 
-        poll_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}"
-        while True:
-            with _SHARED_QUEUE_LOCK:
-                if item.get("cancelled"):
-                    try:
-                        del_req = urllib.request.Request(poll_url, method="DELETE")
-                        urllib.request.urlopen(del_req, timeout=10).close()
-                    except Exception:
-                        pass
-                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
-                    _cleanup_queue_item_files(item)
-                    _QUEUE_LAST_MESSAGE = "Job cancelled."
-                    _QUEUE_LAST_ERROR = False
-                    return
-                if item["status"] == "paused":
-                    _QUEUE_COND.wait(timeout=1.0)
-                    continue
+        sj = _poll_backend_video_job(item, backend_url, job_id)
+        if sj is None:
+            return
 
+        elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
+        preset_str = f"{item['size']} / {item['steps']} steps{' / reuse' if item['step_reuse'] else ''}"
+        pub = _public_queue_item(item)
+        res_id = f"res_{_RESULTS_SEQ}"
+        video_name = _sanitize_video_name(str(item.get("name", "") or ""), item["id"])
+        job_out = dict(sj)
+        job_out["name"] = video_name
+        job_out["elapsed"] = elapsed
+        job_out["model"] = pub.get("model", "")
+        job_out["negative_prompt"] = pub.get("negative_prompt", "")
+        job_out["steps"] = pub.get("steps", "")
+        job_out["seed"] = pub.get("seed", "")
+        job_out["cfg_scale"] = pub.get("cfg_scale", 1.0)
+        cached_path = ""
+        if sj.get("output_format") == "mp4":
             try:
-                with urllib.request.urlopen(poll_url, timeout=30) as sr:
-                    sj = json.loads(sr.read().decode("utf-8"))
-            except urllib.error.HTTPError as http_exc:
-                err_msg = f"HTTP {http_exc.code}"
-                try:
-                    err_data = json.loads(http_exc.read().decode("utf-8"))
-                    err_msg = (err_data.get("error") or {}).get("message") or err_msg
-                except Exception:
-                    pass
-                raise RuntimeError(err_msg) from http_exc
+                os.makedirs(_results_cache_dir(), exist_ok=True)
+                cand = _unique_mp4_path(_results_cache_dir(), video_name)
+                c_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
+                with urllib.request.urlopen(c_url, timeout=60) as cr, open(cand, "wb") as cf:
+                    shutil.copyfileobj(cr, cf)
+                cached_path = cand
+                job_out["content_url"] = f"/api/results/{res_id}/content"
+            except Exception:
+                pass
 
-            pct = sj.get("progress")
-            pct = int(pct) if isinstance(pct, (int, float)) else 0
-            stage = sj.get("checkpoint_stage")
-            step = sj.get("checkpoint_step")
-            total = sj.get("checkpoint_total")
-            stage_info = f" [{stage}{f' {step}/{total}' if total else ''}]" if stage else ""
-            status = sj.get("status", "")
-
-            if status == "paused":
-                with _SHARED_QUEUE_LOCK:
-                    item["status"] = "paused"
-                    item["progress"] = pct
-                    item["status_text"] = f"Paused{stage_info} ({pct}%). Click Resume to continue."
-                continue
-
-            if status == "completed":
-                elapsed = _format_duration_py(time.time() * 1000.0 - item["started_at"])
-                preset_str = f"{item['size']} / {item['steps']} steps{' / reuse' if item['step_reuse'] else ''}"
-                pub = _public_queue_item(item)
-                res_id = f"res_{_RESULTS_SEQ}"
-                video_name = _sanitize_video_name(str(item.get("name", "") or ""), item["id"])
-                job_out = dict(sj)
-                job_out["name"] = video_name
-                job_out["elapsed"] = elapsed
-                job_out["model"] = pub.get("model", "")
-                job_out["negative_prompt"] = pub.get("negative_prompt", "")
-                job_out["steps"] = pub.get("steps", "")
-                job_out["seed"] = pub.get("seed", "")
-                job_out["cfg_scale"] = pub.get("cfg_scale", 1.0)
-                cached_path = ""
-                if sj.get("output_format") == "mp4":
-                    try:
-                        os.makedirs(_results_cache_dir(), exist_ok=True)
-                        cand = _unique_mp4_path(_results_cache_dir(), video_name)
-                        c_url = f"{backend_url.rstrip('/')}/v1/videos/{urllib.parse.quote(job_id, safe='')}/content"
-                        with urllib.request.urlopen(c_url, timeout=60) as cr, open(cand, "wb") as cf:
-                            shutil.copyfileobj(cr, cf)
-                        cached_path = cand
-                        job_out["content_url"] = f"/api/results/{res_id}/content"
-                    except Exception:
-                        pass
-
-                post_target = str(item.get("post_upscale_target", "none") or "none").lower()
-                post_mode = str(item.get("post_upscale_mode", "quality") or "quality").lower()
-                if post_target in ("720p", "1080p", "1440p") and cached_path and os.path.isfile(cached_path):
-                    target_h = {"720p": 720, "1080p": 1080, "1440p": 1440}[post_target]
-                    with _SHARED_QUEUE_LOCK:
-                        item["status_text"] = f"Upscaling output to {post_target} ({post_mode})..."
-                    up_task_id = f"postup_{uuid.uuid4().hex[:12]}"
-                    with _UPSCALE_TASKS_LOCK:
-                        _UPSCALE_TASKS[up_task_id] = {
-                            "id": up_task_id,
-                            "status": "queued",
-                            "progress": 0,
-                            "frame": 0,
-                            "total_frames": 0,
-                            "scale": 2 if target_h <= 1080 else 3,
-                            "mode": post_mode,
-                            "backend": post_mode,
-                            "in_width": 0,
-                            "in_height": 0,
-                            "out_width": 0,
-                            "out_height": 0,
-                            "duration_sec": 0.0,
-                            "output_path": "",
-                            "output_url": "",
-                            "error": "",
-                            "cancelled": False,
-                        }
-                    _run_video_upscale_task(
-                        up_task_id,
-                        cached_path,
-                        2 if target_h <= 1080 else 3,
-                        post_mode,
-                        target_height=target_h,
-                    )
-                    with _UPSCALE_TASKS_LOCK:
-                        up_res = dict(_UPSCALE_TASKS.get(up_task_id) or {})
-                    if up_res.get("status") == "completed" and up_res.get("output_path") and os.path.isfile(up_res["output_path"]):
-                        shutil.copy2(up_res["output_path"], cached_path)
-                        if up_res.get("out_width") and up_res.get("out_height"):
-                            job_out["size"] = f"{up_res['out_width']}x{up_res['out_height']}"
-                        preset_str = f"{preset_str} / {post_target} ({post_mode})"
-                    elif up_res.get("error"):
-                        _log_line(f"Queue {item['id']}: post-gen upscale warning: {up_res['error']}")
-                res_entry = {
-                    "id": res_id,
-                    "name": video_name,
-                    "source_queue_id": item["id"],
-                    "job": job_out,
-                    "prompt": item["prompt"],
-                    "preset": preset_str,
-                    "cached_path": cached_path,
-                    "params": _build_result_params(item),
-                    "files": [],
-                }
-                if item.get("files"):
-                    rf_dir = os.path.join(_results_files_dir(), res_id)
-                    persisted_files: list[list[str]] = []
-                    for idx, file_entry in enumerate(item.get("files") or []):
-                        if not isinstance(file_entry, (list, tuple)) or len(file_entry) < 3:
-                            continue
-                        field, orig_name, src_path = str(file_entry[0]), str(file_entry[1]), str(file_entry[2])
-                        if not src_path or not os.path.isfile(src_path):
-                            continue
-                        try:
-                            os.makedirs(rf_dir, exist_ok=True)
-                            safe_name = os.path.basename(orig_name) or f"{field}.bin"
-                            dest_path = os.path.join(rf_dir, f"{idx}_{safe_name}")
-                            shutil.copy2(src_path, dest_path)
-                            persisted_files.append([field, orig_name, dest_path])
-                        except OSError:
-                            pass
-                    res_entry["files"] = persisted_files
-                with _SHARED_QUEUE_LOCK:
-                    _RESULTS_SEQ += 1
-                    _SHARED_RESULTS.append(res_entry)
-                    _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
-                    _cleanup_queue_item_files(item)
-                    _QUEUE_LAST_MESSAGE = f"Completed ({sj.get('size', item['size'])}, {sj.get('seconds', item['seconds'])}s) in {elapsed}."
-                    _QUEUE_LAST_ERROR = False
-                    _save_persistent_state_locked()
-                _log_line(f"Queue {item['id']}: completed job {job_id} in {elapsed}")
-                return
-
-            if status == "failed":
-                msg = (sj.get("error") or {}).get("message") or "Video generation failed"
-                raise RuntimeError(msg)
-
-            elapsed_ms = max(0.0, time.time() * 1000.0 - float(item.get("started_at") or (time.time() * 1000.0)))
-            elapsed_str = _format_duration_py(elapsed_ms)
-            rem_pct = max(0, 100 - pct)
-            eta_str = (
-                _format_duration_py(elapsed_ms * (100 - pct) / pct)
-                if (pct >= 2 and elapsed_ms >= 500.0)
-                else "--"
-            )
+        has_latents = False
+        latents_dir = ""
+        if sj.get("has_latents") and sj.get("output_format") == "mp4":
             with _SHARED_QUEUE_LOCK:
-                item["status"] = "running"
-                item["progress"] = pct
-                item["status_text"] = (
-                    f"Job {job_id}: in_progress (0% done, 100% rem · elapsed {elapsed_str}) — encoding prompt & loading weights"
-                    if pct == 0 and status == "in_progress"
-                    else f"Job {job_id}: {status} ({pct}% done, {rem_pct}% rem · elapsed {elapsed_str} · eta {eta_str}){stage_info}"
-                )
-            time.sleep(1.2)
+                item["status_text"] = "Caching post-denoise latent state..."
+            has_latents, latents_dir = _cache_backend_result_latents(backend_url, job_id, res_id)
+
+        post_target = str(item.get("post_upscale_target", "none") or "none").lower()
+        post_mode = str(item.get("post_upscale_mode", "quality") or "quality").lower()
+        if post_target in ("720p", "1080p", "1440p") and cached_path and os.path.isfile(cached_path):
+            target_h = {"720p": 720, "1080p": 1080, "1440p": 1440}[post_target]
+            with _SHARED_QUEUE_LOCK:
+                item["status_text"] = f"Upscaling output to {post_target} ({post_mode})..."
+            up_task_id = f"postup_{uuid.uuid4().hex[:12]}"
+            with _UPSCALE_TASKS_LOCK:
+                _UPSCALE_TASKS[up_task_id] = {
+                    "id": up_task_id,
+                    "status": "queued",
+                    "progress": 0,
+                    "frame": 0,
+                    "total_frames": 0,
+                    "scale": 2 if target_h <= 1080 else 3,
+                    "mode": post_mode,
+                    "backend": post_mode,
+                    "in_width": 0,
+                    "in_height": 0,
+                    "out_width": 0,
+                    "out_height": 0,
+                    "duration_sec": 0.0,
+                    "output_path": "",
+                    "output_url": "",
+                    "error": "",
+                    "cancelled": False,
+                }
+            _run_video_upscale_task(
+                up_task_id,
+                cached_path,
+                2 if target_h <= 1080 else 3,
+                post_mode,
+                target_height=target_h,
+            )
+            with _UPSCALE_TASKS_LOCK:
+                up_res = dict(_UPSCALE_TASKS.get(up_task_id) or {})
+            if up_res.get("status") == "completed" and up_res.get("output_path") and os.path.isfile(up_res["output_path"]):
+                shutil.copy2(up_res["output_path"], cached_path)
+                if up_res.get("out_width") and up_res.get("out_height"):
+                    job_out["size"] = f"{up_res['out_width']}x{up_res['out_height']}"
+                preset_str = f"{preset_str} / {post_target} ({post_mode})"
+            elif up_res.get("error"):
+                _log_line(f"Queue {item['id']}: post-gen upscale warning: {up_res['error']}")
+
+        res_entry = {
+            "id": res_id,
+            "name": video_name,
+            "source_queue_id": item["id"],
+            "job": job_out,
+            "prompt": item["prompt"],
+            "preset": preset_str,
+            "cached_path": cached_path,
+            "params": _build_result_params(item),
+            "files": _persist_item_result_files(item, res_id),
+            "has_latents": has_latents,
+            "latents_dir": latents_dir,
+        }
+        with _SHARED_QUEUE_LOCK:
+            _RESULTS_SEQ += 1
+            _SHARED_RESULTS.append(res_entry)
+            _SHARED_QUEUE[:] = [q for q in _SHARED_QUEUE if q["id"] != item["id"]]
+            _cleanup_queue_item_files(item)
+            _QUEUE_LAST_MESSAGE = f"Completed ({sj.get('size', item['size'])}, {sj.get('seconds', item['seconds'])}s) in {elapsed}."
+            _QUEUE_LAST_ERROR = False
+            _save_persistent_state_locked()
+        _log_line(f"Queue {item['id']}: completed job {job_id} in {elapsed}")
     except Exception as exc:
         with _SHARED_QUEUE_LOCK:
             if item.get("cancelled"):
@@ -6975,6 +7909,8 @@ def _queue_worker_loop(backend_url: str, vlm_manager: ManagedVlmServer | None) -
         try:
             if next_item["tab"] == "upscale":
                 _run_upscale_queue_item(next_item, backend_url)
+            elif next_item["tab"] == "face_refine":
+                _run_face_refine_queue_item(next_item, backend_url, vlm_manager)
             else:
                 _run_generation_queue_item(next_item, backend_url, vlm_manager)
         finally:
@@ -8404,6 +9340,8 @@ def make_handler(
             files: list[tuple[str, str, str]] = []
             upscale_file = ""
             upscale_source_name = ""
+            face_refine_video_file = ""
+            face_refine_source_name = ""
             temp_dir = ""
 
             if "multipart/form-data" in content_type.lower():
@@ -8431,6 +9369,9 @@ def make_handler(
                             if name == "upscale_video":
                                 upscale_file = dest
                                 upscale_source_name = safe_fn
+                            elif name == "face_refine_video":
+                                face_refine_video_file = dest
+                                face_refine_source_name = safe_fn
                             else:
                                 files.append((name, safe_fn, dest))
                         else:
@@ -8447,6 +9388,14 @@ def make_handler(
                 if upscale_target not in ("720p", "1080p", "1440p", "2160p"):
                     upscale_target = ""
                 upscale_steps = int(fields.pop("upscale_steps", "0") or 0)
+                face_refine_source_res_id = fields.pop("face_refine_source_res_id", "").strip()
+                face_refine_source_job_id = fields.pop("face_refine_source_job_id", "").strip()
+                face_refine_mode = fields.pop("face_refine_mode", "auto").strip().lower() or "auto"
+                kept_ref_raw = fields.pop("kept_ref_fields", "[]")
+                try:
+                    kept_ref_fields = [str(x) for x in json.loads(kept_ref_raw or "[]")]
+                except Exception:
+                    kept_ref_fields = []
                 chain_last_frame = fields.pop("chain_last_frame", "0") == "1"
                 chain_after_queue_id = fields.pop("chain_after_queue_id", "").strip()
                 post_upscale_target = fields.pop("post_upscale_target", "none").strip().lower() or "none"
@@ -8474,6 +9423,10 @@ def make_handler(
                 if upscale_target not in ("720p", "1080p", "1440p", "2160p"):
                     upscale_target = ""
                 upscale_steps = int(req.get("upscale_steps", 0) or 0)
+                face_refine_source_res_id = str(req.pop("face_refine_source_res_id", "") or "").strip()
+                face_refine_source_job_id = str(req.pop("face_refine_source_job_id", "") or "").strip()
+                face_refine_mode = str(req.pop("face_refine_mode", "auto") or "auto").strip().lower() or "auto"
+                kept_ref_fields = [str(x) for x in (req.pop("kept_ref_fields", []) or [])]
                 chain_last_frame = bool(req.pop("chain_last_frame", False))
                 chain_after_queue_id = str(req.pop("chain_after_queue_id", "") or "").strip()
                 post_upscale_target = str(req.pop("post_upscale_target", "none") or "none").strip().lower()
@@ -8483,6 +9436,56 @@ def make_handler(
                 seconds = str(req.get("seconds", "5") or "5")
                 payload_type = "upscale" if tab == "upscale" else "json"
                 json_payload = req
+
+            if tab == "face_refine":
+                if kept_ref_fields and face_refine_source_res_id:
+                    with _SHARED_QUEUE_LOCK:
+                        src_res = next((r for r in _SHARED_RESULTS if r.get("id") == face_refine_source_res_id), None)
+                        src_files = list((src_res or {}).get("files") or [])
+                        if not face_refine_source_name and src_res:
+                            face_refine_source_name = str(src_res.get("name") or face_refine_source_res_id)
+                    existing_map = {str(e[0]): e for e in src_files if isinstance(e, (list, tuple)) and len(e) >= 3}
+                    copied_refs: list[tuple[str, str, str]] = []
+                    for kf in kept_ref_fields:
+                        entry = existing_map.get(kf)
+                        if not entry:
+                            continue
+                        orig_name, src_path = str(entry[1]), str(entry[2])
+                        if not src_path or not os.path.isfile(src_path):
+                            continue
+                        if not temp_dir:
+                            os.makedirs(_queue_files_dir(), exist_ok=True)
+                            temp_dir = os.path.join(_queue_files_dir(), uuid.uuid4().hex[:12])
+                            os.makedirs(temp_dir, exist_ok=True)
+                        safe_fn = os.path.basename(orig_name) or f"ref_{len(copied_refs)}.img"
+                        dest = os.path.join(temp_dir, f"kept_{len(copied_refs)}_{safe_fn}")
+                        shutil.copy2(src_path, dest)
+                        copied_refs.append((f"reference_{len(copied_refs)}", safe_fn, dest))
+                    # Re-index newly uploaded references after kept ones.
+                    new_refs = [f for f in files if str(f[0]).startswith("reference_") and str(f[0]) != "reference_video_0"]
+                    other_files = [f for f in files if not (str(f[0]).startswith("reference_") and str(f[0]) != "reference_video_0")]
+                    merged_refs = list(copied_refs)
+                    for nf in new_refs:
+                        if len(merged_refs) >= 9:
+                            break
+                        merged_refs.append((f"reference_{len(merged_refs)}", nf[1], nf[2]))
+                    files = other_files + merged_refs
+                elif face_refine_source_res_id and not face_refine_source_name:
+                    with _SHARED_QUEUE_LOCK:
+                        src_res = next((r for r in _SHARED_RESULTS if r.get("id") == face_refine_source_res_id), None)
+                        if src_res:
+                            face_refine_source_name = str(src_res.get("name") or face_refine_source_res_id)
+                has_ref = any(str(f[0]).startswith("reference_") and str(f[0]) != "reference_video_0" for f in files)
+                if not face_refine_video_file and not face_refine_source_res_id and not face_refine_source_job_id:
+                    if temp_dir:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                    self._send_json(400, {"error": "Face Refine requires a source video or completed result."})
+                    return
+                if not has_ref:
+                    if temp_dir:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                    self._send_json(400, {"error": "Face Refine requires at least one reference image."})
+                    return
 
             if not prompt:
                 if temp_dir:
@@ -8510,7 +9513,11 @@ def make_handler(
                         "SeedVR2 3B" if (tab == "upscale" and upscale_mode == "seedvr2-3b") else (
                             "SeedVR2 7B" if (tab == "upscale" and upscale_mode == "seedvr2-7b") else (
                                 "RealESRGAN" if (tab == "upscale" and upscale_mode == "quality") else (
-                                    "ESPCN" if tab == "upscale" else steps
+                                    "ESPCN" if tab == "upscale" else (
+                                        str((json.loads(fields.get("gufo") or "{}") if payload_type == "multipart" else (json_payload.get("gufo") or {})).get("face_refine_steps", 6))
+                                        if tab == "face_refine"
+                                        else steps
+                                    )
                                 )
                             )
                         )
@@ -8528,6 +9535,11 @@ def make_handler(
                     "upscale_source_task_id": str(json_payload.get("upscale_source_task_id", "") or ""),
                     "upscale_file": upscale_file,
                     "upscale_source_name": upscale_source_name,
+                    "face_refine_source_res_id": face_refine_source_res_id,
+                    "face_refine_source_job_id": face_refine_source_job_id,
+                    "face_refine_mode": face_refine_mode if face_refine_mode in ("auto", "latents", "mp4") else "auto",
+                    "face_refine_video_file": face_refine_video_file,
+                    "face_refine_source_name": face_refine_source_name,
                     "payload_type": payload_type,
                     "form_fields": fields,
                     "files": files,

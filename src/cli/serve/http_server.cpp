@@ -744,6 +744,11 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     root_model["created"] = Now();
     root_model["owned_by"] = owner;
     root_model["capability"] = "video";
+    root_model["is_sulphur"] = video_jobs->is_sulphur();
+    root_model["s3_corrector_default"] = video_jobs->s3_corrector_default();
+    root_model["s3_corrector_available"] = video_jobs->s3_corrector_available();
+    root_model["s3_corrector_disabled_by_cli"] =
+        video_jobs->s3_corrector_disabled_by_cli();
     data.push_back(std::move(root_model));
     const std::vector<std::string_view> presets =
         is_ltx25

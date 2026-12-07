@@ -39,6 +39,7 @@ struct VideoParameters {
   float face_refine_denoise{0.45f};
   int face_refine_steps{6};
   int face_refine_size{384};
+  std::optional<bool> s3_corrector;
   std::vector<int> selected_frames;
 };
 
@@ -92,6 +93,7 @@ struct VideoRequest {
   /// Optional ONNX models for `--face-refine` detection and embedding match.
   std::filesystem::path face_detector_model;
   std::filesystem::path face_embedder_model;
+  std::filesystem::path s3_corrector_path;
 };
 
 struct VideoTelemetry {
@@ -165,6 +167,11 @@ struct VideoProvider {
                          const CancellationCheck& is_cancelled,
                          std::string* output_text,
                          std::string* error) = nullptr;
+  bool (*is_sulphur)(std::string_view model_root,
+                     std::string_view source_manifest) = nullptr;
+  std::optional<std::filesystem::path> (*resolve_s3_corrector)(
+      std::string_view model_root, std::string_view source_manifest,
+      std::string_view explicit_path) = nullptr;
 };
 
 void RegisterVideoProvider(VideoProvider provider);

@@ -1157,6 +1157,13 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
                 "DEFAULT_NEGATIVE_PROMPT",
                 "formatResultFileRole",
                 'detailsBtn.textContent = "Details"',
+                'id="tabFaceRefine"',
+                'id="faceRefineSection"',
+                'id="faceRefineDialogModal"',
+                'frBtn.textContent = "Face Refine"',
+                "TeaCache On",
+                'id="teaCache"',
+                'id="editQTeaCache"',
             ):
                 self.assertIn(needle, html)
         finally:
@@ -1165,6 +1172,284 @@ class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):
             ui_srv.server_close()
             backend.shutdown()
             backend.server_close()
+
+    def test_latents_cached_and_face_refine_from_result_and_normal_video(self) -> None:
+        mp4_path = os.path.join(self.tmpdir.name, "fr_src.mp4")
+        _write_test_video_distinct_last_frame(mp4_path)
+        with open(mp4_path, "rb") as f:
+            mp4_bytes = f.read()
+        ref_bytes = b"\x89PNG\r\n\x1a\nFAKE_REF_FACE"
+
+        recorded_calls: list[tuple[str, bytes]] = []
+        expire_backend_latents = {"flag": False}
+
+        class MockFaceRefineBackend(BaseHTTPRequestHandler):
+            job_seq = 0
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/ready":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/v1/videos/") and "/latents/" in self.path:
+                    fname = self.path.rsplit("/latents/", 1)[1]
+                    payload_map = {
+                        "manifest.json": b'{"schema":"gufo.minimax-h3-final-latents.v1","geometry":{"width":512,"height":512,"frames":22,"output_width":512,"output_height":512}}',
+                        "video_final.f32": b"MOCK_VIDEO_LATENT",
+                        "audio_final.f32": b"MOCK_AUDIO_LATENT",
+                    }
+                    if fname in payload_map and not expire_backend_latents["flag"]:
+                        data = payload_map[fname]
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/v1/videos/") and self.path.endswith("/content"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                if self.path.startswith("/v1/videos/"):
+                    jid = self.path[len("/v1/videos/"):]
+                    has_lat = (not expire_backend_latents["flag"]) and jid == "job_fr_1"
+                    payload = json.dumps({
+                        "id": jid,
+                        "status": "completed",
+                        "progress": 100,
+                        "output_format": "mp4",
+                        "size": "512x512",
+                        "seconds": "5",
+                        "has_latents": has_lat,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                recorded_calls.append((self.path, raw))
+                MockFaceRefineBackend.job_seq += 1
+                jid = f"job_fr_{MockFaceRefineBackend.job_seq}"
+                out = json.dumps({"id": jid, "status": "queued"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), MockFaceRefineBackend)
+        bport = backend.server_address[1]
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        backend_url = f"http://127.0.0.1:{bport}"
+
+        handler_cls = self.webui.make_handler(backend_url, "minimax-h3", save_dir=self.tmpdir.name)
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        uport = ui_srv.server_address[1]
+        threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.webui._queue_worker_loop,
+            args=(backend_url, None),
+            daemon=True,
+        ).start()
+
+        try:
+            # 1) Create normal video with a reference image; WebUI auto-enables save_latents and caches latents.
+            ctype, body = self._encode_multipart(
+                {
+                    "tab": "gen",
+                    "name": "hero_shot",
+                    "model": "minimax-h3",
+                    "prompt": "Portrait shot",
+                    "size": "512x512",
+                    "seconds": "5",
+                    "steps": "20",
+                    "gufo": json.dumps({"preset": "exact", "steps": 20}),
+                },
+                [("reference_0", "hero.png", ref_bytes)],
+            )
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{uport}/api/queue",
+                    data=body,
+                    headers={"Content-Type": ctype},
+                    method="POST",
+                )
+            ).close()
+            urllib.request.urlopen(
+                urllib.request.Request(f"http://127.0.0.1:{uport}/api/queue/start", data=b"", method="POST")
+            ).close()
+
+            deadline = time.time() + 15.0
+            snap = {}
+            while time.time() < deadline:
+                with urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/queue") as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                if len(snap.get("results") or []) == 1 and not snap.get("queue"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(len(snap["results"]), 1)
+            res1 = snap["results"][0]
+            self.assertTrue(res1["has_latents"])
+            self.assertEqual(recorded_calls[0][0], "/v1/videos")
+            self.assertIn(b'"save_latents": true', recorded_calls[0][1])
+
+            # 2) Simulate server TTL expiration of job_fr_1, then queue Face Refine from res_1;
+            # WebUI should upload its locally cached latents to /v1/videos/face-refine.
+            expire_backend_latents["flag"] = True
+            ctype_fr1, body_fr1 = self._encode_multipart(
+                {
+                    "tab": "face_refine",
+                    "name": "hero_shot_refined",
+                    "prompt": "[Face Refine 512] Portrait shot",
+                    "model": "minimax-h3",
+                    "size": "512x512",
+                    "seconds": "5",
+                    "face_refine_source_res_id": res1["id"],
+                    "face_refine_source_job_id": "job_fr_1",
+                    "face_refine_mode": "latents",
+                    "kept_ref_fields": json.dumps(["reference_0"]),
+                    "gufo": json.dumps({
+                        "face_refine": True,
+                        "face_refine_size": 512,
+                        "face_refine_denoise": 0.35,
+                        "face_refine_steps": 8,
+                        "seed": 99,
+                    }),
+                },
+                [],
+            )
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{uport}/api/queue",
+                    data=body_fr1,
+                    headers={"Content-Type": ctype_fr1},
+                    method="POST",
+                )
+            ).close()
+
+            # 3) Also queue normal-video Face Refine from the standalone Face Refine tab.
+            ctype_fr2, body_fr2 = self._encode_multipart(
+                {
+                    "tab": "face_refine",
+                    "name": "normal_clip_refined",
+                    "prompt": "[Face Refine 384] clip.mp4",
+                    "model": "minimax-h3",
+                    "size": "clip.mp4",
+                    "seconds": "-",
+                    "face_refine_mode": "mp4",
+                    "gufo": json.dumps({
+                        "face_refine": True,
+                        "face_refine_size": 384,
+                        "face_refine_denoise": 0.45,
+                        "face_refine_steps": 6,
+                        "seed": 42,
+                    }),
+                },
+                [
+                    ("face_refine_video", "clip.mp4", mp4_bytes),
+                    ("reference_0", "hero.png", ref_bytes),
+                ],
+            )
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{uport}/api/queue",
+                    data=body_fr2,
+                    headers={"Content-Type": ctype_fr2},
+                    method="POST",
+                )
+            ).close()
+
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                with urllib.request.urlopen(f"http://127.0.0.1:{uport}/api/queue") as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                if len(snap.get("results") or []) == 3 and not snap.get("queue"):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(len(snap["results"]), 3, f"Expected 3 results, got: {snap}")
+            self.assertEqual(recorded_calls[1][0], "/v1/videos/face-refine")
+            self.assertIn(b'name="latent_video"', recorded_calls[1][1])
+            self.assertIn(b"MOCK_VIDEO_LATENT", recorded_calls[1][1])
+            self.assertTrue(snap["results"][1]["params"]["face_refine_used_latents"])
+
+            self.assertEqual(recorded_calls[2][0], "/v1/videos/face-refine")
+            self.assertIn(b'name="input_video"', recorded_calls[2][1])
+            self.assertFalse(snap["results"][2]["params"]["face_refine_used_latents"])
+
+            # 4) Deleting res_1 cleans up its cached latents directory too.
+            lat_dir = os.path.join(self.webui._results_latents_dir(), res1["id"])
+            self.assertTrue(os.path.isdir(lat_dir))
+            urllib.request.urlopen(
+                urllib.request.Request(f"http://127.0.0.1:{uport}/api/results/{res1['id']}", method="DELETE")
+            ).close()
+            self.assertFalse(os.path.exists(lat_dir))
+        finally:
+            self.webui._stop_queue()
+            ui_srv.shutdown()
+            ui_srv.server_close()
+            backend.shutdown()
+            backend.server_close()
+
+    def test_s3_corrector_toggle_and_state_roundtrip(self) -> None:
+        html = self.webui.HTML_PAGE
+        self.assertIn('id="s3Corrector"', html)
+        self.assertIn('id="editQS3Corrector"', html)
+        self.assertIn("loadVideoModelCapabilities", html)
+
+        defaults = {
+            "prompt": "Test prompt",
+            "size": "1024x576",
+            "seconds": "5",
+            "steps": 35,
+            "model": "minimax-h3",
+            "step_reuse": False,
+        }
+        ok, err, norm = self.webui._normalize_gen_params(
+            {"s3_corrector": True}, {"preset": "exact"}, defaults
+        )
+        self.assertTrue(ok, err)
+        self.assertTrue(norm["gufo"]["s3_corrector"])
+
+        item = {
+            "id": "q_99",
+            "tab": "gen",
+            "prompt": "Test prompt",
+            "size": "1024x576",
+            "seconds": "5",
+            "steps": "35",
+            "step_reuse": False,
+            "payload_type": "json",
+            "json_payload": {"model": "minimax-h3", "prompt": "Test prompt"},
+            "status": "queued",
+        }
+        self.webui._apply_gen_params_to_item(item, norm)
+        pub = self.webui._public_queue_item(item)
+        self.assertIs(pub["s3_corrector"], True)
+        res_params = self.webui._build_result_params(item)
+        self.assertIs(res_params["s3_corrector"], True)
+        self.assertNotIn("s3_corrector", res_params.get("extra_gufo") or {})
+
+        ok2, err2, norm2 = self.webui._normalize_gen_params(
+            {"s3_corrector": False}, norm["gufo"], defaults
+        )
+        self.assertTrue(ok2, err2)
+        self.assertIs(norm2["gufo"]["s3_corrector"], False)
 
 
 if __name__ == "__main__":

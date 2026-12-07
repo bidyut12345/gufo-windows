@@ -97,6 +97,19 @@ public:
                            std::ios::binary);
       output << "P6\n1 1\n255\nabc";
     }
+    if (!request.latents_directory.empty()) {
+      std::filesystem::create_directories(request.latents_directory,
+                                          filesystem_error);
+      std::ofstream(request.latents_directory / "manifest.json",
+                    std::ios::binary)
+          << R"({"schema":"gufo.minimax-h3-final-latents.v1","geometry":{"width":512,"height":512,"frames":22,"output_width":512,"output_height":512}})";
+      std::ofstream(request.latents_directory / "video_final.f32",
+                    std::ios::binary)
+          << "fake-video-latent";
+      std::ofstream(request.latents_directory / "audio_final.f32",
+                    std::ios::binary)
+          << "fake-audio-latent";
+    }
     return !filesystem_error;
   }
 
@@ -633,9 +646,12 @@ void TestDurations(const std::filesystem::path& root) {
   int calls = 0;
   for (const auto size : {"512x512", "1344x768"}) {
     for (const auto& [seconds, frames] :
-         std::vector<std::pair<std::string, int>>{
-             {"5", 124}, {"8", 192}, {"10", 243}, {"14.375", 345},
-             {"30", 736}, {"60", 1450}}) {
+         std::vector<std::pair<std::string, int>>{{"5", 124},
+                                                  {"8", 192},
+                                                  {"10", 243},
+                                                  {"14.375", 345},
+                                                  {"30", 736},
+                                                  {"60", 1450}}) {
       const auto response =
           Send(service, "POST", "/v1/videos",
                "{\"model\":\"minimax-h3\",\"prompt\":\"x\",\"size\":\"" +
@@ -735,6 +751,165 @@ void TestQueueSaturation(const std::filesystem::path& root) {
   runner.Release();
 }
 
+std::string MultipartWithFiles(
+    std::string_view boundary,
+    const std::vector<std::pair<std::string, std::string>>& fields,
+    const std::vector<std::tuple<std::string, std::string, std::string>>&
+        files) {
+  std::string body;
+  for (const auto& [name, value] : fields) {
+    body += "--";
+    body += boundary;
+    body += "\r\nContent-Disposition: form-data; name=\"";
+    body += name;
+    body += "\"\r\n\r\n";
+    body += value;
+    body += "\r\n";
+  }
+  for (const auto& [name, filename, content] : files) {
+    body += "--";
+    body += boundary;
+    body += "\r\nContent-Disposition: form-data; name=\"";
+    body += name;
+    body += "\"; filename=\"";
+    body += filename;
+    body += "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    body += content;
+    body += "\r\n";
+  }
+  body += "--";
+  body += boundary;
+  body += "--\r\n";
+  return body;
+}
+
+void TestLatentsAndFaceRefineEndpoint(const std::filesystem::path& root) {
+  FakeRunner runner;
+  VideoJobService service(Options(root, &runner));
+  Check(service.ready(), service.initialization_error());
+  const std::vector<std::uint8_t> png =
+      HexToBytes(std::string_view(kTestPngHex, sizeof(kTestPngHex) - 1));
+  const std::string ref_b64 = "data:image/png;base64," + Base64Encode(png);
+
+  // 1) Generate MP4 with save_latents=true and a reference image.
+  const std::string gen_body =
+      R"({"model":"minimax-h3","prompt":"portrait video","size":"512x512","seconds":"1","gufo":{"save_latents":true},"references":[")" +
+      ref_b64 + R"("]})";
+  const HttpResponse gen_resp =
+      Send(service, "POST", "/v1/videos", gen_body, {}, "application/json");
+  Check(gen_resp.status == 202, "save_latents generation job is accepted");
+  const std::string gen_id = CreatedId(gen_resp);
+  runner.WaitForCalls(1);
+  Check(!runner.latest().latents_directory.empty(),
+        "save_latents populates latents_directory on runner request");
+  WaitCompleted(service, gen_id);
+
+  const HttpResponse lookup = Send(service, "GET", "/v1/videos/" + gen_id);
+  Check(lookup.status == 200 &&
+            lookup.body.find("\"has_latents\":true") != std::string::npos,
+        "completed job exposes has_latents=true");
+
+  const HttpResponse m_resp =
+      Send(service, "GET", "/v1/videos/" + gen_id + "/latents/manifest.json");
+  const HttpResponse v_resp =
+      Send(service, "GET", "/v1/videos/" + gen_id + "/latents/video_final.f32");
+  const HttpResponse a_resp =
+      Send(service, "GET", "/v1/videos/" + gen_id + "/latents/audio_final.f32");
+  const HttpResponse bad_lat =
+      Send(service, "GET", "/v1/videos/" + gen_id + "/latents/other.bin");
+  Check(m_resp.status == 200 && v_resp.status == 200 && a_resp.status == 200 &&
+            v_resp.body == "fake-video-latent" && bad_lat.status == 404,
+        "saved latent files are served and unknown names return 404");
+
+  // 2) Refine from source_job_id (server-side saved latents + inherited ref).
+  const std::string refine_src_body =
+      R"({"model":"minimax-h3","source_job_id":")" + gen_id +
+      R"(","gufo":{"face_refine_size":512,"face_refine_steps":8,"face_refine_denoise":0.35,"seed":123}})";
+  const HttpResponse refine_src =
+      Send(service, "POST", "/v1/videos/face-refine", refine_src_body, {},
+           "application/json");
+  Check(refine_src.status == 202, "face-refine from source_job_id is accepted");
+  runner.WaitForCalls(2);
+  {
+    const VideoRequest req = runner.latest();
+    Check(!req.decode_latents_directory.empty() &&
+              req.input_video_path.empty() && req.parameters.face_refine &&
+              req.parameters.face_refine_size == 512 &&
+              req.parameters.face_refine_steps == 8 &&
+              req.reference_images.size() == 1U,
+          "source_job_id face-refine populates decode_latents_directory and "
+          "inherits reference");
+  }
+  WaitCompleted(service, CreatedId(refine_src));
+
+  // 3) Refine from uploaded latent files (after server TTL/restart).
+  const std::string png_str(reinterpret_cast<const char*>(png.data()),
+                            png.size());
+  const std::string up_lat_body = MultipartWithFiles(
+      "fr-latents-boundary",
+      {{"model", "minimax-h3"},
+       {"gufo", R"({"face_refine_size":384,"face_refine_steps":6})"}},
+      {{"latent_manifest", "manifest.json", m_resp.body},
+       {"latent_video", "video_final.f32", "fake-video-latent"},
+       {"latent_audio", "audio_final.f32", "fake-audio-latent"},
+       {"reference_0", "ref.png", png_str}});
+  const HttpResponse refine_up_lat =
+      Send(service, "POST", "/v1/videos/face-refine", up_lat_body, {},
+           "multipart/form-data; boundary=fr-latents-boundary");
+  Check(refine_up_lat.status == 202,
+        "face-refine from uploaded latents is accepted");
+  runner.WaitForCalls(3);
+  Check(!runner.latest().decode_latents_directory.empty() &&
+            std::filesystem::exists(runner.latest().decode_latents_directory /
+                                    "video_final.f32"),
+        "uploaded latent files are staged for decode_latents_directory");
+  WaitCompleted(service, CreatedId(refine_up_lat));
+
+  // 4) Refine normal uploaded MP4 video via input_video.
+  const std::string up_mp4_body = MultipartWithFiles(
+      "fr-mp4-boundary",
+      {{"model", "minimax-h3"},
+       {"gufo", R"({"face_refine_size":384,"face_refine_steps":6})"}},
+      {{"input_video", "clip.mp4", "FAKE_MP4_BYTES"},
+       {"reference_0", "ref.png", png_str}});
+  const HttpResponse refine_mp4 =
+      Send(service, "POST", "/v1/videos/face-refine", up_mp4_body, {},
+           "multipart/form-data; boundary=fr-mp4-boundary");
+  Check(refine_mp4.status == 202, "face-refine from input_video is accepted");
+  runner.WaitForCalls(4);
+  Check(!runner.latest().input_video_path.empty() &&
+            runner.latest().decode_latents_directory.empty() &&
+            runner.latest().parameters.face_refine,
+        "input_video face-refine stages input_video_path");
+  WaitCompleted(service, CreatedId(refine_mp4));
+
+  // 5) Missing reference image with input_video is rejected.
+  const std::string bad_mp4_body =
+      MultipartWithFiles("fr-bad-boundary", {{"model", "minimax-h3"}},
+                         {{"input_video", "clip.mp4", "FAKE_MP4_BYTES"}});
+  const HttpResponse bad_mp4 =
+      Send(service, "POST", "/v1/videos/face-refine", bad_mp4_body, {},
+           "multipart/form-data; boundary=fr-bad-boundary");
+  Check(bad_mp4.status == 400,
+        "input_video face-refine without reference image is rejected");
+
+  const HttpResponse s3_override = Send(
+      service, "POST", "/v1/videos",
+      R"({"prompt":"S3 override","model":"minimax-h3","size":"512x512","seconds":"5","gufo":{"s3_corrector":false}})");
+  Check(s3_override.status == 202,
+        "POST /v1/videos accepts boolean gufo.s3_corrector");
+  runner.WaitForCalls(5);
+  Check(runner.latest().parameters.s3_corrector == false,
+        "gufo.s3_corrector override reaches VideoRequest");
+  WaitCompleted(service, CreatedId(s3_override));
+
+  const HttpResponse bad_s3 = Send(
+      service, "POST", "/v1/videos",
+      R"({"prompt":"Bad S3","model":"minimax-h3","size":"512x512","seconds":"5","gufo":{"s3_corrector":"yes"}})");
+  Check(bad_s3.status == 400,
+        "non-boolean gufo.s3_corrector returns 400");
+}
+
 }  // namespace
 
 void minimax_h3_register(gufo::ext::Registry&);
@@ -754,6 +929,7 @@ int main() {
   TestDurations(base / "durations");
   TestLongPrompts(base / "long-prompts");
   TestQueueSaturation(base / "queue");
+  TestLatentsAndFaceRefineEndpoint(base / "face-refine");
   std::filesystem::remove_all(base, ignored);
   std::cout << "Video API contract tests passed.\n";
   return 0;

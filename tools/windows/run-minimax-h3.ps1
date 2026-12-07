@@ -20,6 +20,8 @@ param(
   [string]$VlmModel = "",
   [string]$VlmMmproj = "",
   [switch]$AutoVlm,
+  [switch]$NoS3Corrector,
+  [string]$S3Corrector = "",
   [switch]$NoWebUi,
   [switch]$NoBrowser
 )
@@ -115,6 +117,12 @@ $gufoArgs = @(
   "--root", $JobsRoot,
   "--ttl", "$Ttl"
 )
+if ($NoS3Corrector) {
+  $gufoArgs += "--no-s3-corrector"
+}
+if ($S3Corrector) {
+  $gufoArgs += @("--s3-corrector", $S3Corrector)
+}
 $loraSearchRoots = @(
   (Join-Path (Split-Path $JobsRoot -Parent) "loras"),
   (Join-Path (Split-Path $ModelDir -Parent) "loras"),

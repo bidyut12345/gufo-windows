@@ -18,6 +18,7 @@ import http.client
 import io
 import json
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -443,6 +444,70 @@ textarea {
   font-size: 11px;
   color: var(--muted);
 }
+.result-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.param-chip {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.param-chip.lora {
+  color: var(--accent);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+.result-neg {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.result-refs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.result-ref-thumb {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  cursor: zoom-in;
+  flex: 0 0 auto;
+}
+.result-ref-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.result-ref-thumb span {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(0,0,0,.75);
+  color: #fff;
+}
 .result-actions {
   display: flex;
   flex-wrap: wrap;
@@ -482,14 +547,67 @@ textarea {
   font-size: 11px;
   margin-top: 3px;
 }
+.lightbox-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 6px 12px;
+  font-size: 12px;
+}
+.lightbox-kv {
+  min-width: 0;
+}
+.lightbox-kv-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  color: var(--muted);
+}
+.lightbox-kv-val {
+  color: var(--fg);
+  word-break: break-word;
+}
+.lightbox-refs {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lightbox-ref-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 11px;
+  max-width: 220px;
+}
+.lightbox-ref-item img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 5px;
+  cursor: zoom-in;
+}
+.lightbox-ref-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 dialog {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--panel);
   color: var(--fg);
-  padding: 10px;
+  padding: 12px;
   max-width: 92vw;
   max-height: 92vh;
+  overflow-y: auto;
 }
 dialog::backdrop { background: rgba(0,0,0,.78); }
 dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8px; }
@@ -613,6 +731,14 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
       <div id="genInitSection">
         <label for="initFile">Optional Start Image (img2img)</label>
         <input id="initFile" type="file" accept="image/png,image/jpeg">
+        <div class="upscale-preview" id="initPreviewWrap" style="display:none;">
+          <img id="initPreviewImg" alt="Start image preview">
+          <div style="flex:1; min-width:0;">
+            <div id="initSourceName" style="font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+            <div id="initSourceMeta" class="hint"></div>
+          </div>
+          <button class="btn secondary" id="clearInitBtn" type="button" style="padding:5px 10px; font-size:12px;">Clear</button>
+        </div>
       </div>
 
       <div id="promptFieldsWrap">
@@ -709,6 +835,7 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
         <div id="loraSection" style="display:none; margin-top:12px;">
           <label>LoRA Adapters</label>
           <div id="loraList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div class="hint" id="loraSavedNote" style="display:none; margin-top:6px;"></div>
         </div>
       </div>
 
@@ -784,8 +911,13 @@ dialog img { max-width: 88vw; max-height: 82vh; display: block; border-radius: 8
       <div id="lightboxPrompt" style="font-weight:600; word-break:break-word;"></div>
       <div id="lightboxMeta" class="lightbox-meta"></div>
     </div>
-    <button class="btn secondary small" id="lightboxCloseBtn" type="button">Close</button>
+    <div style="display:flex; gap:6px; flex-shrink:0;">
+      <button class="btn small" id="lightboxReuseBtn" type="button" style="display:none;">Reuse Parameters</button>
+      <button class="btn secondary small" id="lightboxCloseBtn" type="button">Close</button>
+    </div>
   </div>
+  <div id="lightboxDetails" class="lightbox-details" style="display:none;"></div>
+  <div id="lightboxRefs" class="lightbox-refs" style="display:none;"></div>
 </dialog>
 
 <dialog id="upscaleDialog">
@@ -825,11 +957,14 @@ const $ = (id) => document.getElementById(id);
 
 let mode = "generate";
 let editFiles = [];
+let initFileObj = null;
+let initPreviewUrl = null;
 let upscaleFile = null;
 let upscaleSrcDims = { w: 0, h: 0 };
 let upscalePreviewUrl = null;
 let upscalerCaps = null;
 let upscaleDialogCtx = null;
+let activeLightboxRes = null;
 let submitting = false;
 
 let queueState = {
@@ -1020,6 +1155,53 @@ upDz.ondrop = (e) => {
   if (e.dataTransfer.files && e.dataTransfer.files[0]) setUpscaleFile(e.dataTransfer.files[0]);
 };
 $("clearUpscaleBtn").onclick = clearUpscaleFile;
+
+function setInitFile(file, syncInput = true) {
+  if (!file || !file.type.startsWith("image/")) return;
+  initFileObj = file;
+  if (syncInput) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      $("initFile").files = dt.files;
+    } catch {}
+  }
+  if (initPreviewUrl) {
+    URL.revokeObjectURL(initPreviewUrl);
+    initPreviewUrl = null;
+  }
+  const objUrl = URL.createObjectURL(file);
+  initPreviewUrl = objUrl;
+  $("initPreviewImg").src = objUrl;
+  $("initSourceName").textContent = file.name || "init.png";
+  $("initSourceMeta").textContent = "Reading dimensions...";
+  $("initPreviewWrap").style.display = "flex";
+  const probe = new Image();
+  probe.onload = () => {
+    $("initSourceMeta").textContent = `${probe.naturalWidth || 0}x${probe.naturalHeight || 0} px`;
+  };
+  probe.src = objUrl;
+}
+
+function clearInitFile() {
+  initFileObj = null;
+  $("initFile").value = "";
+  if (initPreviewUrl) {
+    URL.revokeObjectURL(initPreviewUrl);
+    initPreviewUrl = null;
+  }
+  $("initPreviewImg").removeAttribute("src");
+  $("initPreviewWrap").style.display = "none";
+}
+
+$("initFile").onchange = (e) => {
+  if (e.target.files && e.target.files[0]) {
+    setInitFile(e.target.files[0], false);
+  } else {
+    clearInitFile();
+  }
+};
+$("clearInitBtn").onclick = clearInitFile;
 
 function parseTargetChoice(targetVal) {
   if (targetVal === "2k") return { scale: 2, targetLongEdge: 2048, label: "2K" };
@@ -1228,6 +1410,73 @@ function syncDefaultSteps(modelId) {
 syncDefaultSteps($("modelName").value);
 
 let lorasLoaded = false;
+let pendingLoraSelection = null;
+
+function applyLoraSelection(loras) {
+  const noteEl = $("loraSavedNote");
+  if (!Array.isArray(loras)) {
+    pendingLoraSelection = null;
+    if (noteEl) {
+      noteEl.style.display = "none";
+      noteEl.textContent = "";
+    }
+    return [];
+  }
+  if (!lorasLoaded) {
+    pendingLoraSelection = loras.map((l) => ({
+      name: String(l.name || ""),
+      scale: Number.isFinite(Number(l.scale)) ? Number(l.scale) : 0.8,
+    }));
+    if (noteEl) {
+      if (loras.length > 0) {
+        $("loraSection").style.display = "block";
+        noteEl.style.display = "block";
+        noteEl.style.color = "var(--muted)";
+        noteEl.textContent = `Saved LoRAs: ${loras.map((l) => `${l.name} (${l.scale})`).join(", ")}`;
+      } else {
+        noteEl.style.display = "none";
+        noteEl.textContent = "";
+      }
+    }
+    loadLoras();
+    return [];
+  }
+
+  pendingLoraSelection = null;
+  const byName = new Map();
+  for (const item of loras) {
+    if (!item || !item.name) continue;
+    const scVal = Number(item.scale);
+    byName.set(String(item.name), Number.isFinite(scVal) ? scVal : 0.8);
+  }
+  const matched = new Set();
+  for (const row of $("loraList").children) {
+    const cb = row.querySelector("input[type=checkbox]");
+    const sc = row.querySelector("input[type=number]");
+    if (!cb || !sc) continue;
+    const name = cb.dataset.loraName;
+    if (byName.has(name)) {
+      cb.checked = true;
+      sc.value = String(byName.get(name));
+      matched.add(name);
+    } else {
+      cb.checked = false;
+    }
+  }
+  const missing = loras.filter((l) => l && l.name && !matched.has(String(l.name)));
+  if (noteEl) {
+    if (missing.length > 0) {
+      $("loraSection").style.display = "block";
+      noteEl.style.display = "block";
+      noteEl.style.color = "var(--warn)";
+      noteEl.textContent = `Saved LoRA not loaded on server: ${missing.map((l) => `${l.name} (${l.scale})`).join(", ")}`;
+    } else {
+      noteEl.style.display = "none";
+      noteEl.textContent = "";
+    }
+  }
+  return missing;
+}
 
 async function loadLoras() {
   if (lorasLoaded) return;
@@ -1239,7 +1488,11 @@ async function loadLoras() {
     const wrap = $("loraList");
     wrap.innerHTML = "";
     if (!Array.isArray(list) || list.length === 0) {
-      $("loraSection").style.display = "none";
+      if (pendingLoraSelection && pendingLoraSelection.length > 0) {
+        applyLoraSelection(pendingLoraSelection);
+      } else {
+        $("loraSection").style.display = "none";
+      }
       return;
     }
     $("loraSection").style.display = "block";
@@ -1254,6 +1507,7 @@ async function loadLoras() {
       cb.dataset.loraName = name;
       const hasDefault = item.default_scale !== null && item.default_scale !== undefined;
       cb.checked = hasDefault;
+      cb.onchange = () => { pendingLoraSelection = null; };
       const lbl = document.createElement("span");
       lbl.textContent = name;
       lbl.style.cssText = "flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;";
@@ -1265,16 +1519,24 @@ async function loadLoras() {
       sc.value = hasDefault ? String(item.default_scale) : "0.8";
       sc.style.width = "72px";
       sc.title = "LoRA scale";
+      sc.oninput = () => { pendingLoraSelection = null; };
       row.append(cb, lbl, sc);
       wrap.appendChild(row);
+    }
+    if (pendingLoraSelection !== null) {
+      applyLoraSelection(pendingLoraSelection);
     }
   } catch {}
 }
 
 function selectedLoras() {
-  if (!lorasLoaded) return null;
+  if (!lorasLoaded) {
+    return Array.isArray(pendingLoraSelection) ? pendingLoraSelection : null;
+  }
   const rows = $("loraList").children;
-  if (!rows.length) return null;
+  if (!rows.length) {
+    return Array.isArray(pendingLoraSelection) ? pendingLoraSelection : null;
+  }
   const out = [];
   for (const row of rows) {
     const cb = row.querySelector("input[type=checkbox]");
@@ -1348,42 +1610,236 @@ async function fetchResultAsFile(imageUrl, filename) {
   return new File([blob], filename || "gufo-image.png", { type: blob.type || "image/png" });
 }
 
-function reuseResultSettings(res) {
+function formatInputKindLabel(kind, idx) {
+  if (kind === "init") return "Start";
+  if (kind === "source") return "Src";
+  return `#${idx + 1}`;
+}
+
+function openLightbox(res, customPreview = null) {
+  const detailsEl = $("lightboxDetails");
+  const refsEl = $("lightboxRefs");
+  const reuseBtn = $("lightboxReuseBtn");
+  detailsEl.innerHTML = "";
+  refsEl.innerHTML = "";
+
+  if (customPreview) {
+    activeLightboxRes = null;
+    $("lightboxImg").src = customPreview.url;
+    $("lightboxPrompt").textContent = customPreview.title || "Reference Image";
+    $("lightboxMeta").textContent = customPreview.meta || "";
+    detailsEl.style.display = "none";
+    refsEl.style.display = "none";
+    reuseBtn.style.display = "none";
+    $("lightbox").showModal();
+    return;
+  }
+
+  activeLightboxRes = res;
+  $("lightboxImg").src = res.image_url;
+  $("lightboxPrompt").textContent = res.prompt || "";
+  $("lightboxMeta").textContent = res.meta || "";
+  reuseBtn.style.display = "inline-block";
+
+  const addDetail = (label, val) => {
+    if (val === null || val === undefined || val === "") return;
+    const item = document.createElement("div");
+    item.className = "lightbox-kv";
+    const k = document.createElement("div");
+    k.className = "lightbox-kv-label";
+    k.textContent = label;
+    const v = document.createElement("div");
+    v.className = "lightbox-kv-val";
+    v.textContent = String(val);
+    item.append(k, v);
+    detailsEl.appendChild(item);
+  };
+
+  addDetail("Mode", res.mode);
+  addDetail("Model", res.model);
+  if (res.negative_prompt) addDetail("Negative Prompt", res.negative_prompt);
+  if (res.size) addDetail("Output Size", res.size);
+  if (res.requested_size && res.requested_size !== res.size) {
+    addDetail("Requested Size", res.requested_size);
+  }
+  if (res.steps !== null && res.steps !== undefined) addDetail("Steps", res.steps);
+  if (res.mode !== "upscale") {
+    addDetail("Guidance", res.guidance_scale !== null && res.guidance_scale !== undefined ? res.guidance_scale : 1);
+    addDetail("Strength", res.strength !== null && res.strength !== undefined ? res.strength : 1);
+    if (res.count && res.count > 1) addDetail("Count (n)", res.count);
+    addDetail("Background", res.background || "auto");
+  }
+  addDetail("Seed", res.seed !== null && res.seed !== undefined ? res.seed : "Random");
+  if (res.upscale_mode) addDetail("Upscaler", res.upscale_mode);
+  if (res.upscale_target) addDetail("Upscale Target", res.upscale_target);
+  if (res.post_upscale_scale && res.post_upscale_scale !== "none") {
+    addDetail("Post-Gen Upscale", `${res.post_upscale_scale}x (${res.post_upscale_mode || "quality"})`);
+  }
+  if (Array.isArray(res.loras) && res.loras.length > 0) {
+    addDetail("LoRAs", res.loras.map((l) => `${l.name} (${l.scale})`).join(", "));
+  } else if (Array.isArray(res.loras) && res.mode !== "upscale") {
+    addDetail("LoRAs", "None");
+  }
+  if (res.elapsed_sec > 0) addDetail("Time", formatDuration(res.elapsed_sec));
+
+  detailsEl.style.display = detailsEl.children.length > 0 ? "grid" : "none";
+
+  const inputs = Array.isArray(res.input_files) ? res.input_files : [];
+  if (inputs.length > 0) {
+    inputs.forEach((inp, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "lightbox-ref-item";
+      const thumb = document.createElement("img");
+      thumb.src = inp.url;
+      thumb.alt = inp.name || `input ${idx + 1}`;
+      thumb.title = "Click to preview full image";
+      thumb.onclick = () => openLightbox(res, {
+        url: inp.url,
+        title: inp.name || `Input ${idx + 1}`,
+        meta: `${formatInputKindLabel(inp.kind, idx)} image for "${res.prompt || res.id}"`,
+      });
+      const lbl = document.createElement("span");
+      lbl.textContent = `${formatInputKindLabel(inp.kind, idx)}: ${inp.name || "image.png"}`;
+      lbl.title = lbl.textContent;
+      chip.append(thumb, lbl);
+      refsEl.appendChild(chip);
+    });
+    refsEl.style.display = "flex";
+  } else {
+    refsEl.style.display = "none";
+  }
+
+  $("lightbox").showModal();
+}
+
+async function reuseResultSettings(res) {
   if (!res) return;
-  if (res.prompt) $("prompt").value = res.prompt;
-  if (res.model && res.mode !== "upscale") {
-    $("modelName").value = res.model;
-    $("modelName").dataset.touched = "1";
-  }
-  if (res.steps !== null && res.steps !== undefined) {
-    $("steps").value = String(res.steps);
-    $("steps").dataset.touched = "1";
-  }
-  if (res.guidance_scale !== null && res.guidance_scale !== undefined) {
-    $("guidance").value = String(res.guidance_scale);
-  }
-  if (res.seed !== null && res.seed !== undefined) {
-    $("seed").value = String(res.seed);
-  }
-  if (res.size) {
-    const presetSel = $("sizePreset");
-    const hasOpt = Array.from(presetSel.options).some((o) => o.value === res.size);
-    if (hasOpt) {
-      presetSel.value = res.size;
-      $("customSizeWrap").style.display = "none";
-    } else {
-      presetSel.value = "custom";
-      $("customSize").value = res.size;
-      $("customSizeWrap").style.display = "block";
-    }
-    presetSel.dataset.touched = "1";
-  }
-  if (res.mode === "generate" || res.mode === "edit") {
-    setMode(res.mode);
-  }
   $("statusBar").className = "status-bar";
-  $("statusBar").textContent = "Loaded parameters from history.";
+  $("statusBar").textContent = "Loading parameters from history...";
+
+  let targetMode = "generate";
+  if (res.mode === "edit") {
+    targetMode = "edit";
+  } else if (res.mode === "upscale" || res.mode === "diffusion") {
+    targetMode = "upscale";
+    const upVal = res.mode === "diffusion" ? "diffusion" : (res.upscale_mode || "");
+    if (upVal && Array.from($("upscaleMode").options).some((o) => o.value === upVal)) {
+      $("upscaleMode").value = upVal;
+      $("upscaleMode").dataset.touched = "1";
+    }
+    if (res.upscale_target && Array.from($("upscaleTarget").options).some((o) => o.value === res.upscale_target)) {
+      $("upscaleTarget").value = res.upscale_target;
+    }
+  }
+
+  setMode(targetMode);
+
+  if (res.mode !== "upscale") {
+    $("prompt").value = res.prompt || "";
+    $("negativePrompt").value = res.negative_prompt || "";
+    if (res.model) {
+      $("modelName").value = res.model;
+      $("modelName").dataset.touched = "1";
+    }
+    const targetSize = res.requested_size || res.size || "";
+    if (targetSize) {
+      const presetSel = $("sizePreset");
+      const hasOpt = Array.from(presetSel.options).some((o) => o.value === targetSize);
+      if (hasOpt) {
+        presetSel.value = targetSize;
+        $("customSizeWrap").style.display = "none";
+      } else {
+        presetSel.value = "custom";
+        $("customSize").value = targetSize;
+        $("customSizeWrap").style.display = "block";
+      }
+      presetSel.dataset.touched = "1";
+    }
+    if (res.steps !== null && res.steps !== undefined) {
+      $("steps").value = String(res.steps);
+      $("steps").dataset.touched = "1";
+    } else {
+      delete $("steps").dataset.touched;
+      syncDefaultSteps($("modelName").value);
+    }
+    $("guidance").value = (res.guidance_scale !== null && res.guidance_scale !== undefined)
+      ? String(res.guidance_scale)
+      : "1";
+    $("strength").value = (res.strength !== null && res.strength !== undefined)
+      ? String(res.strength)
+      : "1";
+    $("count").value = (res.count !== null && res.count !== undefined)
+      ? String(res.count)
+      : "1";
+    $("seed").value = (res.seed !== null && res.seed !== undefined) ? String(res.seed) : "";
+    if (res.background && Array.from($("background").options).some((o) => o.value === res.background)) {
+      $("background").value = res.background;
+    } else {
+      $("background").value = "auto";
+    }
+    const postScale = res.post_upscale_scale || "none";
+    if (Array.from($("postUpscaleScale").options).some((o) => o.value === postScale)) {
+      $("postUpscaleScale").value = postScale;
+    }
+    const postMode = res.post_upscale_mode || "quality";
+    if (Array.from($("postUpscaleMode").options).some((o) => o.value === postMode)) {
+      $("postUpscaleMode").value = postMode;
+      $("postUpscaleMode").dataset.touched = "1";
+    }
+    applyLoraSelection(res.loras);
+  } else {
+    $("upscaleSeed").value = (res.seed !== null && res.seed !== undefined) ? String(res.seed) : "";
+  }
+
+  const inputs = Array.isArray(res.input_files) ? res.input_files : [];
+  let loadWarnings = [];
+  if (res.mode === "edit") {
+    editFiles = [];
+    renderThumbs();
+    const refInputs = inputs.filter((f) => f.kind === "ref");
+    for (const rf of refInputs) {
+      try {
+        const fileObj = await fetchResultAsFile(rf.url, rf.name || "ref.png");
+        if (editFiles.length < 10) editFiles.push(fileObj);
+      } catch (err) {
+        loadWarnings.push(`ref "${rf.name}": ${err.message}`);
+      }
+    }
+    renderThumbs();
+  } else if (res.mode === "generate") {
+    clearInitFile();
+    const initInp = inputs.find((f) => f.kind === "init");
+    if (initInp) {
+      try {
+        const fileObj = await fetchResultAsFile(initInp.url, initInp.name || "init.png");
+        setInitFile(fileObj, true);
+      } catch (err) {
+        loadWarnings.push(`start image: ${err.message}`);
+      }
+    }
+  } else if (res.mode === "upscale" || res.mode === "diffusion") {
+    clearUpscaleFile();
+    const srcInp = inputs.find((f) => f.kind === "source");
+    const srcUrl = srcInp ? srcInp.url : (res.source_result_id ? `/api/results/${encodeURIComponent(res.source_result_id)}/content` : "");
+    const srcName = (srcInp && srcInp.name) || res.source_name || "source.png";
+    if (srcUrl) {
+      try {
+        const fileObj = await fetchResultAsFile(srcUrl, srcName);
+        setUpscaleFile(fileObj);
+      } catch (err) {
+        loadWarnings.push(`source image: ${err.message}`);
+      }
+    }
+  }
+
   window.scrollTo({ top: 0, behavior: "smooth" });
+  if (loadWarnings.length > 0) {
+    $("statusBar").className = "status-bar error";
+    $("statusBar").textContent = `Loaded parameters (could not restore ${loadWarnings.join(", ")}).`;
+  } else {
+    $("statusBar").className = "status-bar";
+    $("statusBar").textContent = "Loaded all parameters from history.";
+  }
 }
 
 function createResultCard(res) {
@@ -1395,12 +1851,7 @@ function createResultCard(res) {
   img.src = res.image_url;
   img.alt = res.prompt || "Generated image";
   img.loading = "lazy";
-  img.onclick = () => {
-    $("lightboxImg").src = res.image_url;
-    $("lightboxPrompt").textContent = res.prompt || "";
-    $("lightboxMeta").textContent = res.meta || "";
-    $("lightbox").showModal();
-  };
+  img.onclick = () => openLightbox(res);
 
   const body = document.createElement("div");
   body.className = "result-body";
@@ -1413,6 +1864,70 @@ function createResultCard(res) {
   const meta = document.createElement("div");
   meta.className = "result-meta";
   meta.textContent = res.meta || "";
+
+  const paramsWrap = document.createElement("div");
+  paramsWrap.className = "result-params";
+  const addChip = (text, cls = "") => {
+    const c = document.createElement("span");
+    c.className = cls ? `param-chip ${cls}` : "param-chip";
+    c.textContent = text;
+    c.title = text;
+    paramsWrap.appendChild(c);
+  };
+  if (res.model && res.mode !== "upscale") addChip(res.model);
+  if (res.steps !== null && res.steps !== undefined) addChip(`${res.steps} steps`);
+  if (res.mode !== "upscale" && res.guidance_scale !== null && res.guidance_scale !== undefined && Number(res.guidance_scale) !== 1) {
+    addChip(`CFG ${res.guidance_scale}`);
+  }
+  if (res.mode !== "upscale" && res.strength !== null && res.strength !== undefined && Number(res.strength) !== 1) {
+    addChip(`Str ${res.strength}`);
+  }
+  if (res.background && res.background !== "auto") addChip(`BG ${res.background}`);
+  if (res.requested_size && res.requested_size !== res.size) addChip(`Req ${res.requested_size}`);
+  if (res.post_upscale_scale && res.post_upscale_scale !== "none") {
+    addChip(`+${res.post_upscale_scale}x ${res.post_upscale_mode || ""}`.trim());
+  }
+  if (Array.isArray(res.loras)) {
+    for (const l of res.loras) {
+      if (l && l.name) addChip(`LoRA: ${l.name} (${l.scale})`, "lora");
+    }
+  }
+
+  let negEl = null;
+  if (res.negative_prompt) {
+    negEl = document.createElement("div");
+    negEl.className = "result-neg";
+    negEl.textContent = `Neg: ${res.negative_prompt}`;
+    negEl.title = `Negative prompt: ${res.negative_prompt}`;
+  }
+
+  let refsEl = null;
+  const inputs = Array.isArray(res.input_files) ? res.input_files : [];
+  if (inputs.length > 0) {
+    refsEl = document.createElement("div");
+    refsEl.className = "result-refs";
+    inputs.forEach((inp, idx) => {
+      const box = document.createElement("div");
+      box.className = "result-ref-thumb";
+      box.title = `${formatInputKindLabel(inp.kind, idx)}: ${inp.name || "image"}`;
+      const tImg = document.createElement("img");
+      tImg.src = inp.url;
+      tImg.alt = inp.name || "Reference";
+      tImg.loading = "lazy";
+      const badge = document.createElement("span");
+      badge.textContent = formatInputKindLabel(inp.kind, idx);
+      box.onclick = (e) => {
+        e.stopPropagation();
+        openLightbox(res, {
+          url: inp.url,
+          title: inp.name || `Input ${idx + 1}`,
+          meta: `${formatInputKindLabel(inp.kind, idx)} image`,
+        });
+      };
+      box.append(tImg, badge);
+      refsEl.appendChild(box);
+    });
+  }
 
   const actions = document.createElement("div");
   actions.className = "result-actions";
@@ -1463,7 +1978,7 @@ function createResultCard(res) {
   const reuseBtn = document.createElement("button");
   reuseBtn.type = "button";
   reuseBtn.textContent = "Reuse";
-  reuseBtn.title = "Load prompt and settings into form";
+  reuseBtn.title = "Load all parameters, LoRAs, and reference images into form";
   reuseBtn.onclick = () => reuseResultSettings(res);
 
   const delBtn = document.createElement("button");
@@ -1483,7 +1998,11 @@ function createResultCard(res) {
   };
 
   actions.append(dl, toEdit, toUpscale, upscaleBtn, reuseBtn, delBtn);
-  body.append(p, meta, actions);
+  body.append(p, meta);
+  if (paramsWrap.children.length > 0) body.append(paramsWrap);
+  if (negEl) body.append(negEl);
+  if (refsEl) body.append(refsEl);
+  body.append(actions);
   card.append(img, body);
   return card;
 }
@@ -1494,7 +2013,9 @@ function renderGallery() {
   const filterText = ($("historyFilter").value || "").trim().toLowerCase();
   const filtered = filterText
     ? results.filter((r) => {
-        const hay = `${r.prompt || ""} ${r.meta || ""} ${r.model || ""} ${r.mode || ""}`.toLowerCase();
+        const loraNames = Array.isArray(r.loras) ? r.loras.map((l) => `${l.name || ""} ${l.scale ?? ""}`).join(" ") : "";
+        const refNames = Array.isArray(r.input_files) ? r.input_files.map((f) => f.name || "").join(" ") : "";
+        const hay = `${r.prompt || ""} ${r.negative_prompt || ""} ${r.meta || ""} ${r.model || ""} ${r.mode || ""} ${r.upscale_mode || ""} ${r.seed ?? ""} ${loraNames} ${refNames}`.toLowerCase();
         return hay.includes(filterText);
       })
     : results;
@@ -1537,6 +2058,11 @@ function renderGallery() {
 }
 
 $("historyFilter").oninput = () => renderGallery();
+$("lightboxReuseBtn").onclick = () => {
+  const target = activeLightboxRes;
+  $("lightbox").close();
+  if (target) reuseResultSettings(target);
+};
 $("lightboxCloseBtn").onclick = () => $("lightbox").close();
 $("lightbox").onclick = (e) => {
   if (e.target === $("lightbox")) $("lightbox").close();
@@ -1615,6 +2141,11 @@ function buildQueueMetaLine(item) {
     if (item.steps) parts.push(`${item.steps} steps`);
     if (item.count && item.count > 1) parts.push(`x${item.count}`);
     if (item.model) parts.push(item.model);
+    if (item.ref_count > 0) parts.push(`${item.ref_count} ref${item.ref_count === 1 ? "" : "s"}`);
+    if (item.has_init_image) parts.push("img2img");
+    if (Array.isArray(item.loras) && item.loras.length > 0) {
+      parts.push(`LoRA: ${item.loras.map((l) => `${l.name} (${l.scale})`).join(", ")}`);
+    }
     if (item.post_upscale_scale && item.post_upscale_scale !== "none") {
       parts.push(`+up ${item.post_upscale_scale}x`);
     }
@@ -2038,7 +2569,7 @@ $("studioForm").onsubmit = async (e) => {
   updateRunButtonLabel();
   try {
     const loras = selectedLoras();
-    const initInput = mode === "generate" ? $("initFile").files[0] : null;
+    const initInput = mode === "generate" ? (initFileObj || ($("initFile").files && $("initFile").files[0]) || null) : null;
     if (mode === "generate" && !initInput) {
       const payload = {
         tab: "generate",
@@ -3060,6 +3591,42 @@ def _cleanup_result_files(res: dict) -> None:
             os.remove(fp)
         except OSError:
             pass
+    inputs_dir = str(res.get("inputs_dir") or "")
+    if inputs_dir and os.path.isdir(inputs_dir):
+        shutil.rmtree(inputs_dir, ignore_errors=True)
+    for inp in res.get("input_files") or []:
+        if isinstance(inp, dict):
+            ip = str(inp.get("path") or "")
+            if ip and os.path.isfile(ip):
+                try:
+                    os.remove(ip)
+                except OSError:
+                    pass
+
+
+def _normalize_loras(raw_loras) -> list[dict] | None:
+    if raw_loras is None:
+        return None
+    if isinstance(raw_loras, str):
+        txt = raw_loras.strip()
+        if not txt:
+            return None
+        raw_loras = json.loads(txt)
+    if not isinstance(raw_loras, list):
+        raise ValueError("loras must be a list")
+    out: list[dict] = []
+    for entry in raw_loras:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        scale_raw = entry.get("scale", 0.8)
+        scale = float(scale_raw) if scale_raw is not None and str(scale_raw).strip() != "" else 0.8
+        if not math.isfinite(scale):
+            scale = 0.8
+        out.append({"name": name, "scale": scale})
+    return out
 
 
 def _public_queue_item(item: dict) -> dict:
@@ -3097,18 +3664,45 @@ def _public_queue_item(item: dict) -> dict:
 
 
 def _public_result_entry(res: dict) -> dict:
+    pub_inputs = []
+    res_id = str(res.get("id", ""))
+    res_id_enc = urllib.parse.quote(res_id, safe="")
+    for idx, inp in enumerate(res.get("input_files") or []):
+        if not isinstance(inp, dict):
+            continue
+        p = str(inp.get("path") or "")
+        if p and os.path.isfile(p):
+            pub_inputs.append({
+                "index": idx,
+                "kind": str(inp.get("kind") or "ref"),
+                "name": str(inp.get("name") or f"input_{idx}.png"),
+                "url": f"/api/results/{res_id_enc}/files/{idx}",
+            })
     return {
-        "id": res.get("id", ""),
+        "id": res_id,
         "prompt": res.get("prompt", ""),
+        "negative_prompt": res.get("negative_prompt", ""),
         "meta": res.get("meta", ""),
         "mode": res.get("mode", "generate"),
         "model": res.get("model", ""),
+        "requested_size": res.get("requested_size", ""),
         "size": res.get("size", ""),
         "width": res.get("width", 0),
         "height": res.get("height", 0),
         "steps": res.get("steps"),
         "guidance_scale": res.get("guidance_scale", 1.0),
+        "strength": res.get("strength", 1.0),
+        "count": res.get("count", 1),
         "seed": res.get("seed"),
+        "background": res.get("background", "auto"),
+        "loras": res.get("loras"),
+        "post_upscale_scale": res.get("post_upscale_scale", "none"),
+        "post_upscale_mode": res.get("post_upscale_mode", "quality"),
+        "upscale_mode": res.get("upscale_mode", ""),
+        "upscale_target": res.get("upscale_target", ""),
+        "source_result_id": res.get("source_result_id", ""),
+        "source_name": res.get("source_name", ""),
+        "input_files": pub_inputs,
         "elapsed_sec": res.get("elapsed_sec", 0.0),
         "created_at": res.get("created_at", 0.0),
         "image_url": res.get("image_url", ""),
@@ -3180,6 +3774,19 @@ def _save_result_png_bytes(
     guidance_scale: float = 1.0,
     seed: int | None = None,
     elapsed_sec: float = 0.0,
+    negative_prompt: str = "",
+    requested_size: str = "",
+    strength: float = 1.0,
+    count: int = 1,
+    background: str = "auto",
+    loras: list[dict] | None = None,
+    post_upscale_scale: str = "none",
+    post_upscale_mode: str = "quality",
+    upscale_mode: str = "",
+    upscale_target: str = "",
+    source_result_id: str = "",
+    source_name: str = "",
+    input_files: list[tuple[str, str, str]] | None = None,
 ) -> dict:
     global _RESULTS_SEQ
     if width <= 0 or height <= 0:
@@ -3197,18 +3804,52 @@ def _save_result_png_bytes(
         file_path = os.path.join(results_dir, f"{res_id}.png")
         with open(file_path, "wb") as f:
             f.write(img_bytes)
+        saved_inputs: list[dict] = []
+        inputs_dir = ""
+        if input_files:
+            candidate_inputs = [
+                (str(kind), str(orig_name), str(src_path))
+                for kind, orig_name, src_path in input_files
+                if src_path and os.path.isfile(src_path)
+            ]
+            if candidate_inputs:
+                inputs_dir = os.path.join(results_dir, f"{res_id}_inputs")
+                os.makedirs(inputs_dir, exist_ok=True)
+                for idx, (kind, orig_name, src_path) in enumerate(candidate_inputs):
+                    safe_fn = os.path.basename(orig_name or f"{kind}_{idx}.png") or f"{kind}_{idx}.png"
+                    dest_path = os.path.join(inputs_dir, f"{idx}_{safe_fn}")
+                    shutil.copy2(src_path, dest_path)
+                    saved_inputs.append({
+                        "kind": kind,
+                        "name": safe_fn,
+                        "path": dest_path,
+                    })
         entry = {
             "id": res_id,
             "prompt": prompt,
+            "negative_prompt": negative_prompt,
             "meta": meta,
             "mode": mode,
             "model": model,
+            "requested_size": requested_size,
             "size": f"{width}x{height}" if (width > 0 and height > 0) else "",
             "width": width,
             "height": height,
             "steps": steps,
             "guidance_scale": guidance_scale,
+            "strength": strength,
+            "count": count,
             "seed": seed,
+            "background": background,
+            "loras": _normalize_loras(loras) if loras is not None else None,
+            "post_upscale_scale": post_upscale_scale,
+            "post_upscale_mode": post_upscale_mode,
+            "upscale_mode": upscale_mode,
+            "upscale_target": upscale_target,
+            "source_result_id": source_result_id,
+            "source_name": source_name,
+            "inputs_dir": inputs_dir,
+            "input_files": saved_inputs,
             "elapsed_sec": round(float(elapsed_sec), 2),
             "created_at": time.time(),
             "file_path": file_path,
@@ -3401,6 +4042,10 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
             elapsed = time.monotonic() - t0
             dt = _format_duration_py(elapsed)
             prompt_text = str(item.get("prompt") or f"Upscale {label}")
+            src_inputs: list[tuple[str, str, str]] = []
+            src_file = str(item.get("source_file") or "")
+            if src_file and os.path.isfile(src_file):
+                src_inputs.append(("source", str(item.get("source_name") or os.path.basename(src_file) or "source.png"), src_file))
             _save_result_png_bytes(
                 out_bytes,
                 prompt=prompt_text,
@@ -3411,6 +4056,11 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                 height=out_h,
                 seed=seed,
                 elapsed_sec=elapsed,
+                upscale_mode=up_mode,
+                upscale_target=target_val,
+                source_result_id=str(item.get("source_result_id") or ""),
+                source_name=str(item.get("source_name") or ""),
+                input_files=src_inputs,
             )
             done_msg = f"Upscaled to {out_w}x{out_h} in {dt}."
 
@@ -3459,6 +4109,10 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
             elapsed = time.monotonic() - t0
             dt = _format_duration_py(elapsed)
             items = data.get("data") or []
+            src_inputs_diff: list[tuple[str, str, str]] = []
+            src_file_diff = str(item.get("source_file") or "")
+            if src_file_diff and os.path.isfile(src_file_diff):
+                src_inputs_diff.append(("source", str(item.get("source_name") or os.path.basename(src_file_diff) or "source.png"), src_file_diff))
             saved_count = 0
             for res_item in items:
                 b64_out = res_item.get("b64_json") if isinstance(res_item, dict) else None
@@ -3475,6 +4129,17 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                     guidance_scale=guidance,
                     seed=seed,
                     elapsed_sec=elapsed,
+                    negative_prompt=neg,
+                    requested_size=target_size,
+                    strength=strength,
+                    count=1,
+                    background=bg,
+                    loras=loras,
+                    upscale_mode="diffusion",
+                    upscale_target=str(item.get("upscale_target") or "2x"),
+                    source_result_id=str(item.get("source_result_id") or ""),
+                    source_name=str(item.get("source_name") or ""),
+                    input_files=src_inputs_diff,
                 )
                 saved_count += 1
             if saved_count == 0:
@@ -3493,6 +4158,9 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
             neg = str(item.get("negative_prompt") or "")
             bg = str(item.get("background") or "auto")
             loras = item.get("loras")
+            post_scale = str(item.get("post_upscale_scale") or "none")
+            post_mode = str(item.get("post_upscale_mode") or "quality")
+            saved_input_files: list[tuple[str, str, str]] = []
 
             if tab == "edit":
                 _set_progress(10, "Running image edit...")
@@ -3520,6 +4188,7 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                 ]
                 if not ref_files:
                     raise RuntimeError("Reference images missing for edit job.")
+                saved_input_files = [("ref", orig_fn, disk_path) for _field, orig_fn, disk_path in ref_files]
                 ctype, body = _multipart_encode(fields, ref_files)
                 data = _post_backend_request(backend_url, "/v1/images/edits", body, ctype)
             else:
@@ -3544,6 +4213,8 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                 if init_file and os.path.isfile(init_file):
                     payload["image"] = _file_to_data_url(init_file)
                     payload["strength"] = strength
+                    init_name = str(item.get("init_name") or os.path.basename(init_file) or "init.png")
+                    saved_input_files = [("init", init_name, init_file)]
                 data = _post_backend_request(
                     backend_url,
                     "/v1/images/generations",
@@ -3557,30 +4228,40 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
             elapsed = time.monotonic() - t0
             dt = _format_duration_py(elapsed)
             items = data.get("data") or []
-            meta = f"{tab} | {size} | {dt}" + (f" | seed {seed}" if seed is not None else "")
             generated_bytes_list: list[bytes] = []
-            for res_item in items:
+            saved_base_entries: list[dict] = []
+            for idx_out, res_item in enumerate(items):
                 b64_out = res_item.get("b64_json") if isinstance(res_item, dict) else None
                 if not b64_out:
                     continue
                 out_bytes = base64.b64decode(b64_out)
                 generated_bytes_list.append(out_bytes)
-                _save_result_png_bytes(
+                item_seed = ((int(seed) + idx_out) & ((1 << 53) - 1)) if seed is not None else None
+                item_meta = f"{tab} | {size} | {dt}" + (f" | seed {item_seed}" if item_seed is not None else "")
+                saved_entry = _save_result_png_bytes(
                     out_bytes,
                     prompt=prompt_text,
-                    meta=meta,
+                    meta=item_meta,
                     mode=tab,
                     model=model,
                     steps=steps,
                     guidance_scale=guidance,
-                    seed=seed,
+                    seed=item_seed,
                     elapsed_sec=elapsed,
+                    negative_prompt=neg,
+                    requested_size=size,
+                    strength=strength,
+                    count=count,
+                    background=bg,
+                    loras=loras,
+                    post_upscale_scale=post_scale,
+                    post_upscale_mode=post_mode,
+                    input_files=saved_input_files,
                 )
+                saved_base_entries.append(saved_entry)
             if not generated_bytes_list:
                 raise RuntimeError("Backend returned no image data.")
 
-            post_scale = str(item.get("post_upscale_scale") or "none")
-            post_mode = str(item.get("post_upscale_mode") or "quality")
             if post_scale != "none":
                 total_post = len(generated_bytes_list)
                 for idx, gen_bytes in enumerate(generated_bytes_list):
@@ -3593,11 +4274,13 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                         _set_progress(overall, f"Post-upscaling {i + 1}/{total_post} ({post_scale}x)... {pct}%")
 
                     _set_progress(int((idx / max(1, total_post)) * 100), f"Post-upscaling {idx + 1}/{total_post} ({post_scale}x)...")
+                    base_entry = saved_base_entries[idx]
+                    item_seed = base_entry.get("seed")
                     up_bytes, _, _, out_w, out_h, backend_label = _run_queue_upscale_bytes(
                         gen_bytes,
                         up_mode=post_mode,
                         target_val=f"{post_scale}x",
-                        seed=seed,
+                        seed=item_seed,
                         cfg=cfg,
                         progress_cb=_post_prog,
                         is_cancelled=_is_cancelled,
@@ -3613,8 +4296,11 @@ def _execute_queue_item(item: dict, cfg: dict[str, str]) -> None:
                         model=backend_label,
                         width=out_w,
                         height=out_h,
-                        seed=seed,
+                        seed=item_seed,
                         elapsed_sec=time.monotonic() - up_t0,
+                        upscale_mode=post_mode,
+                        upscale_target=f"{post_scale}x",
+                        source_result_id=str(base_entry.get("id") or ""),
                     )
                 done_msg = f"Done + upscaled {post_scale}x ({len(generated_bytes_list)} image{'' if len(generated_bytes_list) == 1 else 's'})."
             else:
@@ -4052,6 +4738,7 @@ def make_handler(
             content_type = self.headers.get("Content-Type", "")
             temp_dir = ""
             init_file = ""
+            init_name = ""
             source_file = ""
             source_name = ""
             ref_files: list[tuple[str, str, str]] = []
@@ -4075,6 +4762,7 @@ def make_handler(
                             ref_files.append(("image[]", safe_fn, dest))
                         elif fname_field == "init_image":
                             init_file = dest
+                            init_name = safe_fn
                         elif fname_field in ("source_image", "image"):
                             source_file = dest
                             source_name = safe_fn
@@ -4089,14 +4777,14 @@ def make_handler(
                             f.write(raw_img)
                         source_name = "source.png"
                     loras_raw = fields.get("loras", "")
-                    loras = json.loads(loras_raw) if loras_raw else None
+                    loras = _normalize_loras(loras_raw)
                 else:
                     req = json.loads(body.decode("utf-8") or "{}")
                     if not isinstance(req, dict):
                         raise ValueError("JSON body must be an object")
                     fields = {k: str(v) for k, v in req.items() if v is not None and k not in ("loras", "image")}
                     tab = str(req.get("tab") or "generate").strip().lower()
-                    loras = req.get("loras")
+                    loras = _normalize_loras(req.get("loras"))
                     raw_data_url = str(req.get("image") or "")
                     if raw_data_url:
                         raw_img = _decode_base64_image(raw_data_url)
@@ -4111,6 +4799,7 @@ def make_handler(
                             source_name = str(req.get("source_name") or "input.png")
                         else:
                             init_file = dest
+                            init_name = str(req.get("init_name") or "init.png")
 
                 if tab not in ("generate", "edit", "upscale", "diffusion-upscale"):
                     raise ValueError(f"Unsupported queue tab '{tab}'")
@@ -4188,6 +4877,7 @@ def make_handler(
                     "source_name": source_name,
                     "source_file": source_file,
                     "init_file": init_file,
+                    "init_name": init_name,
                     "ref_files": ref_files,
                     "temp_dir": temp_dir,
                     "status": "queued",
@@ -4262,6 +4952,43 @@ def make_handler(
             self.end_headers()
             self.wfile.write(data)
 
+        def _handle_result_input_file_get(self, res_id: str, idx_part: str) -> None:
+            try:
+                file_idx = int(idx_part)
+            except ValueError:
+                self._send_json(400, {"error": {"message": "Invalid input file index"}})
+                return
+            fp = ""
+            orig_name = ""
+            with _SHARED_QUEUE_LOCK:
+                res = next((r for r in _SHARED_RESULTS if r.get("id") == res_id), None)
+                inputs = (res or {}).get("input_files") or []
+                if 0 <= file_idx < len(inputs):
+                    inp = inputs[file_idx]
+                    if isinstance(inp, dict):
+                        cand = str(inp.get("path") or "")
+                        if cand and os.path.isfile(cand):
+                            fp = cand
+                            orig_name = str(inp.get("name") or os.path.basename(cand))
+            if not fp:
+                self._send_json(404, {"error": {"message": "Saved input image not found"}})
+                return
+            try:
+                with open(fp, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self._send_json(404, {"error": {"message": "Saved input image unreadable"}})
+                return
+            ctype, _ = mimetypes.guess_type(orig_name or fp)
+            if not ctype:
+                ctype = "image/png"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
@@ -4273,6 +5000,11 @@ def make_handler(
                 res_id = urllib.parse.unquote(path[len("/api/results/"):-len("/content")].strip("/"))
                 download = query.get("download", [""])[0] == "1"
                 self._handle_result_content_get(res_id, download=download)
+            elif path.startswith("/api/results/") and "/files/" in path:
+                rest = path[len("/api/results/"):]
+                rid_part, idx_part = rest.split("/files/", 1)
+                res_id = urllib.parse.unquote(rid_part)
+                self._handle_result_input_file_get(res_id, urllib.parse.unquote(idx_part.strip("/")))
             elif path == "/api/upscalers":
                 self._handle_upscalers_get()
             elif path.startswith("/api/upscale-image/"):

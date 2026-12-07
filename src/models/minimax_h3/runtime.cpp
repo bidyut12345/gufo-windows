@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -401,6 +402,35 @@ std::string_view ToString(ModelVariant variant) noexcept {
   return "unknown";
 }
 
+bool IsSulphurAssetName(std::string_view name) noexcept {
+  if (name.empty()) {
+    return false;
+  }
+  std::string lower;
+  lower.reserve(name.size());
+  for (const unsigned char ch : name) {
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (lower.find("sulphur") != std::string::npos) {
+    return true;
+  }
+  const auto is_alnum = [](unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+  };
+  for (std::size_t pos = lower.find("s3"); pos != std::string::npos;
+       pos = lower.find("s3", pos + 2U)) {
+    const bool left_ok =
+        pos == 0U || !is_alnum(static_cast<unsigned char>(lower[pos - 1U]));
+    const bool right_ok =
+        pos + 2U >= lower.size() ||
+        !is_alnum(static_cast<unsigned char>(lower[pos + 2U]));
+    if (left_ok && right_ok) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<ModelInventory> ModelInventory::Inspect(
     const std::filesystem::path& model_root,
     const std::filesystem::path& source_manifest, std::string* error) {
@@ -414,6 +444,7 @@ std::optional<ModelInventory> ModelInventory::Inspect(
   try {
     ModelInventory inventory;
     inventory.model_root_ = std::filesystem::weakly_canonical(model_root);
+    inventory.source_manifest_path_ = source_manifest;
     if (!std::filesystem::is_directory(inventory.model_root_)) {
       throw json::Error("model root is not a directory");
     }
@@ -622,6 +653,17 @@ std::optional<ModelInventory> ModelInventory::Inspect(
         inventory.FindTensor("adaln_t_table") != nullptr;
     inventory.has_planar_qkv_ =
         inventory.has_adaln_curves_ || has_quant_transformer;
+    inventory.is_sulphur_ =
+        IsSulphurAssetName(source_manifest.filename().string()) ||
+        IsSulphurAssetName(inventory.model_root_.filename().string());
+    if (!inventory.is_sulphur_) {
+      for (const auto& shard : inventory.shards_) {
+        if (IsSulphurAssetName(shard.relative_path.string())) {
+          inventory.is_sulphur_ = true;
+          break;
+        }
+      }
+    }
     return inventory;
   } catch (const std::exception& exception) {
     SetError(error,

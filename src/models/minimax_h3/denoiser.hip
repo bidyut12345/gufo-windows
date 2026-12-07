@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "src/models/minimax_h3/comfy_quant.hip.hpp"
+#include "src/models/minimax_h3/corrector.hpp"
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
@@ -1405,6 +1406,7 @@ struct DenoiserSession::Impl {
   DitAttentionHints attention_hints;
   DitAttentionHints uncond_attention_hints;
   std::shared_ptr<const DitLoras> loras;
+  std::unique_ptr<S3CorrectorSession> s3_corrector;
 
   [[nodiscard]] std::size_t MaxLayoutRows() const noexcept {
     const std::size_t base_rows =
@@ -3244,6 +3246,14 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
       !impl->UploadConditionRows(error)) {
     return nullptr;
   }
+  if (!options.s3_corrector_path.empty()) {
+    impl->s3_corrector = S3CorrectorSession::Create(
+        options.s3_corrector_path, conditioning.layer50, impl->layout.text_rows,
+        impl->geometry, cancellation, error);
+    if (!impl->s3_corrector) {
+      return nullptr;
+    }
+  }
   // Text refinement and modulation precomputation are complete. Inference
   // uses the blocks' shared handle and the FP32 projection handle.
   impl->gemm.Reset();
@@ -3477,6 +3487,16 @@ bool DenoiserSession::DenoiseWithCheckpoints(
                            impl_->uncond_audio_velocity_f32.data(),
                            impl_->audio_velocity_f32.bytes() / sizeof(float),
                            impl_->cfg_scale, impl_->stream, error)) {
+          return false;
+        }
+      }
+      if (impl_->s3_corrector != nullptr) {
+        const float next_video_sigma =
+            impl_->schedule.video[static_cast<std::size_t>(step) + 1U];
+        if (!impl_->s3_corrector->ApplyStep(
+                impl_->video_sample.As<float>(),
+                impl_->video_velocity_f32.As<float>(), video_sigma,
+                next_video_sigma, 1.0F, 0.5F, 0.001F, impl_->stream, error)) {
           return false;
         }
       }

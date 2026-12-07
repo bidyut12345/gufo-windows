@@ -410,6 +410,206 @@ class ImageWebuiQueueHistoryTest(unittest.TestCase):
             backend.shutdown()
             backend.server_close()
 
+    def test_remembers_all_parameters_refs_and_loras_across_reload(self) -> None:
+        out_png = _make_png_bytes(48, 32, (90, 120, 210, 255))
+        ref1_png = _make_png_bytes(16, 16, (255, 0, 0, 255))
+        ref2_png = _make_png_bytes(20, 12, (0, 255, 0, 255))
+        init_png = _make_png_bytes(24, 24, (0, 0, 255, 255))
+
+        class MockBackendHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(length) if length > 0 else b""
+                n = 1
+                if self.path == "/v1/images/generations":
+                    req_obj = json.loads(body.decode("utf-8"))
+                    n = int(req_obj.get("n", 1) or 1)
+                elif self.path != "/v1/images/edits":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                out_b64 = base64.b64encode(out_png).decode("ascii")
+                raw = json.dumps({"data": [{"b64_json": out_b64} for _ in range(n)]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), MockBackendHandler)
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+        backend_url = f"http://127.0.0.1:{backend.server_port}"
+
+        handler = self.webui.make_handler(backend_url, "qwen-image-2.1-turbo")
+        srv = self.webui.ReusableThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        try:
+            with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                html = r.read().decode("utf-8")
+            for marker in (
+                "applyLoraSelection",
+                "reuseResultSettings",
+                "lightboxReuseBtn",
+                "initPreviewWrap",
+                "openLightbox",
+            ):
+                self.assertIn(marker, html)
+
+            # 1. Generate batch of 2 with negative prompt, background, guidance, seed, and LoRAs with scale values
+            self._http_json(
+                f"{base}/api/queue",
+                method="POST",
+                payload={
+                    "tab": "generate",
+                    "prompt": "Teapot with LoRAs",
+                    "negative_prompt": "blurry, lowres",
+                    "model": "qwen-image-2.1",
+                    "size": "1344x768",
+                    "steps": 24,
+                    "guidance_scale": 4.5,
+                    "count": 2,
+                    "seed": 100,
+                    "background": "transparent",
+                    "loras": [{"name": "style-a", "scale": 0.65}, {"name": "detail-b", "scale": -0.25}],
+                },
+            )
+            snap_gen = self._wait_for_queue_idle(base)
+            self.assertEqual(len(snap_gen["results"]), 2)
+            r_batch1 = snap_gen["results"][0]
+            r_batch0 = snap_gen["results"][1]
+            self.assertEqual(r_batch0["seed"], 100)
+            self.assertEqual(r_batch1["seed"], 101)
+            for r_item in (r_batch0, r_batch1):
+                self.assertEqual(r_item["negative_prompt"], "blurry, lowres")
+                self.assertEqual(r_item["model"], "qwen-image-2.1")
+                self.assertEqual(r_item["requested_size"], "1344x768")
+                self.assertEqual(r_item["size"], "48x32")
+                self.assertEqual(r_item["steps"], 24)
+                self.assertEqual(r_item["guidance_scale"], 4.5)
+                self.assertEqual(r_item["count"], 2)
+                self.assertEqual(r_item["background"], "transparent")
+                self.assertEqual(
+                    r_item["loras"],
+                    [{"name": "style-a", "scale": 0.65}, {"name": "detail-b", "scale": -0.25}],
+                )
+
+            # 2. Edit with 2 reference images, explicit empty loras [], strength, and size='auto'
+            ctype, body = _build_multipart(
+                {
+                    "tab": "edit",
+                    "prompt": "Blend first and second",
+                    "negative_prompt": "artifacts",
+                    "model": "qwen-image-2.1-turbo",
+                    "size": "auto",
+                    "steps": "12",
+                    "guidance_scale": "2.5",
+                    "strength": "0.85",
+                    "seed": "777",
+                    "background": "opaque",
+                    "loras": "[]",
+                },
+                [
+                    ("image[]", "first_ref.png", ref1_png),
+                    ("image[]", "second_ref.png", ref2_png),
+                ],
+            )
+            req_edit = urllib.request.Request(
+                f"{base}/api/queue",
+                data=body,
+                headers={"Content-Type": ctype, "Content-Length": str(len(body))},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_edit, timeout=5) as r:
+                self.assertEqual(r.status, 202)
+            snap_edit = self._wait_for_queue_idle(base)
+            edit_res = snap_edit["results"][0]
+            self.assertEqual(edit_res["mode"], "edit")
+            self.assertEqual(edit_res["requested_size"], "auto")
+            self.assertEqual(edit_res["strength"], 0.85)
+            self.assertEqual(edit_res["loras"], [])
+            self.assertEqual(edit_res["negative_prompt"], "artifacts")
+            self.assertEqual(edit_res["background"], "opaque")
+            self.assertEqual(len(edit_res["input_files"]), 2)
+            self.assertEqual(edit_res["input_files"][0]["kind"], "ref")
+            self.assertEqual(edit_res["input_files"][0]["name"], "first_ref.png")
+            self.assertEqual(edit_res["input_files"][1]["kind"], "ref")
+            self.assertEqual(edit_res["input_files"][1]["name"], "second_ref.png")
+
+            # Verify reference images are served after queue temp cleanup
+            with urllib.request.urlopen(f"{base}{edit_res['input_files'][0]['url']}", timeout=5) as r:
+                self.assertEqual(r.read(), ref1_png)
+            with urllib.request.urlopen(f"{base}{edit_res['input_files'][1]['url']}", timeout=5) as r:
+                self.assertEqual(r.read(), ref2_png)
+
+            # 3. Img2Img generate with init_image + LoRA
+            ctype_i2i, body_i2i = _build_multipart(
+                {
+                    "tab": "generate",
+                    "prompt": "Stylize init",
+                    "size": "512x512",
+                    "strength": "0.55",
+                    "loras": json.dumps([{"name": "only-one", "scale": 0.9}]),
+                },
+                [("init_image", "my_init.png", init_png)],
+            )
+            req_i2i = urllib.request.Request(
+                f"{base}/api/queue",
+                data=body_i2i,
+                headers={"Content-Type": ctype_i2i, "Content-Length": str(len(body_i2i))},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_i2i, timeout=5) as r:
+                self.assertEqual(r.status, 202)
+            snap_i2i = self._wait_for_queue_idle(base)
+            i2i_res = snap_i2i["results"][0]
+            self.assertEqual(i2i_res["strength"], 0.55)
+            self.assertEqual(i2i_res["loras"], [{"name": "only-one", "scale": 0.9}])
+            self.assertEqual(len(i2i_res["input_files"]), 1)
+            self.assertEqual(i2i_res["input_files"][0]["kind"], "init")
+            self.assertEqual(i2i_res["input_files"][0]["name"], "my_init.png")
+            with urllib.request.urlopen(f"{base}{i2i_res['input_files'][0]['url']}", timeout=5) as r:
+                self.assertEqual(r.read(), init_png)
+
+            # 4. Reload persistent DB in a fresh module instance and verify all saved params & files remain
+            webui2 = _load_webui()
+            webui2._load_persistent_state()
+            webui2._QUEUE_WORKER_STARTED = True
+            h2 = webui2.make_handler(backend_url, "qwen-image-2.1-turbo")
+            srv2 = webui2.ReusableThreadingHTTPServer(("127.0.0.1", 0), h2)
+            threading.Thread(target=srv2.serve_forever, daemon=True).start()
+            base2 = f"http://127.0.0.1:{srv2.server_port}"
+            try:
+                _, snap2 = self._http_json(f"{base2}/api/queue")
+                self.assertEqual(len(snap2["results"]), 4)
+                reloaded_edit = next(r for r in snap2["results"] if r["id"] == edit_res["id"])
+                self.assertEqual(reloaded_edit["loras"], [])
+                self.assertEqual(reloaded_edit["requested_size"], "auto")
+                with urllib.request.urlopen(f"{base2}{reloaded_edit['input_files'][0]['url']}", timeout=5) as r:
+                    self.assertEqual(r.read(), ref1_png)
+
+                # Delete edit result and confirm its saved input files are removed too
+                self._http_json(f"{base2}/api/results/{edit_res['id']}", method="DELETE")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base2}{reloaded_edit['input_files'][0]['url']}", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+
+                # Clear remaining history and verify results directory is clean
+                self._http_json(f"{base2}/api/results/clear", method="POST")
+                self.assertEqual(os.listdir(webui2._results_files_dir()), [])
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            backend.shutdown()
+            backend.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

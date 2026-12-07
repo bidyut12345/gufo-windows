@@ -2,14 +2,56 @@
 #include <filesystem>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/video.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 
+#include "src/models/minimax_h3/corrector.hpp"
 #include "src/models/minimax_h3/generation.hpp"
 #include "src/models/minimax_h3/probe.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 
 namespace gufo::models::minimax_h3 {
+
+namespace {
+
+std::filesystem::path EffectiveSourceManifest(std::string_view source_manifest) {
+  std::filesystem::path manifest_path(source_manifest);
+  if (manifest_path.empty()) {
+    const char* env_manifest = std::getenv("GUFO_H3_SOURCE_MANIFEST");
+    if (env_manifest != nullptr && *env_manifest != '\0') {
+      manifest_path = env_manifest;
+    }
+#if defined(GUFO_H3_SOURCE_MANIFEST)
+    if (manifest_path.empty()) {
+      manifest_path = GUFO_H3_SOURCE_MANIFEST;
+    }
+#endif
+  }
+  return manifest_path;
+}
+
+std::string DetectVariantDir(const std::filesystem::path& root,
+                             const std::filesystem::path& manifest_path) {
+  if (!manifest_path.empty() &&
+      gufo::minimax_h3::IsSulphurAssetName(manifest_path.filename().string())) {
+    if (std::filesystem::exists(root / "Ref2VA")) {
+      return "Ref2VA";
+    }
+  }
+  const std::string manifest_name = manifest_path.filename().string();
+  if (manifest_name.find("REF2VA") != std::string::npos ||
+      manifest_name.find("Ref2VA") != std::string::npos) {
+    return "Ref2VA";
+  }
+  if (std::filesystem::exists(root / "Ref2VA" / "transformer" / "config.json") &&
+      !std::filesystem::exists(root / "FL2VA" / "transformer" / "config.json")) {
+    return "Ref2VA";
+  }
+  return "FL2VA";
+}
+
+}  // namespace
 
 bool ProbeMinimaxH3(std::string_view model_root) {
   try {
@@ -42,18 +84,7 @@ bool ResolveMinimaxH3Artifacts(std::string_view model_root,
     }
     return false;
   }
-  std::filesystem::path manifest_path(source_manifest);
-  if (manifest_path.empty()) {
-    const char* env_manifest = std::getenv("GUFO_H3_SOURCE_MANIFEST");
-    if (env_manifest != nullptr && *env_manifest != '\0') {
-      manifest_path = env_manifest;
-    }
-#if defined(GUFO_H3_SOURCE_MANIFEST)
-    if (manifest_path.empty()) {
-      manifest_path = GUFO_H3_SOURCE_MANIFEST;
-    }
-#endif
-  }
+  std::filesystem::path manifest_path = EffectiveSourceManifest(source_manifest);
   std::error_code ec;
   if (!manifest_path.empty() &&
       std::filesystem::is_regular_file(manifest_path, ec)) {
@@ -62,6 +93,77 @@ bool ResolveMinimaxH3Artifacts(std::string_view model_root,
         .has_value();
   }
   return true;
+}
+
+bool IsSulphurModel(std::string_view model_root,
+                    std::string_view source_manifest) {
+  try {
+    const std::filesystem::path root(model_root);
+    const std::filesystem::path manifest_path =
+        EffectiveSourceManifest(source_manifest);
+    if (gufo::minimax_h3::IsSulphurAssetName(root.filename().string()) ||
+        gufo::minimax_h3::IsSulphurAssetName(
+            manifest_path.filename().string())) {
+      return true;
+    }
+    std::error_code ec;
+    for (const std::string_view variant : {"Ref2VA", "FL2VA"}) {
+      const std::filesystem::path tx_dir =
+          root / variant / "transformer";
+      if (!std::filesystem::is_directory(tx_dir, ec)) {
+        continue;
+      }
+      for (const auto& entry :
+           std::filesystem::directory_iterator(tx_dir, ec)) {
+        if (ec) {
+          break;
+        }
+        if (entry.is_regular_file(ec) &&
+            entry.path().extension() == ".safetensors" &&
+            gufo::minimax_h3::IsSulphurAssetName(
+                entry.path().filename().string())) {
+          return true;
+        }
+      }
+    }
+    if (!manifest_path.empty() &&
+        std::filesystem::is_regular_file(manifest_path, ec)) {
+      std::string ignored;
+      if (const auto inventory = gufo::minimax_h3::ModelInventory::Inspect(
+              root, manifest_path, &ignored)) {
+        return inventory->is_sulphur();
+      }
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+std::optional<std::filesystem::path> ResolveS3CorrectorHook(
+    std::string_view model_root, std::string_view source_manifest,
+    std::string_view explicit_path) {
+  const std::filesystem::path root(model_root);
+  const std::filesystem::path manifest_path =
+      EffectiveSourceManifest(source_manifest);
+  const std::filesystem::path explicit_corr(explicit_path);
+  std::string variant_dir = DetectVariantDir(root, manifest_path);
+  std::string error;
+  auto found = gufo::minimax_h3::ResolveS3CorrectorPath(
+      root, variant_dir, manifest_path, explicit_corr, &error);
+  if (found.has_value()) {
+    return found;
+  }
+  const std::string alt_variant = variant_dir == "Ref2VA" ? "FL2VA" : "Ref2VA";
+  std::error_code ec;
+  if (std::filesystem::is_directory(root / alt_variant, ec)) {
+    std::string ignored;
+    if (auto alt = gufo::minimax_h3::ResolveS3CorrectorPath(
+            root, alt_variant, manifest_path, explicit_corr, &ignored);
+        alt.has_value()) {
+      return alt;
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<ext::VideoParameters> ResolvePreset(std::string_view name,
@@ -123,6 +225,7 @@ gufo::minimax_h3::GenerationParameters ToInternalParameters(
       .face_refine_steps = p.face_refine_steps,
       .face_refine_size = p.face_refine_size,
       .selected_frames = p.selected_frames,
+      .s3_corrector = p.s3_corrector,
   };
 }
 
@@ -160,5 +263,7 @@ void minimax_h3_register(gufo::ext::Registry& registry) {
       .validate_parameters = &ValidateParameters,
       .parameters_json = &ParametersJson,
       .telemetry_json = &TelemetryJson,
+      .is_sulphur = &IsSulphurModel,
+      .resolve_s3_corrector = &ResolveS3CorrectorHook,
   });
 }

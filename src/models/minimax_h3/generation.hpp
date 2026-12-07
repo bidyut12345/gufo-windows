@@ -48,6 +48,7 @@ struct GenerationParameters {
   int face_refine_steps{6};
   int face_refine_size{384};
   std::vector<int> selected_frames;
+  std::optional<bool> s3_corrector;
 };
 
 [[nodiscard]] std::optional<GenerationParameters> ResolveGenerationPreset(
@@ -121,6 +122,7 @@ struct GenerationRequest {
   std::filesystem::path decode_latents_directory;
   std::filesystem::path face_detector_model;
   std::filesystem::path face_embedder_model;
+  std::filesystem::path s3_corrector_path;
 };
 
 struct FaceRefineTelemetry {

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/minimax_h3/corrector.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
@@ -560,6 +561,7 @@ void TestCurveAdalnF16AndCustomIndex() {
       root, root / "source-manifest.json", InspectionOptions{false}, &error);
   Expect(inventory.has_value(), error);
   Expect(inventory->is_ref2va(), "Ref2VA variant parsed");
+  Expect(inventory->is_sulphur(), "custom_s3 shard flags Sulphur inventory");
   Expect(inventory->has_adaln_curves(), "adaln_t_table sets curve mode");
   Expect(inventory->has_planar_qkv(), "curve checkpoint enables planar QKV");
   const auto* table = inventory->FindTensor("adaln_t_table");
@@ -570,6 +572,68 @@ void TestCurveAdalnF16AndCustomIndex() {
              bias->dtype == gufo::minimax_h3::DType::kFloat16 &&
              bias->payload_bytes == 8U,
          "F16 tensor parsed with 2-byte elements");
+}
+
+void TestCorrectorHelpersAndResolution() {
+  using gufo::minimax_h3::BoundCorrectorResidualHost;
+  using gufo::minimax_h3::ComputeCorrectorTimeEmbedding;
+  using gufo::minimax_h3::CorrectorConfig;
+  using gufo::minimax_h3::IsSulphurAssetName;
+  using gufo::minimax_h3::ParseCorrectorMetadata;
+  using gufo::minimax_h3::ResolveS3CorrectorPath;
+
+  Expect(IsSulphurAssetName("Sulphur-3_Ref2VA-hybrid.safetensors"),
+         "Sulphur substring detected");
+  Expect(IsSulphurAssetName("custom_s3.safetensors"),
+         "word-bounded s3 detected");
+  Expect(!IsSulphurAssetName("minimax-h3"), "h3 is not s3");
+  Expect(!IsSulphurAssetName("preset_s30.safetensors"),
+         "s30 does not match s3");
+
+  CorrectorConfig cfg;
+  std::string error;
+  Expect(ParseCorrectorMetadata(
+             R"({"video_channels":24,"text_dim":5120,"width":1280,"depth":55,"heads":20,"head_dim":64,"mlp_ratio":4,"time_embed_dim":256,"patch":[1,2,2],"norm_eps":1e-5})",
+             &cfg, &error),
+         error);
+  Expect(cfg.depth == 55 && cfg.width == 1280 && cfg.heads == 20,
+         "corrector config parsed");
+  Expect(!ParseCorrectorMetadata(R"({"depth":12})", &cfg, &error),
+         "mismatched corrector depth rejected");
+  Expect(!ParseCorrectorMetadata(R"([1,2,3])", &cfg, &error),
+         "non-object metadata rejected");
+
+  TemporaryDirectory temp("gufo-s3-corrector");
+  const std::filesystem::path model_root = temp.path() / "models" / "MiniMax-H3";
+  std::filesystem::create_directories(model_root / "Ref2VA");
+  const std::filesystem::path corr_file =
+      model_root / "s3_corrector.safetensors";
+  WriteText(corr_file, "stub");
+  const auto resolved =
+      ResolveS3CorrectorPath(model_root, "Ref2VA", {}, {}, &error);
+  Expect(resolved.has_value() && *resolved == corr_file,
+         "resolves s3_corrector.safetensors from model_root");
+  const auto missing_explicit = ResolveS3CorrectorPath(
+      model_root, "Ref2VA", {}, temp.path() / "missing.safetensors", &error);
+  Expect(!missing_explicit.has_value() && !error.empty(),
+         "missing explicit corrector path reports error");
+
+  std::array<float, 768> time_emb{};
+  ComputeCorrectorTimeEmbedding(0.85F, 0.72F, time_emb);
+  float sum_abs = 0.0F;
+  for (const float v : time_emb) {
+    sum_abs += std::abs(v);
+  }
+  Expect(sum_abs > 1.0F, "time embedding populates non-zero Fourier vector");
+
+  std::array<float, 4> raw{10.0F, 0.0F, 0.0F, 0.0F};
+  std::array<float, 4> vel{2.0F, 0.0F, 0.0F, 0.0F};
+  std::array<float, 4> applied{};
+  float ratio = 0.0F;
+  BoundCorrectorResidualHost(raw, vel, 0.5F, 0.001F, applied, &ratio);
+  Expect(ratio < 0.5F && std::abs(ratio - 0.497519F) < 1e-4F &&
+             std::abs(applied[0] - 0.995037F) < 1e-4F,
+         "bound_residual caps delta to budget * velocity norm");
 }
 
 }  // namespace
@@ -583,6 +647,7 @@ int main() {
   TestFailureInjectionIsTransactional();
   TestCancellationAndPhasePeaks();
   TestCurveAdalnF16AndCustomIndex();
+  TestCorrectorHelpersAndResolution();
   std::cout << "MiniMax H3 runtime foundation tests passed.\n";
   return 0;
 }

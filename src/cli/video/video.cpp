@@ -92,6 +92,7 @@ struct VideoOverrides {
   std::optional<int> face_refine_size;
   bool no_audio = false;
   bool no_mux = false;
+  bool no_s3_corrector = false;
 };
 
 void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
@@ -254,6 +255,14 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
   parser.AddFlag("", "--dense-attention",
                  "Bypass sparse attention screening for long sequences",
                  "Ref2VA & Quality", &overrides.dense_attention);
+  parser.AddFlag("", "--no-s3-corrector",
+                 "Disable Sulphur-3 S3 corrector velocity refinement even when "
+                 "using Sulphur models",
+                 "Ref2VA & Quality", &overrides.no_s3_corrector);
+  parser.AddOption("", "--s3-corrector", "PATH",
+                   "Path to s3_corrector.safetensors (enables S3 corrector "
+                   "unless --no-s3-corrector is set)",
+                   "Ref2VA & Quality", &request.s3_corrector_path);
   float_override("--hf-detail-boost",
                  "High-frequency velocity boost in late steps (default: 0.18)",
                  &overrides.hf_detail_boost);
@@ -733,6 +742,8 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     p.decode_audio = false;
   if (overrides.no_mux)
     p.mux = false;
+  if (overrides.no_s3_corrector)
+    p.s3_corrector = false;
   if (overrides.selected_frames) {
     auto frames =
         ParseSelectedFrames(*overrides.selected_frames, p.frames, error);

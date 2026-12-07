@@ -128,6 +128,7 @@ json::Value SnapshotValue(const VideoJobSnapshot& snapshot) {
   }
   root["seconds"] = snapshot.seconds;
   root["output_format"] = snapshot.output_format;
+  root["has_latents"] = snapshot.has_latents;
   if (snapshot.completed_at > 0) {
     root["completed_at"] = static_cast<long long>(snapshot.completed_at);
   } else {
@@ -223,10 +224,13 @@ std::optional<json::Value> ParseMultipartBody(
           }
         } else if (field.has_filename && binary_fields != nullptr &&
                    (field_name == "first_frame" || field_name == "last_frame" ||
+                    field_name == "input_video" ||
+                    field_name == "latent_manifest" ||
+                    field_name == "latent_video" ||
+                    field_name == "latent_audio" ||
                     IsReferenceMultipartField(field_name) ||
                     IsReferenceVideoMultipartField(field_name))) {
-          // Keyframe/reference images keep their raw bytes out of the JSON
-          // value; the empty sentinel only marks presence for CreateVideo.
+          // Keyframe/reference/latent/video fields keep raw bytes out of JSON.
           (*binary_fields)[field_name] = std::string(content);
           result[field_name] = std::string();
         } else {
@@ -284,20 +288,20 @@ bool IsUnsupportedConditioning(const json::Value& body) {
   return body.contains("input_reference");
 }
 
-HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
-  json::Value body;
-  std::map<std::string, std::string> binary_fields;
+std::optional<HttpResponse> ParseVideoRequestPayload(
+    const HttpRequest& request, json::Value* body_out,
+    std::map<std::string, std::string>* binary_fields) {
   const std::string content_type = request.header("content-type");
   std::string multipart_error;
   bool form_data = false;
   auto parsed =
-      ParseMultipartBody(request, &binary_fields, &multipart_error, &form_data);
+      ParseMultipartBody(request, binary_fields, &multipart_error, &form_data);
   if (form_data) {
     if (!parsed.has_value()) {
       return Error(400, "Bad Request", std::move(multipart_error),
                    "invalid_multipart_form");
     }
-    body = std::move(*parsed);
+    *body_out = std::move(*parsed);
   } else {
     if (!content_type.empty() &&
         !EqualCaseInsensitive(
@@ -309,15 +313,150 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                    "unsupported_media_type");
     }
     try {
-      body = json::parse(request.body);
+      *body_out = json::parse(request.body);
     } catch (const std::exception&) {
       return Error(400, "Bad Request", "request body must be valid JSON",
                    "parse_error");
     }
   }
-  if (!body.is_object()) {
+  if (!body_out->is_object()) {
     return Error(400, "Bad Request", "request body must be a JSON object",
                  "invalid_body");
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> LoadImageField(
+    const json::Value& body,
+    const std::map<std::string, std::string>& binary_fields,
+    std::string_view field, std::vector<std::uint8_t>* out) {
+  const json::Value* value = body.find(std::string(field));
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  const auto uploaded = binary_fields.find(std::string(field));
+  if (uploaded != binary_fields.end()) {
+    out->assign(uploaded->second.begin(), uploaded->second.end());
+  } else if (value->is_string() && value->str().starts_with("data:")) {
+    try {
+      core::ImageReadBudget budget;
+      const std::vector<std::uint8_t> bytes =
+          core::ReadImageUrl(value->str(), budget);
+      out->assign(bytes.begin(), bytes.end());
+    } catch (const std::exception&) {
+      out->clear();
+      return "'" + std::string(field) +
+             "' could not be read; provide an image data URL or file upload";
+    }
+  } else {
+    return "'" + std::string(field) +
+           "' must be a base64 image data URL or file upload";
+  }
+  if (out->empty() || out->size() > core::kMaxEncodedImageBytes) {
+    return "'" + std::string(field) +
+           "' is empty or exceeds the encoded image limit";
+  }
+  try {
+    const core::Image decoded =
+        core::DecodeImage(std::span<const std::uint8_t>(*out));
+    if (decoded.width == 0 || decoded.height == 0) {
+      throw std::invalid_argument("empty decode");
+    }
+  } catch (const std::exception&) {
+    return "'" + std::string(field) +
+           "' is not a decodable PNG, JPEG, or WebP image";
+  }
+  return std::nullopt;
+}
+
+std::optional<HttpResponse> LoadReferenceImages(
+    const json::Value& body,
+    const std::map<std::string, std::string>& binary_fields,
+    std::vector<std::vector<std::uint8_t>>* reference_images) {
+  for (int i = 0; i < 9; ++i) {
+    const std::string field = "reference_" + std::to_string(i);
+    if (body.find(field) != nullptr || binary_fields.contains(field)) {
+      std::vector<std::uint8_t> ref_bytes;
+      const std::optional<std::string> ref_err =
+          LoadImageField(body, binary_fields, field, &ref_bytes);
+      if (ref_err.has_value()) {
+        return Error(400, "Bad Request", *ref_err, "invalid_reference_image");
+      }
+      if (!ref_bytes.empty()) {
+        reference_images->push_back(std::move(ref_bytes));
+      }
+    }
+  }
+  if (const json::Value* refs_value = body.find("references")) {
+    if (!refs_value->is_array()) {
+      return Error(400, "Bad Request",
+                   "'references' must be an array of base64 image data URLs",
+                   "invalid_reference_image");
+    }
+    if (!reference_images->empty()) {
+      return Error(400, "Bad Request",
+                   "cannot mix multipart 'reference_i' and JSON 'references'",
+                   "invalid_reference_image");
+    }
+    if (refs_value->items().size() > 9U) {
+      return Error(400, "Bad Request", "'references' accepts at most 9 images",
+                   "invalid_reference_image");
+    }
+    for (const json::Value& item : refs_value->items()) {
+      if (!item.is_string() || !item.str().starts_with("data:")) {
+        return Error(400, "Bad Request",
+                     "each 'references' entry must be a base64 image data URL",
+                     "invalid_reference_image");
+      }
+      std::vector<std::uint8_t> ref_bytes;
+      try {
+        core::ImageReadBudget budget;
+        ref_bytes = core::ReadImageUrl(item.str(), budget);
+        const core::Image decoded =
+            core::DecodeImage(std::span<const std::uint8_t>(ref_bytes));
+        if (decoded.width == 0 || decoded.height == 0) {
+          throw std::invalid_argument("empty decode");
+        }
+      } catch (const std::exception&) {
+        return Error(400, "Bad Request",
+                     "each 'references' entry must be a decodable PNG, JPEG, "
+                     "or WebP image",
+                     "invalid_reference_image");
+      }
+      reference_images->push_back(std::move(ref_bytes));
+    }
+  }
+  return std::nullopt;
+}
+
+HttpResponse CreateResultToHttpResponse(const VideoJobCreateResult& created) {
+  if (created.result == VideoJobResult::kQueueFull) {
+    HttpResponse response =
+        Error(429, "Too Many Requests", created.error, "video_queue_full");
+    response.headers.emplace_back("Retry-After", "1");
+    return response;
+  }
+  if (created.result == VideoJobResult::kNotFound) {
+    return Error(404, "Not Found", created.error, "video_not_found");
+  }
+  if (created.result != VideoJobResult::kOk || !created.job.has_value()) {
+    const int status = created.result == VideoJobResult::kIoError ? 503 : 400;
+    return Error(
+        status, status == 503 ? "Service Unavailable" : "Bad Request",
+        created.error,
+        status == 503 ? "video_service_unavailable" : "invalid_video_request");
+  }
+  HttpResponse response = SnapshotResponse(202, "Accepted", *created.job);
+  response.headers.emplace_back("Location", "/v1/videos/" + created.job->id);
+  return response;
+}
+
+HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
+  json::Value body;
+  std::map<std::string, std::string> binary_fields;
+  if (auto parse_err = ParseVideoRequestPayload(request, &body, &binary_fields);
+      parse_err.has_value()) {
+    return std::move(*parse_err);
   }
   // Unknown members are ignored, as in the other OpenAI-compatible servers;
   // known conditioning fields are refused rather than silently dropped.
@@ -423,6 +562,8 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   float face_refine_denoise = 0.45F;
   std::optional<int> face_refine_steps;
   std::optional<int> face_refine_size;
+  std::optional<bool> s3_corrector;
+  bool save_latents = false;
   bool preset_explicit = false;
   if (const json::Value* extension = body.find("gufo")) {
     if (!extension->is_object() ||
@@ -449,7 +590,9 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
                                      "face_refine",
                                      "face_refine_denoise",
                                      "face_refine_steps",
-                                     "face_refine_size"})) {
+                                     "face_refine_size",
+                                     "s3_corrector",
+                                     "save_latents"})) {
       return Error(400, "Bad Request",
                    "'gufo' must contain only supported video options",
                    "invalid_strix_options");
@@ -625,6 +768,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
         !parse_bool("disable_teacache", &disable_teacache, &opt_err) ||
         !parse_bool("dense_attention", &dense_attention, &opt_err) ||
         !parse_bool("face_refine", &face_refine, &opt_err) ||
+        !parse_bool("save_latents", &save_latents, &opt_err) ||
         !parse_bounded_int("ref_min_long_edge", 256, 2048, &ref_min_long_edge,
                            &opt_err) ||
         !parse_bounded_int("ref_max_vision_tokens", 256, 16384,
@@ -640,6 +784,17 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
         !parse_bounded_float("face_refine_denoise", 0.05, 0.95,
                              &face_refine_denoise, &opt_err)) {
       return *opt_err;
+    }
+    if (extension->contains("s3_corrector")) {
+      const json::Value* val = extension->find("s3_corrector");
+      if (!val->is_null()) {
+        if (!val->is_bool()) {
+          return Error(400, "Bad Request",
+                       "'gufo.s3_corrector' must be a boolean or null",
+                       "invalid_s3_corrector");
+        }
+        s3_corrector = val->as_bool();
+      }
     }
   }
   if (preset_explicit && !model_preset.empty() && preset != model_preset) {
@@ -693,18 +848,19 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   if (face_refine_size.has_value()) {
     parameters->face_refine_size = *face_refine_size;
   }
+  if (s3_corrector.has_value()) {
+    parameters->s3_corrector = s3_corrector;
+  }
   if (size_value != nullptr && output_format == "mp4" &&
       ((service.provider_id() == "ltx-25" &&
         (model == "ltx-2.5" || model == "ltx-25" ||
          model == "ltx-2.5-distilled" || model == "ltx-2.5-dev" ||
          model == "ltx-2.5-768p") &&
         (parameters->preset == "distilled-512" ||
-         parameters->preset == "dev-512" ||
-         parameters->preset == "fast-384" ||
+         parameters->preset == "dev-512" || parameters->preset == "fast-384" ||
          parameters->preset == "exact-1344x768")) ||
-       (model == "minimax-h3" &&
-        (parameters->preset == "exact-512" ||
-         parameters->preset == "exact-1344x768")))) {
+       (model == "minimax-h3" && (parameters->preset == "exact-512" ||
+                                  parameters->preset == "exact-1344x768")))) {
     int custom_w = 0;
     int custom_h = 0;
     if (!ParseSizeString(size, &custom_w, &custom_h)) {
@@ -783,56 +939,10 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   // job directory by the service.
   std::vector<std::uint8_t> first_frame;
   std::vector<std::uint8_t> last_frame;
-  const auto load_keyframe = [&](std::string_view field,
-                                 std::vector<std::uint8_t>* out) {
-    const json::Value* value = body.find(std::string(field));
-    if (value == nullptr) {
-      return std::optional<std::string>{};
-    }
-    const auto uploaded = binary_fields.find(std::string(field));
-    if (uploaded != binary_fields.end()) {
-      out->assign(uploaded->second.begin(), uploaded->second.end());
-    } else if (value->is_string() && value->str().starts_with("data:")) {
-      // Only inline data URLs: the video endpoint never fetches remote
-      // imagery on the client's behalf.
-      try {
-        core::ImageReadBudget budget;
-        const std::vector<std::uint8_t> bytes =
-            core::ReadImageUrl(value->str(), budget);
-        out->assign(bytes.begin(), bytes.end());
-      } catch (const std::exception&) {
-        out->clear();
-        return std::optional<std::string>{
-            "'" + std::string(field) +
-            "' could not be read; provide an image data URL or file upload"};
-      }
-    } else {
-      return std::optional<std::string>{
-          "'" + std::string(field) +
-          "' must be a base64 image data URL or file upload"};
-    }
-    if (out->empty() || out->size() > core::kMaxEncodedImageBytes) {
-      return std::optional<std::string>{
-          "'" + std::string(field) +
-          "' is empty or exceeds the encoded image limit"};
-    }
-    try {
-      const core::Image decoded =
-          core::DecodeImage(std::span<const std::uint8_t>(*out));
-      if (decoded.width == 0 || decoded.height == 0) {
-        throw std::invalid_argument("empty decode");
-      }
-    } catch (const std::exception&) {
-      return std::optional<std::string>{
-          "'" + std::string(field) +
-          "' is not a decodable PNG, JPEG, or WebP image"};
-    }
-    return std::optional<std::string>{};
-  };
   const std::optional<std::string> first_error =
-      load_keyframe("first_frame", &first_frame);
+      LoadImageField(body, binary_fields, "first_frame", &first_frame);
   const std::optional<std::string> last_error =
-      load_keyframe("last_frame", &last_frame);
+      LoadImageField(body, binary_fields, "last_frame", &last_frame);
   if (first_error.has_value() || last_error.has_value()) {
     return Error(400, "Bad Request",
                  first_error.has_value() ? *first_error : *last_error,
@@ -840,58 +950,10 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
   }
 
   std::vector<std::vector<std::uint8_t>> reference_images;
-  for (int i = 0; i < 9; ++i) {
-    const std::string field = "reference_" + std::to_string(i);
-    if (body.find(field) != nullptr || binary_fields.contains(field)) {
-      std::vector<std::uint8_t> ref_bytes;
-      const std::optional<std::string> ref_err =
-          load_keyframe(field, &ref_bytes);
-      if (ref_err.has_value()) {
-        return Error(400, "Bad Request", *ref_err, "invalid_reference_image");
-      }
-      if (!ref_bytes.empty()) {
-        reference_images.push_back(std::move(ref_bytes));
-      }
-    }
-  }
-  if (const json::Value* refs_value = body.find("references")) {
-    if (!refs_value->is_array()) {
-      return Error(400, "Bad Request",
-                   "'references' must be an array of base64 image data URLs",
-                   "invalid_reference_image");
-    }
-    if (!reference_images.empty()) {
-      return Error(400, "Bad Request",
-                   "cannot mix multipart 'reference_i' and JSON 'references'",
-                   "invalid_reference_image");
-    }
-    if (refs_value->items().size() > 9U) {
-      return Error(400, "Bad Request", "'references' accepts at most 9 images",
-                   "invalid_reference_image");
-    }
-    for (const json::Value& item : refs_value->items()) {
-      if (!item.is_string() || !item.str().starts_with("data:")) {
-        return Error(400, "Bad Request",
-                     "each 'references' entry must be a base64 image data URL",
-                     "invalid_reference_image");
-      }
-      std::vector<std::uint8_t> ref_bytes;
-      try {
-        core::ImageReadBudget budget;
-        ref_bytes = core::ReadImageUrl(item.str(), budget);
-        const core::Image decoded =
-            core::DecodeImage(std::span<const std::uint8_t>(ref_bytes));
-        if (decoded.width == 0 || decoded.height == 0) {
-          throw std::invalid_argument("empty decode");
-        }
-      } catch (const std::exception&) {
-        return Error(400, "Bad Request",
-                     "each 'references' entry must be a decodable PNG, JPEG, "
-                     "or WebP image",
-                     "invalid_reference_image");
-      }
-      reference_images.push_back(std::move(ref_bytes));
-    }
+  if (auto ref_err =
+          LoadReferenceImages(body, binary_fields, &reference_images);
+      ref_err.has_value()) {
+    return std::move(*ref_err);
   }
 
   std::vector<std::vector<std::uint8_t>> reference_videos;
@@ -973,23 +1035,286 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
       .reference_video_bytes = std::move(reference_videos),
       .lock_canvas_to_preset = lock_resolution,
       .loras = std::move(loras),
+      .save_latents = save_latents,
   });
-  if (created.result == VideoJobResult::kQueueFull) {
-    HttpResponse response =
-        Error(429, "Too Many Requests", created.error, "video_queue_full");
-    response.headers.emplace_back("Retry-After", "1");
-    return response;
+  return CreateResultToHttpResponse(created);
+}
+
+HttpResponse FaceRefineVideo(const HttpRequest& request,
+                             VideoJobService& service) {
+  if (service.provider_id() != "minimax-h3") {
+    return Error(400, "Bad Request",
+                 "face refinement is only supported for MiniMax H3",
+                 "unsupported_model");
   }
-  if (created.result != VideoJobResult::kOk || !created.job.has_value()) {
-    const int status = created.result == VideoJobResult::kIoError ? 503 : 400;
-    return Error(
-        status, status == 503 ? "Service Unavailable" : "Bad Request",
-        created.error,
-        status == 503 ? "video_service_unavailable" : "invalid_video_request");
+  json::Value body;
+  std::map<std::string, std::string> binary_fields;
+  if (auto parse_err = ParseVideoRequestPayload(request, &body, &binary_fields);
+      parse_err.has_value()) {
+    return std::move(*parse_err);
   }
-  HttpResponse response = SnapshotResponse(202, "Accepted", *created.job);
-  response.headers.emplace_back("Location", "/v1/videos/" + created.job->id);
-  return response;
+  const std::string model =
+      service.normalize_model(body.member_str("model", "minimax-h3"));
+  if (model != "minimax-h3") {
+    return Error(400, "Bad Request", "unsupported video model",
+                 "invalid_model");
+  }
+  std::string source_job_id;
+  if (const json::Value* sj = body.find("source_job_id")) {
+    if (!sj->is_string()) {
+      return Error(400, "Bad Request", "'source_job_id' must be a string",
+                   "invalid_parameter_type");
+    }
+    source_job_id = sj->str();
+  }
+  std::string size;
+  if (const json::Value* sz = body.find("size")) {
+    if (!sz->is_string()) {
+      return Error(400, "Bad Request", "'size' must be a string",
+                   "invalid_parameter_type");
+    }
+    size = sz->str();
+  }
+  std::string seconds = "5";
+  if (const json::Value* sec = body.find("seconds")) {
+    if (sec->is_string()) {
+      seconds = sec->str();
+    } else if (sec->is_number()) {
+      seconds = sec->dump();
+    } else {
+      return Error(400, "Bad Request", "'seconds' must be a string or number",
+                   "invalid_parameter_type");
+    }
+  }
+
+  std::string preset = "exact";
+  std::uint64_t seed = 42;
+  bool vae_fp32 = false;
+  bool decode_audio = true;
+  bool dense_attention = false;
+  float hf_detail_boost = 0.18F;
+  float hf_detail_start_ratio = 0.70F;
+  float face_refine_denoise = 0.45F;
+  std::optional<int> face_refine_steps;
+  std::optional<int> face_refine_size;
+  if (const json::Value* extension = body.find("gufo")) {
+    if (!extension->is_object() ||
+        !HasOnlyMembers(
+            *extension,
+            {"preset", "seed", "vae_fp32", "decode_audio", "dense_attention",
+             "hf_detail_boost", "hf_detail_start_ratio", "face_refine_denoise",
+             "face_refine_steps", "face_refine_size"})) {
+      return Error(400, "Bad Request",
+                   "'gufo' contains unsupported face-refine options",
+                   "invalid_strix_options");
+    }
+    if (extension->contains("preset")) {
+      if (!extension->find("preset")->is_string()) {
+        return Error(400, "Bad Request", "'gufo.preset' must be a string",
+                     "invalid_preset");
+      }
+      preset = extension->member_str("preset");
+    }
+    if (extension->contains("seed")) {
+      const auto parsed = JsonUnsigned(extension->find("seed"));
+      if (!parsed.has_value()) {
+        return Error(400, "Bad Request",
+                     "'gufo.seed' must be a non-negative exact integer",
+                     "invalid_seed");
+      }
+      seed = *parsed;
+    }
+    if (extension->contains("vae_fp32")) {
+      if (!extension->find("vae_fp32")->is_bool()) {
+        return Error(400, "Bad Request", "'gufo.vae_fp32' must be a boolean",
+                     "invalid_vae_fp32");
+      }
+      vae_fp32 = extension->find("vae_fp32")->as_bool();
+    }
+    if (extension->contains("decode_audio")) {
+      if (!extension->find("decode_audio")->is_bool()) {
+        return Error(400, "Bad Request",
+                     "'gufo.decode_audio' must be a boolean",
+                     "invalid_decode_audio");
+      }
+      decode_audio = extension->find("decode_audio")->as_bool();
+    }
+    if (extension->contains("dense_attention")) {
+      if (!extension->find("dense_attention")->is_bool()) {
+        return Error(400, "Bad Request",
+                     "'gufo.dense_attention' must be a boolean",
+                     "invalid_dense_attention");
+      }
+      dense_attention = extension->find("dense_attention")->as_bool();
+    }
+    if (extension->contains("face_refine_steps")) {
+      const auto v = JsonFrame(extension->find("face_refine_steps"));
+      if (!v.has_value() || *v < 2 || *v > 32) {
+        return Error(400, "Bad Request",
+                     "'gufo.face_refine_steps' must be between 2 and 32",
+                     "invalid_face_refine_steps");
+      }
+      face_refine_steps = *v;
+    }
+    if (extension->contains("face_refine_size")) {
+      const auto v = JsonFrame(extension->find("face_refine_size"));
+      if (!v.has_value() || *v < 128 || *v > 1024 || (*v % 32) != 0) {
+        return Error(400, "Bad Request",
+                     "'gufo.face_refine_size' must be a multiple of 32 "
+                     "between 128 and 1024",
+                     "invalid_face_refine_size");
+      }
+      face_refine_size = *v;
+    }
+    if (extension->contains("face_refine_denoise")) {
+      const json::Value* val = extension->find("face_refine_denoise");
+      if (!val->is_number() || !std::isfinite(val->as_double()) ||
+          val->as_double() < 0.05 || val->as_double() > 0.95) {
+        return Error(400, "Bad Request",
+                     "'gufo.face_refine_denoise' must be between 0.05 and 0.95",
+                     "invalid_face_refine_denoise");
+      }
+      face_refine_denoise = static_cast<float>(val->as_double());
+    }
+    if (extension->contains("hf_detail_boost")) {
+      const json::Value* val = extension->find("hf_detail_boost");
+      if (!val->is_number() || !std::isfinite(val->as_double()) ||
+          val->as_double() < 0.0 || val->as_double() > 2.0) {
+        return Error(400, "Bad Request",
+                     "'gufo.hf_detail_boost' must be between 0.0 and 2.0",
+                     "invalid_hf_detail_boost");
+      }
+      hf_detail_boost = static_cast<float>(val->as_double());
+    }
+    if (extension->contains("hf_detail_start_ratio")) {
+      const json::Value* val = extension->find("hf_detail_start_ratio");
+      if (!val->is_number() || !std::isfinite(val->as_double()) ||
+          val->as_double() < 0.0 || val->as_double() > 1.0) {
+        return Error(400, "Bad Request",
+                     "'gufo.hf_detail_start_ratio' must be between 0.0 and 1.0",
+                     "invalid_hf_detail_start_ratio");
+      }
+      hf_detail_start_ratio = static_cast<float>(val->as_double());
+    }
+  }
+
+  std::string preset_error;
+  auto parameters =
+      ResolveGenerationPreset(service.provider_id(), preset, &preset_error);
+  if (!parameters.has_value()) {
+    return Error(400, "Bad Request", preset_error, "invalid_preset");
+  }
+  parameters->vae_fp32 = vae_fp32;
+  parameters->decode_audio = decode_audio;
+  parameters->dense_attention = dense_attention;
+  parameters->hf_detail_boost = hf_detail_boost;
+  parameters->hf_detail_start_ratio = hf_detail_start_ratio;
+  parameters->face_refine = true;
+  parameters->face_refine_denoise = face_refine_denoise;
+  if (face_refine_steps.has_value()) {
+    parameters->face_refine_steps = *face_refine_steps;
+  }
+  if (face_refine_size.has_value()) {
+    parameters->face_refine_size = *face_refine_size;
+  }
+  if (!size.empty()) {
+    int custom_w = 0;
+    int custom_h = 0;
+    if (!ParseSizeString(size, &custom_w, &custom_h) || custom_w < 32 ||
+        custom_h < 32 || custom_w > 4096 || custom_h > 4096 ||
+        (custom_w % 2) != 0 || (custom_h % 2) != 0) {
+      return Error(400, "Bad Request",
+                   "'size' must be even WIDTHxHEIGHT within 32..4096",
+                   "invalid_size");
+    }
+    parameters->output_width = custom_w;
+    parameters->output_height = custom_h;
+  }
+
+  std::vector<std::vector<std::uint8_t>> reference_images;
+  if (auto ref_err =
+          LoadReferenceImages(body, binary_fields, &reference_images);
+      ref_err.has_value()) {
+    return std::move(*ref_err);
+  }
+
+  std::vector<std::uint8_t> input_video_bytes;
+  if (const auto it = binary_fields.find("input_video");
+      it != binary_fields.end()) {
+    if (it->second.empty() || it->second.size() > (256ULL << 20U)) {
+      return Error(400, "Bad Request",
+                   "'input_video' is empty or exceeds 256 MiB",
+                   "invalid_input_video");
+    }
+    input_video_bytes.assign(it->second.begin(), it->second.end());
+  }
+
+  std::vector<std::uint8_t> latent_manifest_bytes;
+  if (const auto it = binary_fields.find("latent_manifest");
+      it != binary_fields.end()) {
+    latent_manifest_bytes.assign(it->second.begin(), it->second.end());
+  } else if (const json::Value* lm = body.find("latent_manifest");
+             lm != nullptr && lm->is_string() && !lm->str().empty()) {
+    latent_manifest_bytes.assign(lm->str().begin(), lm->str().end());
+  }
+  std::vector<std::uint8_t> latent_video_bytes;
+  if (const auto it = binary_fields.find("latent_video");
+      it != binary_fields.end()) {
+    latent_video_bytes.assign(it->second.begin(), it->second.end());
+  }
+  std::vector<std::uint8_t> latent_audio_bytes;
+  if (const auto it = binary_fields.find("latent_audio");
+      it != binary_fields.end()) {
+    latent_audio_bytes.assign(it->second.begin(), it->second.end());
+  }
+
+  if (size.empty() && !latent_manifest_bytes.empty()) {
+    try {
+      const json::Value lm = json::parse(std::string(
+          latent_manifest_bytes.begin(), latent_manifest_bytes.end()));
+      if (const json::Value* geom = lm.find("geometry");
+          geom != nullptr && geom->is_object()) {
+        const auto ow = JsonFrame(geom->find("output_width"));
+        const auto oh = JsonFrame(geom->find("output_height"));
+        const auto iw = JsonFrame(geom->find("width"));
+        const auto ih = JsonFrame(geom->find("height"));
+        const int resolved_w = ow.value_or(iw.value_or(0));
+        const int resolved_h = oh.value_or(ih.value_or(0));
+        if (resolved_w >= 32 && resolved_h >= 32 && (resolved_w % 2) == 0 &&
+            (resolved_h % 2) == 0) {
+          parameters->output_width = resolved_w;
+          parameters->output_height = resolved_h;
+          size = std::to_string(resolved_w) + "x" + std::to_string(resolved_h);
+        }
+      }
+    } catch (const std::exception&) {
+      return Error(400, "Bad Request", "'latent_manifest' must be valid JSON",
+                   "invalid_latent_manifest");
+    }
+  }
+  if (size.empty()) {
+    size = std::to_string(parameters->output_width) + "x" +
+           std::to_string(parameters->output_height);
+  }
+
+  const VideoJobCreateResult created = service.Create({
+      .model = model,
+      .prompt = " ",
+      .size = size,
+      .seconds = seconds,
+      .output_format = "mp4",
+      .parameters = std::move(*parameters),
+      .seed = seed,
+      .reference_image_bytes = std::move(reference_images),
+      .loras = service.default_loras(),
+      .face_refine_only = true,
+      .source_job_id = std::move(source_job_id),
+      .latent_manifest_bytes = std::move(latent_manifest_bytes),
+      .latent_video_bytes = std::move(latent_video_bytes),
+      .latent_audio_bytes = std::move(latent_audio_bytes),
+      .input_video_bytes = std::move(input_video_bytes),
+  });
+  return CreateResultToHttpResponse(created);
 }
 
 HttpResponse LookupVideo(std::string_view id, VideoJobService& service) {
@@ -1148,20 +1473,36 @@ enum class VideoSubresource : std::uint8_t {
   kContent,
   kPause,
   kResume,
+  kLatentFile,
 };
 
-std::optional<std::pair<std::string_view, VideoSubresource>> ParseVideoPath(
-    std::string_view path) {
+struct ParsedVideoPath {
+  std::string_view id;
+  VideoSubresource sub{VideoSubresource::kNone};
+  std::string_view filename;
+};
+
+std::optional<ParsedVideoPath> ParseVideoPath(std::string_view path) {
   constexpr std::string_view prefix = "/v1/videos/";
   if (!path.starts_with(prefix)) {
     return std::nullopt;
   }
   std::string_view remainder = path.substr(prefix.size());
   VideoSubresource sub = VideoSubresource::kNone;
+  std::string_view filename;
   constexpr std::string_view kContentSuffix = "/content";
   constexpr std::string_view kPauseSuffix = "/pause";
   constexpr std::string_view kResumeSuffix = "/resume";
-  if (remainder.ends_with(kContentSuffix)) {
+  constexpr std::string_view kLatentsSegment = "/latents/";
+  if (const std::size_t lat_pos = remainder.find(kLatentsSegment);
+      lat_pos != std::string_view::npos) {
+    filename = remainder.substr(lat_pos + kLatentsSegment.size());
+    remainder = remainder.substr(0, lat_pos);
+    if (filename.empty() || filename.find('/') != std::string_view::npos) {
+      return std::nullopt;
+    }
+    sub = VideoSubresource::kLatentFile;
+  } else if (remainder.ends_with(kContentSuffix)) {
     remainder.remove_suffix(kContentSuffix.size());
     sub = VideoSubresource::kContent;
   } else if (remainder.ends_with(kPauseSuffix)) {
@@ -1174,7 +1515,47 @@ std::optional<std::pair<std::string_view, VideoSubresource>> ParseVideoPath(
   if (remainder.empty() || remainder.find('/') != std::string_view::npos) {
     return std::nullopt;
   }
-  return std::pair{remainder, sub};
+  return ParsedVideoPath{remainder, sub, filename};
+}
+
+HttpResponse VideoLatentFile(std::string_view id, std::string_view filename,
+                             VideoJobService& service) {
+  const VideoJobContentResult result = service.LatentFile(id, filename);
+  if (result.result == VideoJobResult::kNotFound) {
+    return Error(404, "Not Found", "video latent file not found",
+                 "video_latent_not_found");
+  }
+  if (result.result == VideoJobResult::kNotReady) {
+    return Error(409, "Conflict", "video content is not ready",
+                 "video_not_ready");
+  }
+  if (result.result != VideoJobResult::kOk || !result.content.has_value()) {
+    return Error(503, "Service Unavailable", "video latent file is unavailable",
+                 "video_latent_unavailable");
+  }
+  const VideoJobContent& content = *result.content;
+  if (content.bytes >
+      static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+    return Error(503, "Service Unavailable", "video latent file is too large",
+                 "video_latent_unavailable");
+  }
+  std::ifstream input(content.path, std::ios::binary);
+  std::string body(static_cast<std::size_t>(content.bytes), '\0');
+  input.read(body.data(), static_cast<std::streamsize>(content.bytes));
+  if (!input && input.gcount() != static_cast<std::streamsize>(content.bytes)) {
+    return Error(503, "Service Unavailable", "video latent file is unavailable",
+                 "video_latent_unavailable");
+  }
+  return {
+      .status = 200,
+      .reason = "OK",
+      .body = std::move(body),
+      .headers =
+          {
+              {"Content-Type", content.media_type},
+          },
+      .streaming_body = {},
+  };
 }
 
 HttpResponse PauseVideo(std::string_view id, VideoJobService& service) {
@@ -1324,14 +1705,28 @@ HttpResponse HandleVideoApiRequest(const HttpRequest& request,
         .streaming_body = {},
     };
   }
+  if (request.path == "/v1/videos/face-refine") {
+    if (request.method == "POST") {
+      return FaceRefineVideo(request, service);
+    }
+    return Error(405, "Method Not Allowed", "method is not allowed",
+                 "method_not_allowed");
+  }
   const auto parsed = ParseVideoPath(request.path);
   if (!parsed.has_value()) {
     return Error(404, "Not Found", "video job not found", "video_not_found");
   }
-  const auto [id, sub] = *parsed;
+  const auto [id, sub, latent_filename] = *parsed;
   if (sub == VideoSubresource::kContent) {
     if (request.method == "GET") {
       return VideoContent(id, request, service);
+    }
+    return Error(405, "Method Not Allowed", "method is not allowed",
+                 "method_not_allowed");
+  }
+  if (sub == VideoSubresource::kLatentFile) {
+    if (request.method == "GET") {
+      return VideoLatentFile(id, latent_filename, service);
     }
     return Error(405, "Method Not Allowed", "method is not allowed",
                  "method_not_allowed");

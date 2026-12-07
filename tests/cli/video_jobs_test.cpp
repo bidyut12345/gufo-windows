@@ -693,6 +693,215 @@ void TestMultiSegmentProgress(const std::filesystem::path& root) {
       "multi-segment progress job did not complete");
 }
 
+void TestSaveLatentsAndFaceRefineModes(const std::filesystem::path& root) {
+  std::mutex mutex;
+  std::vector<VideoRequest> requests;
+  VideoJobService service(VideoJobServiceOptions{
+      .model_root = root,
+      .source_manifest = "/manifest.json",
+      .storage_root = root / "jobs",
+      .queue_capacity = 2,
+      .artifact_ttl = std::chrono::seconds(60),
+      .validate_model_inventory = false,
+      .now = []() -> std::int64_t { return 2000; },
+      .runner =
+          [&](const VideoRequest& request, const CancellationCheck&,
+              VideoProgress, void*, VideoTelemetry*, std::string*) {
+            {
+              const std::lock_guard<std::mutex> lock(mutex);
+              requests.push_back(request);
+            }
+            std::filesystem::create_directories(
+                request.output_path.parent_path());
+            std::ofstream(request.output_path, std::ios::binary) << "fake-mp4";
+            if (!request.latents_directory.empty()) {
+              std::filesystem::create_directories(request.latents_directory);
+              std::ofstream(request.latents_directory / "manifest.json",
+                            std::ios::binary)
+                  << R"({"schema":"gufo.minimax-h3-final-latents.v1","geometry":{"width":512,"height":512,"frames":22,"output_width":512,"output_height":512}})";
+              std::ofstream(request.latents_directory / "video_final.f32",
+                            std::ios::binary)
+                  << "latent-v";
+              std::ofstream(request.latents_directory / "audio_final.f32",
+                            std::ios::binary)
+                  << "latent-a";
+            }
+            return true;
+          },
+  });
+  Check(service.ready(), service.initialization_error());
+
+  // 1) Normal job with save_latents=true persists latents and serves
+  // LatentFile.
+  VideoJobRequest gen = Mp4Request("save latents test");
+  gen.save_latents = true;
+  gen.reference_image_bytes.push_back({1, 2, 3, 4});
+  const auto gen_created = service.Create(gen);
+  Check(
+      gen_created.result == VideoJobResult::kOk && gen_created.job.has_value(),
+      "save_latents job admitted");
+  const std::string gen_id = gen_created.job->id;
+  WaitUntil(
+      [&] {
+        const auto l = service.Get(gen_id);
+        return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+      },
+      "save_latents job did not complete");
+  const auto gen_done = service.Get(gen_id);
+  Check(gen_done.job.has_value() && gen_done.job->has_latents,
+        "completed save_latents job marks has_latents=true");
+  const auto lat_res = service.LatentFile(gen_id, "video_final.f32");
+  Check(lat_res.result == VideoJobResult::kOk && lat_res.content.has_value() &&
+            lat_res.content->bytes == 8U,
+        "LatentFile serves saved video_final.f32");
+  Check(service.LatentFile(gen_id, "secret.txt").result ==
+            VideoJobResult::kNotFound,
+        "LatentFile rejects disallowed filenames");
+
+  // 2) Face refine from source_job_id stages decode_latents and inherits ref.
+  VideoJobRequest fr_src;
+  fr_src.model = "minimax-h3";
+  fr_src.size = "512x512";
+  fr_src.seconds = "5";
+  fr_src.parameters = ResolveGenerationPreset("exact");
+  fr_src.parameters.face_refine = true;
+  fr_src.parameters.face_refine_size = 512;
+  fr_src.face_refine_only = true;
+  fr_src.source_job_id = gen_id;
+  const auto fr_src_created = service.Create(fr_src);
+  Check(fr_src_created.result == VideoJobResult::kOk &&
+            fr_src_created.job.has_value(),
+        "source_job_id face_refine job admitted");
+  WaitUntil(
+      [&] {
+        const auto l = service.Get(fr_src_created.job->id);
+        return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+      },
+      "source_job_id face_refine job did not complete");
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    Check(requests.size() == 2U &&
+              !requests[1].decode_latents_directory.empty() &&
+              requests[1].input_video_path.empty() &&
+              requests[1].reference_images.size() == 1U &&
+              requests[1].parameters.face_refine_size == 512,
+          "source_job_id face_refine populates decode_latents_directory");
+  }
+
+  // 3) Face refine from normal input_video stages input_video_path.
+  VideoJobRequest fr_mp4;
+  fr_mp4.model = "minimax-h3";
+  fr_mp4.size = "512x512";
+  fr_mp4.seconds = "5";
+  fr_mp4.parameters = ResolveGenerationPreset("exact");
+  fr_mp4.parameters.face_refine = true;
+  fr_mp4.face_refine_only = true;
+  fr_mp4.input_video_bytes = {'M', 'P', '4', '0'};
+  fr_mp4.reference_image_bytes.push_back({5, 6, 7, 8});
+  const auto fr_mp4_created = service.Create(fr_mp4);
+  Check(fr_mp4_created.result == VideoJobResult::kOk &&
+            fr_mp4_created.job.has_value(),
+        "input_video face_refine job admitted");
+  WaitUntil(
+      [&] {
+        const auto l = service.Get(fr_mp4_created.job->id);
+        return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+      },
+      "input_video face_refine job did not complete");
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    Check(requests.size() == 3U && !requests[2].input_video_path.empty() &&
+              requests[2].decode_latents_directory.empty() &&
+              requests[2].parameters.face_refine,
+          "input_video face_refine populates input_video_path");
+  }
+}
+
+void TestSulphurS3CorrectorDefaults(const std::filesystem::path& base) {
+  std::mutex mutex;
+  std::vector<VideoRequest> captured;
+  const auto make_runner = [&mutex, &captured] {
+    return [&mutex, &captured](const VideoRequest& request,
+                               const CancellationCheck&, VideoProgress progress,
+                               void* opaque, VideoTelemetry*,
+                               std::string*) -> bool {
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        captured.push_back(request);
+      }
+      if (progress) {
+        progress("denoiser", 1, 1, opaque);
+      }
+      std::error_code ec;
+      std::filesystem::create_directories(request.output_path.parent_path(),
+                                          ec);
+      std::ofstream out(request.output_path, std::ios::binary | std::ios::trunc);
+      out << "MP4";
+      return static_cast<bool>(out);
+    };
+  };
+
+  // 1) Sulphur model defaults s3_corrector ON.
+  {
+    const std::filesystem::path sulphur_root = base / "Sulphur-3-Ref2VA";
+    std::filesystem::create_directories(sulphur_root);
+    VideoJobService svc(VideoJobServiceOptions{
+        .model_root = sulphur_root,
+        .source_manifest = base / "manifest.json",
+        .storage_root = base / "jobs_on",
+        .validate_model_inventory = false,
+        .id_factory = NextId,
+        .runner = make_runner(),
+    });
+    Check(svc.ready() && svc.is_sulphur() && svc.s3_corrector_default() &&
+              !svc.s3_corrector_disabled_by_cli(),
+          "Sulphur model defaults S3 corrector enabled");
+    VideoJobRequest req = Mp4Request("A calm ocean wave");
+    const auto created = svc.Create(req);
+    Check(created.result == VideoJobResult::kOk && created.job.has_value(),
+          "Sulphur default job admitted");
+    WaitUntil(
+        [&] {
+          const auto l = svc.Get(created.job->id);
+          return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+        },
+        "Sulphur default job did not complete");
+  }
+
+  // 2) --no-s3-corrector disables default even on Sulphur.
+  {
+    const std::filesystem::path sulphur_root = base / "Sulphur-3-Ref2VA";
+    VideoJobService svc(VideoJobServiceOptions{
+        .model_root = sulphur_root,
+        .source_manifest = base / "manifest.json",
+        .storage_root = base / "jobs_off",
+        .no_s3_corrector = true,
+        .validate_model_inventory = false,
+        .id_factory = NextId,
+        .runner = make_runner(),
+    });
+    Check(svc.ready() && svc.is_sulphur() && !svc.s3_corrector_default() &&
+              svc.s3_corrector_disabled_by_cli(),
+          "--no-s3-corrector disables Sulphur default");
+    VideoJobRequest req = Mp4Request("A calm ocean wave");
+    const auto created = svc.Create(req);
+    Check(created.result == VideoJobResult::kOk && created.job.has_value(),
+          "Sulphur disabled-default job admitted");
+    WaitUntil(
+        [&] {
+          const auto l = svc.Get(created.job->id);
+          return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+        },
+        "Sulphur disabled-default job did not complete");
+  }
+
+  const std::lock_guard<std::mutex> lock(mutex);
+  Check(captured.size() == 2U &&
+            captured[0].parameters.s3_corrector == true &&
+            captured[1].parameters.s3_corrector == false,
+        "runner receives resolved s3_corrector default states");
+}
+
 }  // namespace
 
 void minimax_h3_register(gufo::ext::Registry&);
@@ -713,6 +922,8 @@ int main() {
   TestRunnerExceptionRecovery(base / "runner-exception");
   TestRunnerOutputBoundary(base / "runner-output-boundary");
   TestMultiSegmentProgress(base / "multi-seg-progress");
+  TestSaveLatentsAndFaceRefineModes(base / "latents-and-face-refine");
+  TestSulphurS3CorrectorDefaults(base / "sulphur-corrector");
   std::filesystem::remove_all(base, ignored);
   std::cout << "Video job lifecycle tests passed.\n";
   return 0;

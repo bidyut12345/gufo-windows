@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -96,6 +97,31 @@ bool IsKnownVideoModel(std::string_view provider_id, std::string_view model) {
          model == "minimax-h3-dev" || model == "minimax-h3-fullres";
 }
 
+bool MatchesSulphurName(std::string_view name) {
+  std::string lower;
+  lower.reserve(name.size());
+  for (const unsigned char ch : name) {
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (lower.find("sulphur") != std::string::npos) {
+    return true;
+  }
+  const auto is_word = [](char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+  };
+  std::size_t pos = 0;
+  while ((pos = lower.find("s3", pos)) != std::string_view::npos) {
+    const bool left_ok = pos == 0 || !is_word(lower[pos - 1U]);
+    const bool right_ok =
+        pos + 2U >= lower.size() || !is_word(lower[pos + 2U]);
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos += 2U;
+  }
+  return false;
+}
+
 bool ModelMatchesPreset(std::string_view provider_id, std::string_view model,
                         std::string_view preset) {
   if (provider_id == "ltx-25") {
@@ -125,29 +151,28 @@ bool MatchesOutputContract(std::string_view provider_id,
     return false;
   }
   if (request.output_format == "mp4") {
-    const std::string expected_size =
-        std::to_string(parameters.output_width) + "x" +
-        std::to_string(parameters.output_height);
+    const std::string expected_size = std::to_string(parameters.output_width) +
+                                      "x" +
+                                      std::to_string(parameters.output_height);
     if (provider_id == "ltx-25") {
-      const bool valid_ltx_preset =
-          parameters.preset == "distilled-512" ||
-          parameters.preset == "dev-512" ||
-          parameters.preset == "exact-1344x768" ||
-          parameters.preset == "fast-384";
+      const bool valid_ltx_preset = parameters.preset == "distilled-512" ||
+                                    parameters.preset == "dev-512" ||
+                                    parameters.preset == "exact-1344x768" ||
+                                    parameters.preset == "fast-384";
       return valid_ltx_preset && request.size == expected_size &&
              parameters.output_width >= 64 && parameters.output_height >= 64 &&
              parameters.mux && parameters.selected_frames.empty();
     }
-    const bool custom_exact =
-        request.size == expected_size && parameters.output_width >= 32 &&
-        parameters.output_height >= 32 &&
-        (parameters.preset == "exact-512" ||
-         parameters.preset == "exact-1344x768");
-    const bool preset_512 =
-        request.size == "512x512" && parameters.output_width == 512 &&
-        parameters.output_height == 512 &&
-        (parameters.preset == "fast-384" ||
-         parameters.preset == "aggressive-320");
+    const bool custom_exact = request.size == expected_size &&
+                              parameters.output_width >= 32 &&
+                              parameters.output_height >= 32 &&
+                              (parameters.preset == "exact-512" ||
+                               parameters.preset == "exact-1344x768");
+    const bool preset_512 = request.size == "512x512" &&
+                            parameters.output_width == 512 &&
+                            parameters.output_height == 512 &&
+                            (parameters.preset == "fast-384" ||
+                             parameters.preset == "aggressive-320");
     return (custom_exact || preset_512) && parameters.mux &&
            parameters.selected_frames.empty();
   }
@@ -237,6 +262,18 @@ bool IsSafeRegularContent(const std::filesystem::path& storage_root,
     }
   }
   return true;
+}
+
+bool IsAllowedLatentFilename(std::string_view name) {
+  return name == "manifest.json" || name == "video_final.f32" ||
+         name == "audio_final.f32";
+}
+
+bool HasValidLatentsDir(const std::filesystem::path& storage_root,
+                        const std::filesystem::path& dir) {
+  return IsSafeRegularContent(storage_root, dir / "manifest.json") &&
+         IsSafeRegularContent(storage_root, dir / "video_final.f32") &&
+         IsSafeRegularContent(storage_root, dir / "audio_final.f32");
 }
 
 std::uint64_t NextFileNonce() {
@@ -358,6 +395,9 @@ std::string SnapshotJson(const VideoJobSnapshot& snapshot) {
     root["checkpoint_step"] = snapshot.checkpoint_step;
     root["checkpoint_total"] = snapshot.checkpoint_total;
   }
+  if (snapshot.has_latents) {
+    root["has_latents"] = true;
+  }
   if (!snapshot.error_code.empty()) {
     json::Value error = json::Value::object();
     error["code"] = snapshot.error_code;
@@ -413,9 +453,8 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
       return begin;
     }
     const int bounded = std::clamp(completed, 0, total);
-    return begin + (end - begin) *
-                       (static_cast<double>(bounded) /
-                        static_cast<double>(total));
+    return begin + (end - begin) * (static_cast<double>(bounded) /
+                                    static_cast<double>(total));
   };
   if (multi_seg) {
     double f = 0.0;
@@ -430,8 +469,7 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
     } else if (subphase == "face_refine") {
       f = scaled(0.96, 1.00);
     }
-    return 0.02 + 0.95 *
-                      (static_cast<double>(seg_index - 1) + f) /
+    return 0.02 + 0.95 * (static_cast<double>(seg_index - 1) + f) /
                       static_cast<double>(seg_count);
   }
   if (subphase == "inventory") {
@@ -483,8 +521,8 @@ std::string FormatDuration(double seconds) {
 
 std::string FormatPercent1(double pct) {
   std::ostringstream out;
-  out << std::fixed << std::setprecision(1)
-      << std::clamp(pct, 0.0, 100.0) << '%';
+  out << std::fixed << std::setprecision(1) << std::clamp(pct, 0.0, 100.0)
+      << '%';
   return out.str();
 }
 
@@ -520,6 +558,8 @@ struct VideoJobService::Impl {
     std::filesystem::path last_frame_path;
     std::vector<std::filesystem::path> reference_image_paths;
     std::vector<std::filesystem::path> reference_video_paths;
+    std::filesystem::path decode_latents_directory;
+    std::filesystem::path input_video_path;
     std::filesystem::path content_path;
     std::string media_type;
     std::atomic<bool> cancelled{false};
@@ -589,6 +629,45 @@ struct VideoJobService::Impl {
         initialization_error = resolve_error.empty()
                                    ? "video model not resolved"
                                    : std::move(resolve_error);
+        return;
+      }
+    }
+    {
+      const auto* provider = ext::FindVideoProvider(provider_id);
+      is_sulphur =
+          (provider != nullptr && provider->is_sulphur != nullptr &&
+           provider->is_sulphur(options.model_root.string(),
+                                options.source_manifest.string())) ||
+          MatchesSulphurName(options.model_root.filename().string()) ||
+          MatchesSulphurName(options.source_manifest.filename().string()) ||
+          std::any_of(options.model_aliases.begin(), options.model_aliases.end(),
+                      [](const std::string& alias) {
+                        return MatchesSulphurName(alias);
+                      });
+      std::error_code ec;
+      if (provider != nullptr && provider->resolve_s3_corrector != nullptr) {
+        if (auto resolved = provider->resolve_s3_corrector(
+                options.model_root.string(), options.source_manifest.string(),
+                options.s3_corrector_path.string());
+            resolved.has_value()) {
+          s3_corrector_available = true;
+          resolved_s3_corrector_path = std::move(*resolved);
+        }
+      } else if (!options.s3_corrector_path.empty() &&
+                 std::filesystem::is_regular_file(options.s3_corrector_path,
+                                                  ec)) {
+        s3_corrector_available = true;
+        resolved_s3_corrector_path = options.s3_corrector_path;
+      }
+      s3_corrector_disabled_by_cli = options.no_s3_corrector;
+      s3_corrector_default =
+          !options.no_s3_corrector &&
+          (is_sulphur || !options.s3_corrector_path.empty());
+      if (options.validate_model_inventory && !options.no_s3_corrector &&
+          !options.s3_corrector_path.empty() && !s3_corrector_available) {
+        initialization_error =
+            "specified --s3-corrector file was not found: " +
+            options.s3_corrector_path.string();
         return;
       }
     }
@@ -701,11 +780,11 @@ struct VideoJobService::Impl {
         const double completed_at = value.member_double("completed_at", -1);
         const double expires_at = value.member_double("expires_at", -1);
         job->directory = entry.path();
-        const bool valid_output = (job->snapshot.output_format == "mp4" &&
-                                   job->snapshot.size.find('x') !=
-                                       std::string::npos) ||
-                                  (job->snapshot.output_format == "ppm" &&
-                                   job->snapshot.size == "256x256");
+        const bool valid_output =
+            (job->snapshot.output_format == "mp4" &&
+             job->snapshot.size.find('x') != std::string::npos) ||
+            (job->snapshot.output_format == "ppm" &&
+             job->snapshot.size == "256x256");
         const bool valid_numbers =
             std::isfinite(progress) && std::floor(progress) == progress &&
             progress == 100.0 && std::isfinite(created_at) &&
@@ -728,8 +807,8 @@ struct VideoJobService::Impl {
             !IsVideoId(job->snapshot.id) || job->snapshot.id != directory_id ||
             !IsKnownVideoModel(provider_id, job->snapshot.model) ||
             !ResolveDurationFrames(provider_id, job->snapshot.seconds) ||
-            !valid_output ||
-            !valid_numbers || expires_at <= static_cast<double>(now_value) ||
+            !valid_output || !valid_numbers ||
+            expires_at <= static_cast<double>(now_value) ||
             value.member_str("status") != "completed") {
           std::filesystem::remove_all(entry.path(), filesystem_error);
           filesystem_error.clear();
@@ -763,6 +842,8 @@ struct VideoJobService::Impl {
           filesystem_error.clear();
           continue;
         }
+        job->snapshot.has_latents = HasValidLatentsDir(
+            canonical_storage_root, entry.path() / "latents");
         job->snapshot.status = VideoJobStatus::kCompleted;
         jobs.emplace(job->snapshot.id, std::move(job));
       } catch (...) {
@@ -798,14 +879,13 @@ struct VideoJobService::Impl {
     job->snapshot.checkpoint_stage = std::string(phase);
     job->snapshot.checkpoint_step = completed;
     job->snapshot.checkpoint_total = total;
-    job->progress_frac =
-        std::max(job->progress_frac,
-                 std::clamp(ProgressFraction(phase, completed, total), 0.01,
-                            0.99));
+    job->progress_frac = std::max(
+        job->progress_frac,
+        std::clamp(ProgressFraction(phase, completed, total), 0.01, 0.99));
     job->snapshot.progress = std::max(
         job->snapshot.progress,
-        std::clamp(static_cast<int>(std::lround(job->progress_frac * 100.0)),
-                   1, 99));
+        std::clamp(static_cast<int>(std::lround(job->progress_frac * 100.0)), 1,
+                   99));
 
     int seg_index = 1;
     int seg_count = 1;
@@ -818,9 +898,9 @@ struct VideoJobService::Impl {
     }
     const bool is_denoiser = (subphase == "denoiser");
     const int step_marker =
-        is_denoiser ? completed
-                    : (total > 0 ? static_cast<int>(10LL * completed / total)
-                                 : 0);
+        is_denoiser
+            ? completed
+            : (total > 0 ? static_cast<int>(10LL * completed / total) : 0);
     if (job->logged_phase != phase || step_marker > job->logged_bucket) {
       const auto now = std::chrono::steady_clock::now();
       std::string step_tag;
@@ -853,16 +933,15 @@ struct VideoJobService::Impl {
         seg_tag = " seg=" + std::to_string(seg_index) + "/" +
                   std::to_string(seg_count);
       }
-      Logger::Info("video",
-                   "job=" + job->snapshot.id + " event=progress" + seg_tag +
-                       " phase=" + std::string(subphase) +
-                       " completed=" + std::to_string(completed) +
-                       " total=" + std::to_string(total) +
-                       " done=" + FormatPercent1(done_pct) +
-                       " remaining=" + FormatPercent1(rem_pct) +
-                       " elapsed=" + FormatDuration(elapsed_sec) +
-                       " eta=" + eta_str + step_tag + " " +
-                       Logger::MemoryStatus());
+      Logger::Info("video", "job=" + job->snapshot.id + " event=progress" +
+                                seg_tag + " phase=" + std::string(subphase) +
+                                " completed=" + std::to_string(completed) +
+                                " total=" + std::to_string(total) +
+                                " done=" + FormatPercent1(done_pct) +
+                                " remaining=" + FormatPercent1(rem_pct) +
+                                " elapsed=" + FormatDuration(elapsed_sec) +
+                                " eta=" + eta_str + step_tag + " " +
+                                Logger::MemoryStatus());
     }
   }
 
@@ -933,6 +1012,15 @@ struct VideoJobService::Impl {
               " steps=" + std::to_string(job->request.parameters.evaluations) +
               " seed=" + std::to_string(job->request.seed) + " " +
               Logger::MemoryStatus());
+      std::filesystem::path latents_dir;
+      if (job->request.save_latents && !job->request.face_refine_only &&
+          job->request.output_format == "mp4") {
+        const std::filesystem::path candidate = job->directory / "latents";
+        std::error_code fs_err;
+        if (!std::filesystem::exists(candidate, fs_err)) {
+          latents_dir = candidate;
+        }
+      }
       ext::VideoRequest generation{
           .model_root = options.model_root,
           .source_manifest = options.source_manifest,
@@ -940,7 +1028,7 @@ struct VideoJobService::Impl {
           .frames_directory = job->request.output_format == "ppm"
                                   ? job->directory / "frames"
                                   : std::filesystem::path(),
-          .latents_directory = {},
+          .latents_directory = std::move(latents_dir),
           .prompt = {},
           .negative_prompt = {},
           .seed = job->request.seed,
@@ -950,10 +1038,24 @@ struct VideoJobService::Impl {
           .reference_images = job->reference_image_paths,
           .reference_videos = job->reference_video_paths,
           .lock_canvas_to_preset = job->request.lock_canvas_to_preset,
-          .checkpoint_directory = job->directory / "checkpoint",
+          .checkpoint_directory = job->request.face_refine_only
+                                      ? std::filesystem::path()
+                                      : (job->directory / "checkpoint"),
           .resume_from_checkpoint = job->resume_from_checkpoint,
           .loras = job->request.loras,
+          .input_video_path = job->input_video_path,
+          .decode_latents_directory = job->decode_latents_directory,
+          .s3_corrector_path = job->request.face_refine_only
+                                   ? std::filesystem::path()
+                                   : resolved_s3_corrector_path,
       };
+      if (!generation.parameters.s3_corrector.has_value()) {
+        generation.parameters.s3_corrector = s3_corrector_default;
+      }
+      if (generation.s3_corrector_path.empty() &&
+          !job->request.face_refine_only) {
+        generation.s3_corrector_path = options.s3_corrector_path;
+      }
       {
         // Delete can clear a queued/active prompt concurrently with admission.
         const std::lock_guard<std::mutex> lock(mutex);
@@ -965,13 +1067,13 @@ struct VideoJobService::Impl {
               reinterpret_cast<const std::uint8_t*>(generation.prompt.data()),
               generation.prompt.size()));
       std::string metadata_error;
-      if (!WriteAtomic(job->directory / "parameters.json",
-                       GenerationParametersJson(provider_id,
-                                                job->request.parameters,
-                                                job->request.seed, prompt_hash),
-                       &metadata_error)) {
+      if (!WriteAtomic(
+              job->directory / "parameters.json",
+              GenerationParametersJson(provider_id, job->request.parameters,
+                                       job->request.seed, prompt_hash),
+              &metadata_error)) {
         WipeString(&generation.prompt);
-      WipeString(&generation.negative_prompt);
+        WipeString(&generation.negative_prompt);
         const std::lock_guard<std::mutex> lock(mutex);
         active.reset();
         job->snapshot.status = VideoJobStatus::kFailed;
@@ -1093,6 +1195,9 @@ struct VideoJobService::Impl {
           }
           job->snapshot = snapshot;
           if (snapshot.status == VideoJobStatus::kCompleted) {
+            snapshot.has_latents = HasValidLatentsDir(
+                canonical_storage_root, job->directory / "latents");
+            job->snapshot.has_latents = snapshot.has_latents;
             job->content_path = std::move(content_path);
             job->media_type = std::move(media_type);
           }
@@ -1130,6 +1235,11 @@ struct VideoJobService::Impl {
   VideoJobServiceOptions options;
   std::string provider_id{"minimax-h3"};
   bool ready{false};
+  bool is_sulphur{false};
+  bool s3_corrector_default{false};
+  bool s3_corrector_available{false};
+  bool s3_corrector_disabled_by_cli{false};
+  std::filesystem::path resolved_s3_corrector_path;
   std::string initialization_error;
   std::filesystem::path canonical_storage_root;
   std::mutex mutex;
@@ -1186,6 +1296,26 @@ const std::vector<ext::VideoLora>& VideoJobService::default_loras() const {
   return impl_->options.default_loras;
 }
 
+bool VideoJobService::is_sulphur() const noexcept {
+  return impl_ != nullptr && impl_->is_sulphur;
+}
+
+bool VideoJobService::s3_corrector_default() const noexcept {
+  return impl_ != nullptr && impl_->s3_corrector_default;
+}
+
+bool VideoJobService::s3_corrector_available() const noexcept {
+  return impl_ != nullptr && impl_->s3_corrector_available;
+}
+
+bool VideoJobService::s3_corrector_disabled_by_cli() const noexcept {
+  return impl_ != nullptr && impl_->s3_corrector_disabled_by_cli;
+}
+
+const std::filesystem::path& VideoJobService::s3_corrector_path() const {
+  return impl_->resolved_s3_corrector_path;
+}
+
 std::optional<std::filesystem::path> VideoJobService::FindLora(
     std::string_view name) const {
   for (const auto& [entry_name, path] : impl_->options.lora_files) {
@@ -1202,20 +1332,54 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
             .job = std::nullopt,
             .error = initialization_error()};
   }
+  const bool is_face_refine = request.face_refine_only;
   if (!IsKnownVideoModel(impl_->provider_id, request.model) ||
-      request.prompt.empty() ||
+      (!is_face_refine && request.prompt.empty()) ||
       request.prompt.find('\0') != std::string::npos ||
       (request.output_format != "mp4" && request.output_format != "ppm") ||
       !ValidateGenerationParameters(impl_->provider_id, request.parameters,
                                     nullptr) ||
-      !MatchesOutputContract(impl_->provider_id, request)) {
+      (!is_face_refine &&
+       !MatchesOutputContract(impl_->provider_id, request))) {
     return {.result = VideoJobResult::kInvalid,
             .job = std::nullopt,
             .error = "invalid video job request"};
   }
+  if (is_face_refine) {
+    const bool has_source_job = !request.source_job_id.empty();
+    const bool has_uploaded_latents = !request.latent_manifest_bytes.empty() ||
+                                      !request.latent_video_bytes.empty() ||
+                                      !request.latent_audio_bytes.empty();
+    const bool has_input_video = !request.input_video_bytes.empty();
+    const int mode_count = (has_source_job ? 1 : 0) +
+                           (has_uploaded_latents ? 1 : 0) +
+                           (has_input_video ? 1 : 0);
+    if (impl_->provider_id != "minimax-h3" || request.output_format != "mp4" ||
+        !request.parameters.face_refine || mode_count != 1) {
+      return {.result = VideoJobResult::kInvalid,
+              .job = std::nullopt,
+              .error = "invalid face-refine video job request"};
+    }
+    if (has_uploaded_latents && (request.latent_manifest_bytes.empty() ||
+                                 request.latent_video_bytes.empty())) {
+      return {.result = VideoJobResult::kInvalid,
+              .job = std::nullopt,
+              .error =
+                  "uploaded latent state requires manifest.json and "
+                  "video_final.f32"};
+    }
+    if (!has_source_job && request.reference_image_bytes.empty()) {
+      return {.result = VideoJobResult::kInvalid,
+              .job = std::nullopt,
+              .error = "face refine requires at least one reference image"};
+    }
+  }
 
   auto job = std::make_shared<Impl::Job>();
   job->request = request;
+  if (is_face_refine && job->request.prompt.empty()) {
+    job->request.prompt = " ";
+  }
   job->snapshot.id = impl_->options.id_factory();
   job->snapshot.status = VideoJobStatus::kQueued;
   job->snapshot.created_at = impl_->options.now();
@@ -1298,8 +1462,7 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
                        &job->first_frame_path,
                        &job->snapshot.first_frame_sha256) &&
         stage_keyframe(request.last_frame_bytes, kLastFrameFileName,
-                       &job->last_frame_path,
-                       &job->snapshot.last_frame_sha256);
+                       &job->last_frame_path, &job->snapshot.last_frame_sha256);
     if (staged_ok && !request.reference_image_bytes.empty()) {
       job->reference_image_paths.resize(request.reference_image_bytes.size());
       for (std::size_t i = 0; i < request.reference_image_bytes.size(); ++i) {
@@ -1323,6 +1486,151 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
           break;
         }
       }
+    }
+    if (staged_ok && is_face_refine) {
+      const auto stage_bytes =
+          [](const std::vector<std::uint8_t>& bytes,
+             const std::filesystem::path& destination) -> bool {
+        std::error_code fs_fail;
+        std::filesystem::create_directories(destination.parent_path(), fs_fail);
+        if (fs_fail) {
+          return false;
+        }
+        std::ofstream out(destination, std::ios::binary | std::ios::trunc);
+        if (!out) {
+          return false;
+        }
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        return static_cast<bool>(out);
+      };
+      if (!request.source_job_id.empty()) {
+        const auto src_it = impl_->jobs.find(request.source_job_id);
+        if (!IsVideoId(request.source_job_id) || src_it == impl_->jobs.end()) {
+          std::error_code ignored;
+          std::filesystem::remove_all(job->directory, ignored);
+          WipeString(&job->request.prompt);
+          return {.result = VideoJobResult::kNotFound,
+                  .job = std::nullopt,
+                  .error = "source video job not found or expired"};
+        }
+        const auto& src_job = src_it->second;
+        const std::filesystem::path src_latents =
+            src_job->directory / "latents";
+        if (src_job->snapshot.status != VideoJobStatus::kCompleted ||
+            !HasValidLatentsDir(impl_->canonical_storage_root, src_latents)) {
+          std::error_code ignored;
+          std::filesystem::remove_all(job->directory, ignored);
+          WipeString(&job->request.prompt);
+          return {.result = VideoJobResult::kInvalid,
+                  .job = std::nullopt,
+                  .error = "source video job has no saved latent state"};
+        }
+        if (job->reference_image_paths.empty() &&
+            src_job->reference_image_paths.empty()) {
+          std::error_code ignored;
+          std::filesystem::remove_all(job->directory, ignored);
+          WipeString(&job->request.prompt);
+          return {.result = VideoJobResult::kInvalid,
+                  .job = std::nullopt,
+                  .error = "face refine requires at least one reference image"};
+        }
+        job->decode_latents_directory = job->directory / "decode_latents";
+        std::error_code copy_err;
+        std::filesystem::create_directories(job->decode_latents_directory,
+                                            copy_err);
+        for (const char* fname :
+             {"manifest.json", "video_final.f32", "audio_final.f32"}) {
+          if (!copy_err) {
+            std::filesystem::copy_file(
+                src_latents / fname, job->decode_latents_directory / fname,
+                std::filesystem::copy_options::overwrite_existing, copy_err);
+          }
+        }
+        if (copy_err) {
+          staged_ok = false;
+        }
+        if (staged_ok && job->reference_image_paths.empty()) {
+          for (std::size_t i = 0; i < src_job->reference_image_paths.size();
+               ++i) {
+            const std::filesystem::path dst =
+                job->directory / ("reference_" + std::to_string(i) + ".img");
+            std::filesystem::copy_file(
+                src_job->reference_image_paths[i], dst,
+                std::filesystem::copy_options::overwrite_existing, copy_err);
+            if (copy_err) {
+              staged_ok = false;
+              break;
+            }
+            job->reference_image_paths.push_back(dst);
+          }
+        }
+        if (job->snapshot.size.empty() || job->snapshot.size == "512x512") {
+          if (!src_job->snapshot.size.empty()) {
+            job->snapshot.size = src_job->snapshot.size;
+            job->request.size = src_job->snapshot.size;
+          }
+          if (src_job->request.parameters.output_width > 0 &&
+              src_job->request.parameters.output_height > 0) {
+            job->request.parameters.output_width =
+                src_job->request.parameters.output_width;
+            job->request.parameters.output_height =
+                src_job->request.parameters.output_height;
+          } else {
+            const std::size_t x_pos = job->snapshot.size.find('x');
+            if (x_pos != std::string::npos) {
+              int sw = 0;
+              int sh = 0;
+              const auto [w_end, w_ec] =
+                  std::from_chars(job->snapshot.size.data(),
+                                  job->snapshot.size.data() + x_pos, sw);
+              const auto [h_end, h_ec] = std::from_chars(
+                  job->snapshot.size.data() + x_pos + 1,
+                  job->snapshot.size.data() + job->snapshot.size.size(), sh);
+              if (w_ec == std::errc{} &&
+                  w_end == job->snapshot.size.data() + x_pos &&
+                  h_ec == std::errc{} &&
+                  h_end ==
+                      job->snapshot.size.data() + job->snapshot.size.size() &&
+                  sw >= 32 && sh >= 32) {
+                job->request.parameters.output_width = sw;
+                job->request.parameters.output_height = sh;
+              }
+            }
+          }
+        }
+        if (job->snapshot.seconds.empty() &&
+            !src_job->snapshot.seconds.empty()) {
+          job->snapshot.seconds = src_job->snapshot.seconds;
+          job->request.seconds = src_job->snapshot.seconds;
+        }
+      } else if (!request.latent_manifest_bytes.empty()) {
+        job->decode_latents_directory = job->directory / "decode_latents";
+        if (!stage_bytes(request.latent_manifest_bytes,
+                         job->decode_latents_directory / "manifest.json") ||
+            !stage_bytes(request.latent_video_bytes,
+                         job->decode_latents_directory / "video_final.f32") ||
+            (!request.latent_audio_bytes.empty() &&
+             !stage_bytes(request.latent_audio_bytes,
+                          job->decode_latents_directory / "audio_final.f32"))) {
+          staged_ok = false;
+        }
+      } else if (!request.input_video_bytes.empty()) {
+        job->input_video_path = job->directory / "input_video.mp4";
+        if (!stage_bytes(request.input_video_bytes, job->input_video_path)) {
+          staged_ok = false;
+        }
+      }
+      // Drop transient upload buffers once staged on disk.
+      job->request.latent_manifest_bytes.clear();
+      job->request.latent_manifest_bytes.shrink_to_fit();
+      job->request.latent_video_bytes.clear();
+      job->request.latent_video_bytes.shrink_to_fit();
+      job->request.latent_audio_bytes.clear();
+      job->request.latent_audio_bytes.shrink_to_fit();
+      job->request.input_video_bytes.clear();
+      job->request.input_video_bytes.shrink_to_fit();
     }
     if (!staged_ok) {
       std::error_code ignored;
@@ -1408,6 +1716,55 @@ VideoJobContentResult VideoJobService::Content(std::string_view id) {
           .error = {}};
 }
 
+VideoJobContentResult VideoJobService::LatentFile(std::string_view id,
+                                                  std::string_view filename) {
+  if (!IsVideoId(id) || !IsAllowedLatentFilename(filename)) {
+    return {.result = VideoJobResult::kNotFound,
+            .content = std::nullopt,
+            .error = "video latent file not found"};
+  }
+  std::filesystem::path target_path;
+  {
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->SweepExpiredLocked();
+    const auto iterator = impl_->jobs.find(id);
+    if (iterator == impl_->jobs.end()) {
+      return {.result = VideoJobResult::kNotFound,
+              .content = std::nullopt,
+              .error = "video job not found"};
+    }
+    const auto& job = iterator->second;
+    if (job->snapshot.status != VideoJobStatus::kCompleted) {
+      return {.result = VideoJobResult::kNotReady,
+              .content = std::nullopt,
+              .error = "video job is not completed"};
+    }
+    if (!job->snapshot.has_latents) {
+      return {.result = VideoJobResult::kNotFound,
+              .content = std::nullopt,
+              .error = "video job has no saved latent state"};
+    }
+    target_path = job->directory / "latents" / std::string(filename);
+  }
+  std::uint64_t bytes = 0;
+  if (!IsSafeRegularContent(impl_->canonical_storage_root, target_path,
+                            &bytes)) {
+    return {.result = VideoJobResult::kNotFound,
+            .content = std::nullopt,
+            .error = "video latent file is unavailable"};
+  }
+  return {.result = VideoJobResult::kOk,
+          .content =
+              VideoJobContent{
+                  .path = std::move(target_path),
+                  .media_type = filename == "manifest.json"
+                                    ? "application/json"
+                                    : "application/octet-stream",
+                  .bytes = bytes,
+              },
+          .error = {}};
+}
+
 VideoJobLookupResult VideoJobService::Pause(std::string_view id) {
   if (!IsVideoId(id)) {
     return {.result = VideoJobResult::kNotFound,
@@ -1444,9 +1801,8 @@ VideoJobLookupResult VideoJobService::Pause(std::string_view id) {
   }
   job->pause_requested = true;
   job->cancelled.store(true, std::memory_order_relaxed);
-  return {.result = VideoJobResult::kOk,
-          .job = impl_->Snapshot(*job),
-          .error = {}};
+  return {
+      .result = VideoJobResult::kOk, .job = impl_->Snapshot(*job), .error = {}};
 }
 
 VideoJobLookupResult VideoJobService::Resume(std::string_view id) {
@@ -1487,7 +1843,8 @@ VideoJobLookupResult VideoJobService::Resume(std::string_view id) {
     snapshot = impl_->Snapshot(*job);
   }
   impl_->condition.notify_one();
-  return {.result = VideoJobResult::kOk, .job = std::move(snapshot), .error = {}};
+  return {
+      .result = VideoJobResult::kOk, .job = std::move(snapshot), .error = {}};
 }
 
 VideoJobLookupResult VideoJobService::Delete(std::string_view id) {
@@ -1548,9 +1905,8 @@ bool VideoJobService::AnalyzeFrames(
     return false;
   }
 
-  const std::string temp_id = impl_->options.id_factory
-                                  ? impl_->options.id_factory()
-                                  : "vlm_tmp";
+  const std::string temp_id =
+      impl_->options.id_factory ? impl_->options.id_factory() : "vlm_tmp";
   const std::filesystem::path temp_dir =
       impl_->options.storage_root / ("analyze_" + temp_id);
   std::error_code ec;

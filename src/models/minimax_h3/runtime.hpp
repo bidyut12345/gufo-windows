@@ -51,6 +51,7 @@ enum class ModelVariant : std::uint8_t {
 
 [[nodiscard]] std::string_view ToString(ResidencyMode mode) noexcept;
 [[nodiscard]] std::string_view ToString(ModelVariant variant) noexcept;
+[[nodiscard]] bool IsSulphurAssetName(std::string_view name) noexcept;
 
 struct TensorDescriptor {
   std::string component;
@@ -98,6 +99,10 @@ public:
   [[nodiscard]] const std::filesystem::path& model_root() const noexcept {
     return model_root_;
   }
+  [[nodiscard]] const std::filesystem::path& source_manifest_path()
+      const noexcept {
+    return source_manifest_path_;
+  }
   [[nodiscard]] ModelVariant variant() const noexcept { return variant_; }
   [[nodiscard]] std::string_view variant_dir() const noexcept {
     return variant_ == ModelVariant::kRef2va ? "Ref2VA" : "FL2VA";
@@ -105,6 +110,7 @@ public:
   [[nodiscard]] bool is_ref2va() const noexcept {
     return variant_ == ModelVariant::kRef2va;
   }
+  [[nodiscard]] bool is_sulphur() const noexcept { return is_sulphur_; }
   [[nodiscard]] bool has_adaln_curves() const noexcept {
     return has_adaln_curves_;
   }
@@ -128,7 +134,9 @@ public:
 
 private:
   std::filesystem::path model_root_;
+  std::filesystem::path source_manifest_path_;
   ModelVariant variant_{ModelVariant::kFl2va};
+  bool is_sulphur_{false};
   bool has_adaln_curves_{false};
   bool has_planar_qkv_{false};
   std::vector<TensorDescriptor> tensors_;

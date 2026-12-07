@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -41,6 +42,7 @@ struct DenoiserOptions {
   std::size_t max_rows_capacity{0};
   std::size_t max_condition_rows_capacity{0};
   std::shared_ptr<const DitLoras> loras;
+  std::filesystem::path s3_corrector_path;
 };
 
 struct DenoiserConditioning {
