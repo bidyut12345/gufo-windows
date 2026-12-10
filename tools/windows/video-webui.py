@@ -8174,7 +8174,8 @@ def _run_video_upscale_task(
                     if line_s:
                         out_lines.append(line_s)
                         _log_line(f"SeedVR2: {line_s}")
-                        m_pct = re.search(r"(\d{1,3})%", line_s)
+                        m_done = re.search(r"\bdone\s+(\d{1,3})(?:\.\d+)?%", line_s)
+                        m_pct = m_done or re.search(r"(\d{1,3})(?:\.\d+)?%", line_s)
                         m_frac = re.search(r"(\d+)\s*/\s*(\d+)", line_s)
                         if m_pct:
                             pct_val = max(10, min(99, int(m_pct.group(1))))

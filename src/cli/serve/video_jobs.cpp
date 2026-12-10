@@ -493,6 +493,11 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   if (subphase == "media" || subphase == "latents") {
     return scaled(0.97, 0.99);
   }
+  if (subphase == "media_decode" || subphase == "vae_encode" ||
+      subphase == "upscaling" || subphase == "vae_decode" ||
+      subphase == "media_encode" || subphase == "completed") {
+    return scaled(0.0, 1.0);
+  }
   return 0.01;
 }
 
@@ -896,7 +901,7 @@ struct VideoJobService::Impl {
       job->logged_bucket = -1;
       job->last_step_at = {};
     }
-    const bool is_denoiser = (subphase == "denoiser");
+    const bool is_denoiser = (subphase == "denoiser" || subphase == "upscaling");
     const int step_marker =
         is_denoiser
             ? completed

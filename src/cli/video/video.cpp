@@ -545,6 +545,11 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   if (subphase == "media" || subphase == "latents") {
     return scaled(0.97, 0.99);
   }
+  if (subphase == "media_decode" || subphase == "vae_encode" ||
+      subphase == "upscaling" || subphase == "vae_decode" ||
+      subphase == "media_encode" || subphase == "completed") {
+    return scaled(0.0, 1.0);
+  }
   return 0.01;
 }
 
@@ -612,7 +617,7 @@ void PrintProgress(std::string_view phase, int completed, int total,
     state->logged_bucket = -1;
     state->has_last_step_time = false;
   }
-  const bool is_denoiser = (subphase == "denoiser");
+  const bool is_denoiser = (subphase == "denoiser" || subphase == "upscaling");
   const int step_marker =
       is_denoiser ? completed
                   : (total > 0 ? static_cast<int>(10LL * completed / total) : 0);

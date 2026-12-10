@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <gufo/ext/host.hpp>
+#include <iomanip>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1037,6 +1039,7 @@ Result Model::Generate(const Request& request,
         Prefill(rt, *negative_context, sigmas[0], cancelled);
       report("prefilled");
     }
+    auto step_prev = denoise_start;
     for (int step = 0; step < run_steps; ++step) {
       if (large)
         GuardMemory(step);
@@ -1052,6 +1055,28 @@ Result Model::Generate(const Request& request,
       }
       latent = rt.Euler(latent, velocity, sigmas[step + 1] - sigmas[step]);
       rt.Synchronize();
+      const auto step_now = Clock::now();
+      const double step_sec =
+          std::chrono::duration<double>(step_now - step_prev).count();
+      const double elapsed_sec =
+          std::chrono::duration<double>(step_now - start).count();
+      step_prev = step_now;
+      const int done_steps = step + 1;
+      const double pct =
+          run_steps > 0 ? (100.0 * done_steps / run_steps) : 100.0;
+      const double rem_steps = static_cast<double>(run_steps - done_steps);
+      const double eta_sec =
+          done_steps > 0
+              ? (std::chrono::duration<double>(step_now - denoise_start).count() /
+                 done_steps) *
+                    rem_steps
+              : 0.0;
+      std::ostringstream prog;
+      prog << std::fixed << std::setprecision(1)
+           << "event=progress phase=denoiser step=" << done_steps << '/'
+           << run_steps << " done=" << pct << "% elapsed=" << elapsed_sec
+           << "s eta=" << eta_sec << "s step_time=" << step_sec << 's';
+      Log(prog.str());
       rt.Observe(observer, "latent." + std::to_string(step), latent);
       if (step == 0)
         report("step0");

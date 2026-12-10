@@ -2153,9 +2153,26 @@ function buildQueueMetaLine(item) {
   return parts.join(" · ");
 }
 
+function estimateRunningProgress(item) {
+  let pct = typeof item.progress === "number" ? item.progress : 0;
+  const baseText = item.status_text || "";
+  if (
+    item.tab !== "upscale" &&
+    pct <= 15 &&
+    item.est_total_sec > 1 &&
+    item.started_at &&
+    !baseText.startsWith("Post-upscaling")
+  ) {
+    const elapsed = Math.max(0, (Date.now() - item.started_at) / 1000);
+    pct = Math.max(8, Math.min(95, Math.round((elapsed / item.est_total_sec) * 90)));
+  }
+  return Math.max(0, Math.min(100, pct));
+}
+
 function formatRunningSummary(item) {
   const elapsed = item.started_at ? Math.max(0, (Date.now() - item.started_at) / 1000) : 0;
   const baseText = item.status_text || "Running...";
+  const pct = estimateRunningProgress(item);
   if (item.tab === "upscale" || (item.progress && item.progress > 15)) {
     return `${baseText} (${formatDuration(elapsed)})`;
   }
@@ -2163,9 +2180,9 @@ function formatRunningSummary(item) {
   if (est > 1) {
     const rem = est - elapsed;
     const eta = rem > 1 ? `ETA ~${formatDuration(rem)}` : "finishing up...";
-    return `${baseText} Elapsed ${formatDuration(elapsed)} | ${eta}`;
+    return `${baseText} ${pct}% · Elapsed ${formatDuration(elapsed)} | ${eta}`;
   }
-  return `${baseText} Elapsed ${formatDuration(elapsed)}`;
+  return `${baseText} ${pct}% · Elapsed ${formatDuration(elapsed)}`;
 }
 
 function updateLiveQueueTimers() {
@@ -2174,13 +2191,9 @@ function updateLiveQueueTimers() {
   if (!active) return;
 
   const summary = formatRunningSummary(active);
-  let pct = typeof active.progress === "number" ? active.progress : 0;
-  if (active.tab !== "upscale" && pct <= 15 && active.est_total_sec > 1 && active.started_at) {
-    const elapsed = Math.max(0, (Date.now() - active.started_at) / 1000);
-    pct = Math.max(8, Math.min(95, Math.round((elapsed / active.est_total_sec) * 90)));
-  }
+  const pct = estimateRunningProgress(active);
   $("queueProgressWrap").style.display = "block";
-  $("queueProgressBar").style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  $("queueProgressBar").style.width = `${pct}%`;
   $("queueStatusBar").className = "status-bar";
   $("queueStatusBar").textContent = summary;
 
@@ -3182,7 +3195,8 @@ def _run_seedvr2_subprocess(
                 line_s = line.strip()
                 if line_s:
                     out_lines.append(line_s)
-                    m_pct = re.search(r"(\d{1,3})%", line_s)
+                    m_done = re.search(r"\bdone\s+(\d{1,3})(?:\.\d+)?%", line_s)
+                    m_pct = m_done or re.search(r"(\d{1,3})(?:\.\d+)?%", line_s)
                     m_frac = re.search(r"(\d+)\s*/\s*(\d+)", line_s)
                     if progress_cb:
                         if m_pct:

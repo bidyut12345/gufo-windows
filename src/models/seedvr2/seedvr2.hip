@@ -2039,23 +2039,20 @@ bool UpscaleVideo(const GenerationRequest& request,
                     std::chrono::steady_clock::now() - t_vd0)
                     .count();
 
-      constexpr float kPi = 3.14159265358979323846f;
-      for (int k = 0; k < cs.overlap_prev; ++k) {
-        const float w_new =
-            0.5f - 0.5f * std::cos(kPi * static_cast<float>(k + 1) /
-                                   static_cast<float>(cs.overlap_prev + 1));
-        const float w_old = 1.0f - w_new;
+      // Clean midpoint cut in the overlap region instead of pixel-space alpha
+      // blending: adjacent chunks use independent noise and different causal
+      // VAE temporal groupings, so pixel blending causes double-exposure
+      // ghosting on moving edges. Keeping (overlap_prev + 1) / 2 frames from
+      // the previous chunk also ensures chunk_out_rgb[0] (t_lat=0) is never
+      // used for ci > 0.
+      const int keep_prev = (cs.overlap_prev + 1) / 2;
+      for (int k = keep_prev; k < cs.overlap_prev; ++k) {
         std::uint8_t* dst =
             out_rgb.data() +
             static_cast<std::size_t>(cs.start_f + k) * frame_bytes;
         const std::uint8_t* src =
             chunk_out_rgb.data() + static_cast<std::size_t>(k) * frame_bytes;
-        for (std::size_t j = 0; j < frame_bytes; ++j) {
-          const float v = w_old * static_cast<float>(dst[j]) +
-                          w_new * static_cast<float>(src[j]);
-          dst[j] = static_cast<std::uint8_t>(
-              std::clamp(static_cast<int>(std::lround(v)), 0, 255));
-        }
+        std::memcpy(dst, src, frame_bytes);
       }
       const std::size_t skip_bytes =
           static_cast<std::size_t>(cs.overlap_prev) * frame_bytes;
