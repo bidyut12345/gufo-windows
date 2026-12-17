@@ -13,7 +13,7 @@
 
 Gufo is an open-source inference engine for one machine: AMD Strix Halo, the
 Ryzen AI MAX+ 395 with its Radeon 8060S (`gfx1151`) and up to 128 GiB of
-unified memory. It serves text, embedding, speech, image and video models over
+unified memory. It serves text, embedding, speech, music, image and video models over
 OpenAI-compatible APIs, from a single binary with kernels tuned for that chip.
 It runs on Linux, where releases are built and tested, and natively on
 Windows.
@@ -28,15 +28,16 @@ that resend long conversations, and extensions let you bring your own model.
 | --- | --- | --- |
 | [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
 | [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
-| [Ornith-1.5-35B](docs/models/ornith-1.5-35b/README.md) | Text and images (`qwen35moe`, optional vision sidecar) | MIT |
+| [Ornith-1.5-35B](docs/models/ornith-1.5-35b/README.md) | Text and images (`qwen35moe`, Qwen3.6-35B-A3B, optional vision sidecar) | MIT |
 | Inkling 2 Mini | Text and images (`inkling2`, with DSpark speculative decoding) | Apache 2.0 |
 | [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | Text | MIT |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning | Apache 2.0 |
+| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video (GPU & XDNA NPU `--npu`) | Apache 2.0 |
+| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text (GPU & XDNA NPU `--npu`) | Apache 2.0 |
+| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning (GPU & XDNA NPU `--npu`) | Apache 2.0 |
+| ACE-Music V1 Flash | Text and lyrics to 48 kHz music (`ace_music_v1_flash`, built-in `/music` Web UI, discovery builds) | Upstream weights terms |
 | [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
 | [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
+| [MiniMax H3](docs/models/minimax-h3.md) | Video with sound (FL2VA, Ref2VA, Sulphur-3 corrector and face refinement) | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
 | LTX-2.5 INT8 | Video with sound from text or image (`ltx_25`, distilled and dev) | Upstream weights terms |
 | SeedVR2 (3B / 7B) | Video restoration and super-resolution (`seedvr2`, discovery builds) | Apache 2.0 |
 
