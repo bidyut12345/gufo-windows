@@ -751,13 +751,12 @@ HttpResponse ListModels(TextGenerationBackend* backend,
         video_jobs->s3_corrector_disabled_by_cli();
     data.push_back(std::move(root_model));
     const std::vector<std::string_view> presets =
-        is_ltx25
-            ? std::vector<std::string_view>{"ltx-2.5-distilled", "ltx-2.5-dev",
-                                            "ltx-2.5-768p"}
-            : std::vector<std::string_view>{
-                  "minimax-h3-exact", "minimax-h3-fast",
-                  "minimax-h3-aggressive", "minimax-h3-dev",
-                  "minimax-h3-fullres"};
+        is_ltx25 ? std::vector<std::string_view>{"ltx-2.5-distilled",
+                                                 "ltx-2.5-dev", "ltx-2.5-768p"}
+                 : std::vector<std::string_view>{
+                       "minimax-h3-exact", "minimax-h3-fast",
+                       "minimax-h3-aggressive", "minimax-h3-dev",
+                       "minimax-h3-fullres"};
     for (const std::string_view preset : presets) {
       json::Value model = json::Value::object();
       model["id"] = std::string(preset);
@@ -770,7 +769,8 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     }
     // Configured `--served-model-name` aliases of the root model (#957).
     for (const auto& alias : video_jobs->model_aliases()) {
-      if (alias == root_id) continue;
+      if (alias == root_id)
+        continue;
       json::Value model = json::Value::object();
       model["id"] = alias;
       model["object"] = "model";
@@ -2240,6 +2240,22 @@ void HttpServer::reap_workers() {
 HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (req.path == "/" && device_lost()) {
     return DeviceLost();
+  }
+  if (req.method == "GET" && tts_ != nullptr &&
+      tts_->model_id() == "ace-music-v1-flash") {
+    const bool is_music_route =
+        req.path == "/music" ||
+        (options_.enable_webui && backend_ == nullptr &&
+         (req.path == "/" || req.path == "/index.html"));
+    if (is_music_route) {
+      HttpResponse page;
+      page.status = 200;
+      page.reason = "OK";
+      page.body = std::string(MusicPage());
+      page.headers.emplace_back("Content-Type", "text/html; charset=utf-8");
+      page.headers.emplace_back("Cache-Control", "no-store");
+      return page;
+    }
   }
   if (ChatPortalService::IsPortalRoute(req)) {
     if (!options_.enable_webui) {

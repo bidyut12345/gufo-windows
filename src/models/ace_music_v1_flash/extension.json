@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "name": "ace_music_v1_flash",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "ace_music_v1_flash_register",
+  "registration_target": "gufo_ace_music_v1_flash",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "ace-music-v1-flash",
+      "capability": "speech_synthesis",
+      "keys": [
+        "safetensors:ace-music-v1-flash"
+      ],
+      "model_ids": [
+        "ace-music-v1-flash",
+        "ACE-Music-V1-Flash"
+      ],
+      "target": "gufo_ace_music_v1_flash_hip",
+      "entry": "ace_music_v1_flash_provider_register"
+    }
+  ],
+  "targets": {
+    "gufo_ace_music_v1_flash": {
+      "requires": []
+    },
+    "gufo_ace_music_v1_flash_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "ACE-Music V1 Flash",
+    "inputs": "BF16/F32 safetensors (lm/dit/decoder); text/lyrics to 48kHz music"
+  },
+  "tests": [
+    {
+      "target": "ace_music_v1_flash_config_test",
+      "ctest": "ace_music_v1_flash_config_test",
+      "check_pr": true,
+      "windows_build": true
+    }
+  ],
+  "test_labels": [
+    "ace-music-v1-flash"
+  ]
+}

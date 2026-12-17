@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "ace_music_v1_flash",
+  "target": "gufo_ace_music_v1_flash",
+  "kind": "static",
+  "purpose": "ACE-Music V1 Flash music generation: looped Qwen3.5 LM, bidirectional Qwen3.5 + refiner flow DiT, and EAR_VAE2 spectral audio decoder.",
+  "consumers": []
+}

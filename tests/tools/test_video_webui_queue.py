@@ -683,7 +683,7 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
             backend.shutdown()
             backend.server_close()
 
-    def test_face_refine_defaults_and_track_faces_sparse_feats(self):
+    def test_face_refine_defaults(self):
         pub = self.webui._public_queue_item({
             "id": "job_def",
             "name": "default-check",
@@ -714,60 +714,6 @@ class VideoWebuiRegenerateAndLastFrameTest(unittest.TestCase):
         self.assertAlmostEqual(norm["gufo"]["face_refine_denoise"], 0.45, places=3)
         self.assertAlmostEqual(norm["gufo"]["hf_detail_boost"], 0.0, places=3)
         self.assertEqual(norm["gufo"]["face_refine_size"], 384)
-
-        spec = importlib.util.spec_from_file_location("track_faces", os.path.join(_REPO_ROOT, "tools", "vision", "track_faces.py"))
-        track_faces = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(track_faces)
-        import numpy as np
-
-        feat_a = track_faces._l2_normalize(np.array([1.0, 0.0, 0.0], dtype=np.float32))
-        tr = {
-            "dets": {
-                0: {"cx": 100.0, "cy": 100.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": feat_a, "score": 0.9},
-                2: {"cx": 104.0, "cy": 102.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": None, "score": 0.9},
-                4: {"cx": 108.0, "cy": 104.0, "w": 60.0, "h": 60.0, "size": 60.0, "feat": None, "score": 0.9},
-            },
-            "mean_feat": feat_a,
-        }
-        assigned = track_faces._assign_references([tr], [[feat_a]])
-        self.assertEqual(len(assigned), 1)
-        self.assertEqual(assigned[0][1], 0)
-        start_f, end_f, boxes = track_faces._smooth_track_boxes(tr, 640, 480)
-        self.assertEqual((start_f, end_f), (0, 4))
-        self.assertEqual(len(boxes), 5)
-
-        # Fragment merging & false-positive/duplicate track capping in _merge_and_cap_assigned_tracks
-        feat_b = track_faces._l2_normalize(np.array([0.0, 1.0, 0.0], dtype=np.float32))
-        def _mk_tr(frames_list, cx, cy, size, score=0.75, feat=feat_a):
-            return {
-                "dets": {
-                    f: {"cx": float(cx), "cy": float(cy), "w": float(size), "h": float(size),
-                        "size": float(size), "feat": feat, "score": float(score)}
-                    for f in frames_list
-                },
-                "mean_feat": feat,
-            }
-        # Two fragments of person A separated by 10 frames + 1 tiny low-score fragment + 1 concurrent person B
-        frag_a1 = _mk_tr(list(range(0, 60, 2)), 200, 150, 64, score=0.80, feat=feat_a)
-        frag_a2 = _mk_tr(list(range(70, 242, 2)), 205, 152, 64, score=0.78, feat=feat_a)
-        noise_a = _mk_tr([10, 12, 14, 16], 450, 320, 40, score=0.14, feat=feat_a)
-        overlap_dup_a = _mk_tr(list(range(80, 200, 2)), 206, 153, 64, score=0.50, feat=feat_a)
-        person_b = _mk_tr(list(range(0, 240, 2)), 700, 160, 68, score=0.82, feat=feat_b)
-
-        raw_assigned = [
-            (frag_a1, 0, 0.65),
-            (frag_a2, 0, 0.62),
-            (noise_a, 0, 0.14),
-            (overlap_dup_a, 0, 0.45),
-            (person_b, 1, 0.70),
-        ]
-        capped = track_faces._merge_and_cap_assigned_tracks(raw_assigned, expected_refs=2, frame_count=243)
-        self.assertEqual(len(capped), 2)
-        refs_kept = sorted(r for _, r, _ in capped)
-        self.assertEqual(refs_kept, [0, 1])
-        merged_a = [t for t, r, _ in capped if r == 0][0]
-        self.assertIn(0, merged_a["dets"])
-        self.assertIn(240, merged_a["dets"])
 
 
 class VideoWebuiQueueFilesAndEditDialogTest(unittest.TestCase):

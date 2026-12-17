@@ -9,6 +9,7 @@ gufo_extension_target(
     denoiser.cpp
     dit.cpp
     face_refine.cpp
+    face_tracker.cpp
     generation.cpp
     image_processor.cpp
     json.cpp

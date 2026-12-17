@@ -545,6 +545,7 @@ add_library(gufo_http STATIC
   src/cli/serve/embeddings_api.cpp
   src/cli/serve/embedding_service.cpp
   src/cli/serve/audio_tts_api.cpp
+  src/cli/serve/music_page.cpp
   src/cli/serve/tts_service.cpp
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp
@@ -1591,6 +1592,13 @@ endfunction()
   set_tests_properties(minimax_h3_media_test PROPERTIES
     LABELS "cpu;models;minimax-h3;video;audio;ffmpeg;mux;quality"
     SKIP_RETURN_CODE 77)
+
+  add_executable(minimax_h3_face_tracker_test
+    tests/models/minimax_h3_face_tracker_test.cpp)
+  target_link_libraries(minimax_h3_face_tracker_test PRIVATE gufo_core ${gufo_minimax_h3_test_libraries})
+  add_test(NAME minimax_h3_face_tracker_test COMMAND minimax_h3_face_tracker_test)
+  set_tests_properties(minimax_h3_face_tracker_test PROPERTIES
+    LABELS "cpu;models;minimax-h3;video;quality")
   endif()
 
   add_executable(ggml_dequant_test tests/core/ggml_dequant_test.cpp)

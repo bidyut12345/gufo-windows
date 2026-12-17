@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <gufo/ext/platform/process.hpp>
 #include <iostream>
 #include <list>
 #include <map>
@@ -19,6 +18,7 @@
 
 #include "src/models/minimax_h3/conditioning.hpp"
 #include "src/models/minimax_h3/denoiser.hpp"
+#include "src/models/minimax_h3/face_tracker.hpp"
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
@@ -145,36 +145,6 @@ double Milliseconds(Clock::time_point begin, Clock::time_point end) {
   return std::chrono::duration<double, std::milli>(end - begin).count();
 }
 
-struct TempDirGuard {
-  std::filesystem::path path;
-  ~TempDirGuard() {
-    if (!path.empty()) {
-      std::error_code ignored;
-      std::filesystem::remove_all(path, ignored);
-    }
-  }
-};
-
-std::filesystem::path FindTrackerScript() {
-  std::error_code fs_err;
-  const std::filesystem::path cwd = std::filesystem::current_path(fs_err);
-  if (!fs_err) {
-    std::filesystem::path probe = cwd;
-    for (int depth = 0; depth < 6; ++depth) {
-      const std::filesystem::path candidate =
-          probe / "tools" / "vision" / "track_faces.py";
-      if (std::filesystem::is_regular_file(candidate, fs_err)) {
-        return candidate;
-      }
-      if (!probe.has_parent_path() || probe.parent_path() == probe) {
-        break;
-      }
-      probe = probe.parent_path();
-    }
-  }
-  return {};
-}
-
 std::filesystem::path FindVisionModel(
     const std::filesystem::path& explicit_path, std::string_view filename) {
   std::error_code fs_err;
@@ -206,56 +176,12 @@ std::filesystem::path FindVisionModel(
   return {};
 }
 
-std::string FindPythonExecutable() {
-  for (std::string_view name : {"python3", "python"}) {
-    const std::filesystem::path found = gufo::platform::FindExecutable(name);
-    if (!found.empty()) {
-      return found.string();
-    }
-  }
-  return {};
-}
-
-bool WritePpmImage(const std::filesystem::path& path, const core::Image& img,
-                   std::string* error) {
-  std::ofstream out(path, std::ios::binary);
-  if (!out.is_open()) {
-    SetError(error, "failed to create temporary face-refine reference PPM");
-    return false;
-  }
-  out << "P6\n" << img.width << ' ' << img.height << "\n255\n";
-  out.write(reinterpret_cast<const char*>(img.pixels.data()),
-            static_cast<std::streamsize>(img.pixels.size()));
-  if (!out) {
-    SetError(error, "failed to write temporary face-refine reference PPM");
-    return false;
-  }
-  return true;
-}
-
 bool DetectAndTrackFaces(
     const GenerationRequest& request, std::span<const core::Image> ref_images,
     int frame_count, int width, int height, std::span<const std::uint8_t> rgb24,
     std::vector<FaceTrack>* out_tracks,
     std::vector<std::optional<FaceCropBox>>* out_ref_boxes,
     std::string* error) {
-  out_tracks->clear();
-  if (out_ref_boxes != nullptr) {
-    out_ref_boxes->assign(ref_images.size(), std::nullopt);
-  }
-  const std::filesystem::path script = FindTrackerScript();
-  if (script.empty()) {
-    SetError(error,
-             "MiniMax H3 face-refine requires tools/vision/track_faces.py");
-    return false;
-  }
-  const std::string python_exe = FindPythonExecutable();
-  if (python_exe.empty()) {
-    SetError(
-        error,
-        "MiniMax H3 face-refine requires python with OpenCV (cv2) on PATH");
-    return false;
-  }
   const std::filesystem::path detector = FindVisionModel(
       request.face_detector_model, "face_detection_yunet_2023mar.onnx");
   const std::filesystem::path embedder = FindVisionModel(
@@ -268,155 +194,9 @@ bool DetectAndTrackFaces(
     return false;
   }
 
-  std::error_code fs_err;
-  const std::string stamp =
-      std::to_string(Clock::now().time_since_epoch().count());
-  TempDirGuard temp;
-  temp.path = std::filesystem::temp_directory_path(fs_err) /
-              ("gufo-face-refine-" + stamp);
-  std::filesystem::create_directories(temp.path, fs_err);
-  if (fs_err) {
-    SetError(error, "cannot create temp directory for face tracking");
-    return false;
-  }
-
-  const std::filesystem::path raw_rgb_path = temp.path / "frames.rgb24";
-  {
-    std::ofstream raw_out(raw_rgb_path, std::ios::binary);
-    raw_out.write(reinterpret_cast<const char*>(rgb24.data()),
-                  static_cast<std::streamsize>(rgb24.size()));
-    if (!raw_out) {
-      SetError(error, "failed writing frames for face tracking");
-      return false;
-    }
-  }
-
-  std::vector<std::string> ref_paths;
-  ref_paths.reserve(ref_images.size());
-  for (std::size_t i = 0; i < ref_images.size(); ++i) {
-    const std::filesystem::path p =
-        temp.path / ("ref_" + std::to_string(i) + ".ppm");
-    if (!WritePpmImage(p, ref_images[i], error)) {
-      return false;
-    }
-    ref_paths.push_back(p.string());
-  }
-
-  std::vector<std::string> args;
-  args.push_back(python_exe);
-  args.push_back(script.string());
-  args.push_back("--raw-rgb");
-  args.push_back(raw_rgb_path.string());
-  args.push_back("--width");
-  args.push_back(std::to_string(width));
-  args.push_back("--height");
-  args.push_back(std::to_string(height));
-  args.push_back("--frames");
-  args.push_back(std::to_string(frame_count));
-  args.push_back("--detector");
-  args.push_back(detector.string());
-  args.push_back("--embedder");
-  args.push_back(embedder.string());
-  args.push_back("--refs");
-  for (const std::string& rp : ref_paths) {
-    args.push_back(rp);
-  }
-
-  std::string json_out;
-  if (!gufo::platform::RunCapture(python_exe.c_str(), args, &json_out, error)) {
-    return false;
-  }
-
-  try {
-    const json::Value parsed = json::Parse(json_out);
-    const json::Value* tracks_val = parsed.Find("tracks");
-    if (tracks_val == nullptr || !tracks_val->IsArray()) {
-      return true;
-    }
-    for (const json::Value& item : tracks_val->AsArray()) {
-      const json::Value* r_val = item.Find("ref_index");
-      const json::Value* s_val = item.Find("start_frame");
-      const json::Value* e_val = item.Find("end_frame");
-      const json::Value* sc_val = item.Find("score");
-      const json::Value* b_val = item.Find("boxes");
-      if (r_val == nullptr || s_val == nullptr || e_val == nullptr ||
-          b_val == nullptr || !b_val->IsArray()) {
-        continue;
-      }
-      FaceTrack track;
-      track.ref_index = static_cast<int>(r_val->AsInt64());
-      track.start_frame = static_cast<int>(s_val->AsInt64());
-      track.end_frame = static_cast<int>(e_val->AsInt64());
-      track.score = sc_val && sc_val->IsNumber()
-                        ? static_cast<float>(sc_val->AsDouble())
-                        : 0.0F;
-      if (track.ref_index < 0 ||
-          static_cast<std::size_t>(track.ref_index) >= ref_images.size() ||
-          track.start_frame < 0 || track.end_frame >= frame_count ||
-          track.end_frame < track.start_frame) {
-        continue;
-      }
-      const auto& box_arr = b_val->AsArray();
-      const std::size_t expected =
-          static_cast<std::size_t>(track.end_frame - track.start_frame + 1);
-      if (box_arr.size() != expected) {
-        continue;
-      }
-      track.boxes.reserve(expected);
-      bool valid = true;
-      for (const json::Value& box_item : box_arr) {
-        if (!box_item.IsArray() || box_item.AsArray().size() != 3U) {
-          valid = false;
-          break;
-        }
-        const auto& coords = box_item.AsArray();
-        FaceCropBox box{
-            .x = static_cast<int>(coords[0].AsInt64()),
-            .y = static_cast<int>(coords[1].AsInt64()),
-            .size = static_cast<int>(coords[2].AsInt64()),
-        };
-        if (box.size < 16 || box.x < 0 || box.y < 0 ||
-            box.x + box.size > width || box.y + box.size > height) {
-          valid = false;
-          break;
-        }
-        track.boxes.push_back(box);
-      }
-      if (valid) {
-        out_tracks->push_back(std::move(track));
-      }
-    }
-    if (out_ref_boxes != nullptr) {
-      const json::Value* ref_boxes_val = parsed.Find("ref_face_boxes");
-      if (ref_boxes_val != nullptr && ref_boxes_val->IsArray()) {
-        const auto& rb_arr = ref_boxes_val->AsArray();
-        for (std::size_t i = 0; i < rb_arr.size() && i < ref_images.size();
-             ++i) {
-          const json::Value& box_item = rb_arr[i];
-          if (!box_item.IsArray() || box_item.AsArray().size() != 3U) {
-            continue;
-          }
-          const auto& coords = box_item.AsArray();
-          const FaceCropBox box{
-              .x = static_cast<int>(coords[0].AsInt64()),
-              .y = static_cast<int>(coords[1].AsInt64()),
-              .size = static_cast<int>(coords[2].AsInt64()),
-          };
-          const int rw = static_cast<int>(ref_images[i].width);
-          const int rh = static_cast<int>(ref_images[i].height);
-          if (box.size >= 16 && box.x >= 0 && box.y >= 0 &&
-              box.x + box.size <= rw && box.y + box.size <= rh) {
-            (*out_ref_boxes)[i] = box;
-          }
-        }
-      }
-    }
-  } catch (const std::exception& exc) {
-    SetError(error,
-             std::string("failed to parse face tracker output: ") + exc.what());
-    return false;
-  }
-  return true;
+  return face_track::DetectAndTrackFacesNative(
+      detector, embedder, ref_images, frame_count, width, height, rgb24,
+      out_tracks, out_ref_boxes, error);
 }
 
 void ResizeSquareRgb24(std::span<const std::uint8_t> src, int src_size,

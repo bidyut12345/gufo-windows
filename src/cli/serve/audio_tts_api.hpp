@@ -15,6 +15,8 @@ inline constexpr std::string_view kAudioTtsApiSchema = "gufo.audio-tts-api.v1";
                                                     TtsService& service);
 [[nodiscard]] HttpResponse ValidateAudioTtsRequest(const HttpRequest& request,
                                                    TtsService& service);
+/// Browser UI for music generation, served at `/` and `/music`.
+[[nodiscard]] std::string_view MusicPage();
 
 }  // namespace gufo::server
 
