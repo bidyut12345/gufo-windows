@@ -1,0 +1,4475 @@
+/* DeepSeek V4.1 Flash decoder.
+ *
+ * Follows the official inference/model.py: Engram (layers 1 and 14), shifted
+ * mHC, CSA2 KV/index sharing, sparse attention with sinks, and the routed +
+ * shared MoE. A batch of tokens runs layer-major, so prompts share every
+ * weight read; decode is a batch of one. Quantized projections run on the
+ * vendored mmvq (up to 8 tokens) and mmq kernels; everything else runs on
+ * the kernels in kernels/rocm/ds41_v41.hip.cpp. */
+#include <hip/hip_runtime_api.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <future>
+#include <gufo/ext/experimental/device_lora.hpp>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "ds41_v41.h"
+#include "engram_row_cache.h"
+#include "expert_store.h"
+#include "mmq/ds41_mmq.h"
+#include "model.h"
+#include "model_data_internal.h"
+#include "native_internal.h"
+#include "resident_api.h"
+#include "tensor_types.h"
+#include "tp.h"
+#include "v41_dspark.h"
+
+namespace {
+
+constexpr uint32_t kHc = DS41_N_HC;
+constexpr uint32_t kDim = DS41_N_EMBD;
+constexpr uint32_t kHeadDim = DS41_N_HEAD_DIM;
+constexpr uint32_t kRot = DS41_N_ROT;
+constexpr uint32_t kQDim = DS41_N_HEAD * DS41_N_HEAD_DIM;
+constexpr uint32_t kIndexQDim = DS41_N_INDEXER_HEAD * DS41_N_INDEXER_HEAD_DIM;
+constexpr uint32_t kGroupDim =
+    DS41_N_HEAD_DIM * (DS41_N_HEAD / DS41_N_OUT_GROUP);
+constexpr uint32_t kMixes = 2 * kHc + kHc * kHc;
+constexpr uint32_t kEngramIn = DS41_ENGRAM_COLS * DS41_ENGRAM_HEAD_DIM;
+constexpr uint32_t kEngramOut = kDim * (kHc + 1);
+constexpr uint32_t kMinCapacity = 16;  // the smallest batch capacity
+/* Bytes per FP4 compressed row (ds41_fp4_rows): KV block 16, index-K block 32.
+ */
+constexpr uint32_t kCompCodeBytes = kHeadDim / 2,
+                   kCompScaleBytes = kHeadDim / 16;
+constexpr uint32_t kIndexCodeBytes = DS41_N_INDEXER_HEAD_DIM / 2,
+                   kIndexScaleBytes = DS41_N_INDEXER_HEAD_DIM / 32;
+constexpr uint64_t kEngramRowsPerThread = 4;
+constexpr float kSwigluLimit = DS41_SWIGLU_CLAMP_EXP;
+constexpr uint32_t kDecodeRows = 8;  // see ds41_decoder::decode_rows
+/* Prompt batches need no single-token arithmetic: from 7 rows the batched
+ * paths are faster (7 rows 108 -> 99 ms, 8 rows 122 -> 99 ms). */
+constexpr uint32_t kPromptDecodeRows = 6;
+/* Batches of at least this many tokens send a wide (prompt-scale) prediction
+ * of the next layer's routed experts, which the store's adoption gate
+ * mirrors; other prompt batches send ordinary ones. Decode and verification
+ * batches (at most DS41_DECODER_MAX_JOINT rows) predict nothing: a prefetch
+ * of their next layer's predicted experts used 21% of its reads and delayed
+ * the demand reads behind it (DSpark 14.6 -> 18.0 tok/s without it). */
+constexpr uint32_t kPrefillPredictTokens = 1024;
+/* A prompt batch predicts its next layer only once a layer read at least
+ * 1/kPredictMissShare of its route rows. */
+constexpr uint32_t kPredictMissShare = 64;
+constexpr uint32_t kTraceK = 12;
+/* Trace mode records router predictions up to kTraceLeads layers ahead for
+ * batches of up to kTraceRows rows (decode, verification, short turns and
+ * the prompt's decoder replay), and for the replayed rows of a prompt's last
+ * batch from its last encoder layer: every decoder layer ahead. */
+constexpr uint32_t kTraceRows = DS41_DECODER_REPLAY_ROWS,
+                   kTraceLeads = DS41_N_LAYER - DS41_FIRST_DECODER_LAYER;
+
+float half_to_float(uint16_t h) {
+  const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      int e = -1;
+      do {
+        e++;
+        mant <<= 1;
+      } while ((mant & 0x400u) == 0);
+      bits = sign | (uint32_t)(127 - 15 - e) << 23 | (mant & 0x3ffu) << 13;
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000u | mant << 13;
+  } else {
+    bits = sign | (exp + 127 - 15) << 23 | mant << 13;
+  }
+  float f;
+  memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+uint16_t read_u16(const uint8_t* p) {
+  return (uint16_t)(p[0] | p[1] << 8);
+}
+
+void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+  if (j < 4) {
+    *d = q[j] & 63;
+    *m = q[j + 4] & 63;
+  } else {
+    *d = (q[j + 4] & 0xf) | ((q[j - 4] >> 6) << 4);
+    *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+  }
+}
+
+/* Host dequantization of one row; enough for the embedding and Engram rows. */
+bool dequant_row(uint32_t type, const uint8_t* src, float* out, uint32_t n) {
+  switch (type) {
+    case DS41_TENSOR_F32:
+      memcpy(out, src, n * sizeof(float));
+      return true;
+    case DS41_TENSOR_Q8_0:
+      for (uint32_t b = 0; b < n / 32; b++, src += 34) {
+        const float d = half_to_float(read_u16(src));
+        for (int i = 0; i < 32; i++)
+          out[b * 32 + i] = d * (float)(int8_t)src[2 + i];
+      }
+      return true;
+    case DS41_TENSOR_IQ4_NL: {
+      static const int8_t kValues[16] = {-127, -104, -83, -65, -49, -35,
+                                         -22,  -10,  1,   13,  25,  38,
+                                         53,   69,   89,  113};
+      for (uint32_t b = 0; b < n / 32; b++, src += 18) {
+        const float d = half_to_float(read_u16(src));
+        for (int i = 0; i < 16; i++) {
+          out[b * 32 + i] = d * kValues[src[2 + i] & 0xf];
+          out[b * 32 + 16 + i] = d * kValues[src[2 + i] >> 4];
+        }
+      }
+      return true;
+    }
+    case DS41_TENSOR_MXFP8: {
+      /* OCP MX: 2^(e - 127) times E4M3FN (no infinities, S.1111.111 is NaN). */
+      static const std::array<float, 256> kValues = [] {
+        std::array<float, 256> v{};
+        for (int c = 0; c < 256; c++) {
+          const int e = (c >> 3) & 15, m = c & 7;
+          const float x =
+              e == 0 ? ldexpf((float)m, -9) : ldexpf((float)(8 + m), e - 10);
+          v[c] = (e == 15 && m == 7) ? NAN : (c & 0x80 ? -x : x);
+        }
+        return v;
+      }();
+      /* An E4M3 value has at most four significant bits, so its product with
+       * the block's power of two is exact in double and the one rounding to
+       * float gives ldexpf's result, at a tenth of ldexpf's cost per value. */
+      for (uint32_t b = 0; b < n / 32; b++, src += 33) {
+        const double scale = std::ldexp(1.0, (int)src[0] - 127);
+        for (int i = 0; i < 32; i++)
+          out[b * 32 + i] = (float)(kValues[src[1 + i]] * scale);
+      }
+      return true;
+    }
+    case DS41_TENSOR_Q5_K:
+      for (uint32_t b = 0; b < n / 256; b++, src += 176) {
+        const float d = half_to_float(read_u16(src));
+        const float dmin = half_to_float(read_u16(src + 2));
+        const uint8_t* scales = src + 4;
+        const uint8_t* qh = src + 16;
+        const uint8_t* ql = src + 48;
+        float* y = out + b * 256;
+        uint8_t u1 = 1;
+        uint8_t u2 = 2;
+        for (int j = 0, is = 0; j < 256; j += 64, is += 2) {
+          uint8_t sc;
+          uint8_t m;
+          scale_min_k4(is, scales, &sc, &m);
+          const float d1 = d * sc;
+          const float m1 = dmin * m;
+          scale_min_k4(is + 1, scales, &sc, &m);
+          const float d2 = d * sc;
+          const float m2 = dmin * m;
+          for (int l = 0; l < 32; l++)
+            *y++ = d1 * ((ql[l] & 0xf) + (qh[l] & u1 ? 16 : 0)) - m1;
+          for (int l = 0; l < 32; l++)
+            *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+          ql += 32;
+          u1 <<= 2;
+          u2 <<= 2;
+        }
+      }
+      return true;
+    case DS41_TENSOR_Q6_K:
+      for (uint32_t b = 0; b < n / 256; b++, src += 210) {
+        const float d = half_to_float(read_u16(src + 208));
+        const uint8_t* ql = src;
+        const uint8_t* qh = src + 128;
+        const int8_t* sc = (const int8_t*)(src + 192);
+        float* y = out + b * 256;
+        for (int half = 0; half < 2;
+             half++, ql += 64, qh += 32, sc += 8, y += 128) {
+          for (int l = 0; l < 32; l++) {
+            const int is = l / 16;
+            const int q1 = (int)((ql[l] & 0xf) | ((qh[l] & 3) << 4)) - 32;
+            const int q2 =
+                (int)((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int q4 =
+                (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l] = d * sc[is] * q1;
+            y[l + 32] = d * sc[is + 2] * q2;
+            y[l + 64] = d * sc[is + 4] * q3;
+            y[l + 96] = d * sc[is + 6] * q4;
+          }
+        }
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Official precompute_freqs_cis inverse frequencies, YaRN when original_ctx >
+ * 0. */
+std::vector<float> rope_inv_freq(float base, uint64_t original_ctx) {
+  const uint32_t dim = kRot;
+  std::vector<float> freqs(dim / 2);
+  for (uint32_t i = 0; i < dim / 2; i++)
+    freqs[i] = 1.0f / powf(base, (float)(2 * i) / (float)dim);
+  if (original_ctx > 0) {
+    constexpr double kPi = 3.14159265358979323846;
+    auto corrected = [&](double rotations) {
+      return dim * std::log((double)original_ctx / (rotations * 2 * kPi)) /
+             (2 * std::log((double)base));
+    };
+    const double low =
+        std::max(std::floor(corrected(DS41_ROPE_YARN_BETA_FAST)), 0.0);
+    const double high = std::min(std::ceil(corrected(DS41_ROPE_YARN_BETA_SLOW)),
+                                 (double)dim - 1);
+    for (uint32_t i = 0; i < dim / 2; i++) {
+      const float ramp = std::clamp(
+          ((float)i - (float)low) / (float)std::max(high - low, 1e-3), 0.0f,
+          1.0f);
+      const float smooth = 1.0f - ramp;
+      freqs[i] = freqs[i] / DS41_ROPE_SCALE_FACTOR * (1.0f - smooth) +
+                 freqs[i] * smooth;
+    }
+  }
+  return freqs;
+}
+
+struct LayerState {
+  float* window =
+      nullptr;  // [DS41_N_SWA, head_dim] ring, slot pos % DS41_N_SWA
+  /* KV sources: [context / ratio] compressed KV and index-K rows as FP4
+   * (ds41_fp4_rows). */
+  uint8_t *comp = nullptr, *comp_scale = nullptr;
+  uint8_t *index_k = nullptr, *index_scale = nullptr;
+  float* pool_kv = nullptr;  // [ratio, head_dim] compressor frontier
+  float* pool_score = nullptr;
+};
+
+/* Batch capacity: up to the engine's prefill batch (2048 tokens by default,
+ * where the routed expert tiles average 32 rows per expert), fewer when the
+ * activations (about 0.6 MiB per token) would leave less than kDeviceReserve
+ * of device memory free. On gfx1151 the
+ * reported free memory runs about 1 GiB below MemAvailable, so this keeps
+ * about 2 GiB of RAM for kernel scratch and the rest of the system. */
+constexpr uint32_t kMaxBatch = DS41_MAX_PREFILL_BATCH;
+constexpr uint64_t kDeviceReserve = 1ull << 30;
+
+/* Indexer score rows (context + 1 floats per token) run in groups of up to
+ * this many tokens, bounding the score buffer to 256 MiB at any context. */
+uint32_t score_rows(uint64_t score_stride) {
+  const uint64_t rows = (256ull << 20) / (score_stride * sizeof(float));
+  return (uint32_t)std::clamp<uint64_t>(rows / 16 * 16, 16, kMaxBatch);
+}
+
+constexpr uint32_t kLogitRows = 64;  // output projection rows per pass
+
+/* Batch scratch, `capacity` rows per activation. No scratch value outlives
+ * an evaluation and the engine serializes evaluations, so every decoder of
+ * one engine and context shares one set. */
+struct Activations {
+  uint32_t capacity = 0;
+  uint32_t score_rows = 0;  // tokens per indexer score group
+  float *h = nullptr, *h2 = nullptr, *xn = nullptr;
+  float *mixes = nullptr, *pre[2] = {}, *post = nullptr, *comb = nullptr,
+        *ffn_post = nullptr, *ffn_comb = nullptr;
+  float *qa = nullptr, *qr = nullptr, *q = nullptr, *kv = nullptr,
+        *kvn = nullptr;
+  float *ckv = nullptr, *cscore = nullptr, *craw = nullptr, *latent = nullptr;
+  float *ik = nullptr, *ikn = nullptr, *iq = nullptr, *iw = nullptr;
+  float *scores = nullptr, *block_scores = nullptr;  // score_rows rows each
+  uint32_t* candidates =
+      nullptr;  // [capacity, mask_words] candidate-block bits
+  uint32_t *topk = nullptr, *block_select = nullptr;
+  float* attn_partial = nullptr;
+  /* A TP2 rank's block of each split output before its gather (tp_own). */
+  float* tp_own = nullptr;
+  float *o = nullptr, *o_group = nullptr, *oa_group = nullptr, *oa = nullptr,
+        *attn_out = nullptr;
+  float* rope =
+      nullptr;  // [cap, kRot / 2] (cos, sin) for the batched attention
+  float *router = nullptr, *route_w = nullptr;
+  int32_t* route_ids = nullptr;
+  int32_t* routed_plan =
+      nullptr;  // ds41_v41_routed_plan rows, bounds and tiles
+  int32_t* expert_plan =
+      nullptr;  // ds41_v41_expert_plan groups of a small batch
+  /* The streamed store's split gate+up passes: the resident-expert plan that
+   * overlaps the projection reads, and the read-expert plan after them. */
+  int32_t* expert_plan_split[2] = {nullptr, nullptr};
+  float *g6 = nullptr, *u6 = nullptr, *mid6 = nullptr, *down6 = nullptr;
+  float *sg = nullptr, *su = nullptr, *sm = nullptr, *sd = nullptr;
+  float *engram_in = nullptr, *engram_kv = nullptr, *logits = nullptr;
+  /* Pinned staging for the Engram rows of a batch (capacity rows), per
+   * Engram layer, so the upload does not wait for the queue to drain and no
+   * evaluation allocates host rows. Each evaluation ends with a device
+   * synchronize, so the next one finds the buffers idle. */
+  float* engram_pinned[DS41_N_ENGRAM_LAYER] = {};
+  /* Pinned staging for a batch's embeddings (capacity rows) followed by its
+   * layer-0 one-hot pre-mix (capacity * kHc), uploaded the same way. */
+  float* embd_pinned = nullptr;
+};
+
+/* The Engram rows of the prompt batch after the current one, read once the
+ * current batch's own rows are in (ds41_decoder_set_lookahead). Valid for
+ * the batch whose position, tokens and n-gram history match. */
+struct EngramAhead {
+  uint64_t tickets[DS41_N_ENGRAM_LAYER] = {};
+  const ds41_decoder* owner = nullptr;
+  uint32_t pos = 0;
+  size_t history = 0;
+  int64_t tail[DS41_ENGRAM_MAX_NGRAM - 1] = {};
+  std::vector<int> tokens;
+  std::vector<int64_t> rows;  // [slot][token][column]
+  int set = 0;                // the buffer set holding the rows
+};
+
+/* Pinned host rows of a batch's Engram layer: rows below split in lo, the
+ * rest in hi (a wide batch's extra rows, allocated while it runs). */
+struct HostRows {
+  float* lo = nullptr;
+  float* hi = nullptr;
+  uint64_t split = UINT64_MAX;
+  float* row(uint64_t t) const {
+    return t < split ? lo + t * kEngramIn : hi + (t - split) * kEngramIn;
+  }
+};
+
+/* Persistent worker pool for parallel Engram row reads + dequant jobs. Jobs run
+ * strictly in FIFO submission order (layer 1 before layer 14, current batch
+ * before lookahead), eliminating per-step thread spawns and std::async. */
+class EngramPool {
+public:
+  static constexpr uint32_t kMaxWorkers = 32;
+  static constexpr uint32_t kRing = 16;
+
+  ~EngramPool() { Shutdown(); }
+
+  uint64_t Submit(const ds41_engine* engine, const int64_t* rows, uint32_t n,
+                  HostRows out) {
+    const uint64_t count = (uint64_t)n * DS41_ENGRAM_COLS;
+    std::unique_lock<std::mutex> lock(mu_);
+    EnsureWorkersLocked();
+    done_cv_.wait(lock, [&] { return tail_ - completed_ < kRing; });
+    const uint64_t ticket = ++tail_;
+    Job& j = ring_[(ticket - 1) % kRing];
+    j.engine = engine;
+    j.rows = rows;
+    j.out = out;
+    j.count = count;
+    j.in_flight = 0;
+    j.next.store(0, std::memory_order_relaxed);
+    j.ok.store(true, std::memory_order_relaxed);
+    if (head_ + 1 == ticket) {
+      if (count == 0) {
+        ok_ring_[head_ % kRing] = true;
+        ++head_;
+        completed_ = head_;
+        done_cv_.notify_all();
+      } else {
+        WakeForLocked(count);
+      }
+    }
+    return ticket;
+  }
+
+  bool Wait(uint64_t ticket) {
+    if (ticket == 0)
+      return true;
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait(lock, [&] { return completed_ >= ticket; });
+    return ok_ring_[(ticket - 1) % kRing];
+  }
+
+  void Shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    work_cv_.notify_all();
+    for (std::thread& t : workers_)
+      if (t.joinable())
+        t.join();
+    workers_.clear();
+  }
+
+private:
+  struct Job {
+    const ds41_engine* engine = nullptr;
+    const int64_t* rows = nullptr;
+    HostRows out;
+    uint64_t count = 0;
+    uint32_t in_flight = 0;
+    std::atomic<uint64_t> next{0};
+    std::atomic<bool> ok{true};
+  };
+
+  void EnsureWorkersLocked() {
+    if (!workers_.empty())
+      return;
+    workers_.reserve(kMaxWorkers);
+    for (uint32_t w = 0; w < kMaxWorkers; ++w)
+      workers_.emplace_back([this] { WorkerLoop(); });
+  }
+
+  void WakeForLocked(uint64_t count) {
+    const uint32_t want = (uint32_t)std::min<uint64_t>(
+        kMaxWorkers, (count + kEngramRowsPerThread - 1) / kEngramRowsPerThread);
+    if (want >= kMaxWorkers) {
+      work_cv_.notify_all();
+    } else {
+      for (uint32_t i = 0; i < want; ++i)
+        work_cv_.notify_one();
+    }
+  }
+
+  void DrainEmptyLocked() {
+    bool drained = false;
+    while (head_ < tail_ && ring_[head_ % kRing].count == 0) {
+      ok_ring_[head_ % kRing] = true;
+      ++head_;
+      completed_ = head_;
+      drained = true;
+    }
+    if (drained)
+      done_cv_.notify_all();
+  }
+
+  void WorkerLoop() {
+    std::vector<uint8_t> raw;
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+      DrainEmptyLocked();
+      if (stop_)
+        return;
+      if (head_ >= tail_ ||
+          ring_[head_ % kRing].next.load(std::memory_order_relaxed) >=
+              ring_[head_ % kRing].count) {
+        work_cv_.wait(lock);
+        continue;
+      }
+      Job* job = &ring_[head_ % kRing];
+      ++job->in_flight;
+      const ds41_engram_tables* e = job->engine->engram;
+      const ds41_tensor* table = e->table;
+      const uint64_t base = table->abs_offset - e->file.shard_offset[0];
+      const gufo::platform::PlatformFile fd = e->file.shard_fd[0];
+      const uint64_t row_bytes = e->row_bytes;
+      EngramRowCache* const cache = e->rows;
+      const uint32_t type = table->type;
+      const int64_t* rows = job->rows;
+      const HostRows out = job->out;
+      const uint64_t count = job->count;
+      lock.unlock();
+
+      if (raw.size() < row_bytes)
+        raw.resize(row_bytes);
+      for (;;) {
+        const uint64_t i0 = job->next.fetch_add(kEngramRowsPerThread,
+                                                std::memory_order_relaxed);
+        if (i0 >= count)
+          break;
+        const uint64_t end = std::min(i0 + kEngramRowsPerThread, count);
+        for (uint64_t i = i0; i < end; ++i) {
+          if (!job->ok.load(std::memory_order_relaxed))
+            break;
+          float* dst = out.row(i / DS41_ENGRAM_COLS) +
+                       (i % DS41_ENGRAM_COLS) * DS41_ENGRAM_HEAD_DIM;
+          if (rows[i] < 0) {
+            std::fill_n(dst, DS41_ENGRAM_HEAD_DIM, 0.0f);
+            continue;
+          }
+          const uint64_t at = base + (uint64_t)rows[i] * row_bytes;
+          bool ok = cache && cache->Get(rows[i], raw.data());
+          if (!ok) {
+            ok = gufo::platform::ReadFileAt(fd, raw.data(), row_bytes, at) ==
+                 row_bytes;
+            if (ok && cache)
+              cache->Put(rows[i], raw.data());
+          }
+          if (!ok || !dequant_row(type, raw.data(), dst, DS41_ENGRAM_HEAD_DIM))
+            job->ok.store(false, std::memory_order_relaxed);
+        }
+      }
+
+      lock.lock();
+      --job->in_flight;
+      if (job->in_flight == 0 &&
+          job->next.load(std::memory_order_relaxed) >= count) {
+        const bool ok = job->ok.load(std::memory_order_relaxed);
+        if (!ok)
+          fprintf(stderr, "ds41: Engram row read failed\n");
+        ok_ring_[head_ % kRing] = ok;
+        ++head_;
+        completed_ = head_;
+        DrainEmptyLocked();
+        done_cv_.notify_all();
+        if (head_ < tail_)
+          WakeForLocked(ring_[head_ % kRing].count);
+      }
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable work_cv_;
+  std::condition_variable done_cv_;
+  std::vector<std::thread> workers_;
+  Job ring_[kRing];
+  bool ok_ring_[kRing] = {};
+  uint64_t head_ = 0;
+  uint64_t tail_ = 0;
+  uint64_t completed_ = 0;
+  bool stop_ = false;
+};
+
+/* Device pages mapped at chosen addresses; ranges whose buffers are never
+ * live together share pages. ROCm's hipMemMap takes no offset into a
+ * physical allocation, so the pool is one allocation per segment between
+ * the ranges' boundaries. */
+constexpr uint64_t kAliasPage = 2ull << 20;
+
+class AliasPool {
+public:
+  AliasPool() = default;
+  AliasPool(const AliasPool&) = delete;
+  AliasPool& operator=(const AliasPool&) = delete;
+  ~AliasPool() { Unmap(); }
+  /* Maps [va, va + bytes) onto the pool's [offset, offset + bytes). */
+  void Add(char* va, uint64_t offset, uint64_t bytes) {
+    ranges_.push_back({va, offset, bytes});
+  }
+  /* The bytes of each range Map(fraction) backs: its first `fraction` of
+   * whole pages, plus one, as rows round up into the pages past them. */
+  static uint64_t Prefix(uint64_t bytes, double fraction) {
+    if (fraction >= 1.0)
+      return bytes;
+    const uint64_t pages =
+        (uint64_t)std::ceil((double)bytes * fraction / (double)kAliasPage) + 1;
+    return std::min(bytes, pages * kAliasPage);
+  }
+  /* Pool bytes Map(fraction) backs. */
+  uint64_t bytes(double fraction = 1.0) const {
+    uint64_t total = 0;
+    for (const Segment& s : Segments(fraction))
+      total += s.end - s.begin;
+    return total;
+  }
+  /* Backs the first `fraction` of every range (Prefix). */
+  bool Map(double fraction = 1.0) {
+    if (!handles_.empty())
+      return true;
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess)
+      return false;
+    hipMemAllocationProp prop = {};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = device;
+    hipMemAccessDesc access = {};
+    access.location = prop.location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    const std::vector<Segment> segments = Segments(fraction);
+    bool ok = true;
+    for (size_t i = 0; i < segments.size() && ok; i++) {
+      hipMemGenericAllocationHandle_t handle{};
+      ok = hipMemCreate(&handle, segments[i].end - segments[i].begin, &prop,
+                        0) == hipSuccess;
+      if (ok)
+        handles_.push_back(handle);
+    }
+    for (const Range& r : ranges_) {
+      const uint64_t end = r.offset + Prefix(r.bytes, fraction);
+      size_t i = std::lower_bound(segments.begin(), segments.end(), r.offset,
+                                  [](const Segment& s, uint64_t at) {
+                                    return s.begin < at;
+                                  }) -
+                 segments.begin();
+      for (; ok && i < segments.size() && segments[i].begin < end; i++) {
+        char* at = r.va + (segments[i].begin - r.offset);
+        const uint64_t len = segments[i].end - segments[i].begin;
+        ok = hipMemMap(at, len, 0, handles_[i], 0) == hipSuccess;
+        if (ok)
+          maps_.emplace_back(at, len);
+        ok = ok && hipMemSetAccess(at, len, &access, 1) == hipSuccess;
+      }
+    }
+    if (!ok) {
+      (void)hipGetLastError();
+      Unmap();
+    }
+    return ok;
+  }
+  void Unmap() {
+    for (const auto& [at, len] : maps_)
+      (void)hipMemUnmap(at, len);
+    for (hipMemGenericAllocationHandle_t handle : handles_)
+      (void)hipMemRelease(handle);
+    maps_.clear();
+    handles_.clear();
+  }
+
+private:
+  struct Range {
+    char* va;
+    uint64_t offset, bytes;
+  };
+  struct Segment {
+    uint64_t begin, end;
+  };
+  /* The pool pieces between the backed ranges' boundaries that some backed
+   * range covers, ascending. */
+  std::vector<Segment> Segments(double fraction) const {
+    std::vector<uint64_t> cuts;
+    for (const Range& r : ranges_)
+      cuts.insert(cuts.end(), {r.offset, r.offset + Prefix(r.bytes, fraction)});
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    std::vector<Segment> segments;
+    for (size_t i = 0; i + 1 < cuts.size(); i++)
+      for (const Range& r : ranges_)
+        if (r.offset <= cuts[i] &&
+            cuts[i + 1] <= r.offset + Prefix(r.bytes, fraction)) {
+          segments.push_back({cuts[i], cuts[i + 1]});
+          break;
+        }
+    return segments;
+  }
+  std::vector<Range> ranges_;
+  std::vector<hipMemGenericAllocationHandle_t> handles_;
+  std::vector<std::pair<char*, uint64_t>> maps_;
+};
+
+struct SharedActivations {
+  ds41_engine* engine = nullptr;
+  uint32_t context = 0;
+  Activations views;
+  std::vector<void*> device;
+  uint64_t logits_gen = 0;  // evaluations whose logits views.logits held
+  /* A second set of Engram row buffers: a batch reads its rows from one set
+   * while the next batch's rows land in the other. */
+  float* engram_ahead[DS41_N_ENGRAM_LAYER] = {};
+  EngramAhead ahead;
+  EngramPool engram_pool;
+  /* views is narrow, or wide while a long prompt runs (ds41_decoder_map_wide):
+   * the same device buffers, wide's extra rows mapped. gen counts the
+   * switches, so decoders refresh their copy of views. */
+  Activations narrow, wide;
+  uint64_t gen = 0;
+  /* The address range of the buffers with wide rows (null without), the
+   * pages of their first narrow rows and those of the rest. */
+  char* wide_va = nullptr;
+  uint64_t wide_va_bytes = 0;
+  AliasPool narrow_pages, tail_pages;
+  std::vector<std::pair<char*, uint64_t>>
+      wide_rows;  // the ranges tail_pages backs, cleared after each map
+  /* Pinned host rows past narrow.capacity for each Engram buffer set and
+   * slot, allocated while mapped. */
+  float* engram_wide[2][DS41_N_ENGRAM_LAYER] = {};
+  bool wide_mapped = false;
+  ~SharedActivations() {
+    engram_pool.Wait(ahead.tickets[DS41_N_ENGRAM_LAYER - 1]);
+    engram_pool.Shutdown();
+    for (auto& set : engram_wide)
+      for (float* p : set)
+        if (p)
+          (void)hipHostFree(p);
+    if (wide.embd_pinned)
+      (void)hipHostFree(wide.embd_pinned);
+    for (float* p : engram_ahead)
+      if (p)
+        (void)hipHostFree(p);
+    for (void* p : device)
+      (void)hipFree(p);
+    for (float* p : narrow.engram_pinned)
+      if (p)
+        (void)hipHostFree(p);
+    if (narrow.embd_pinned)
+      (void)hipHostFree(narrow.embd_pinned);
+    tail_pages.Unmap();
+    narrow_pages.Unmap();
+    if (wide_va)
+      (void)hipMemAddressFree(wide_va, wide_va_bytes);
+  }
+};
+
+/* Waits for a pending Engram lookahead read and drops it. */
+void join_engram_ahead(SharedActivations& sh) {
+  (void)sh.engram_pool.Wait(sh.ahead.tickets[DS41_N_ENGRAM_LAYER - 1]);
+  for (uint64_t& t : sh.ahead.tickets)
+    t = 0;
+  sh.ahead.owner = nullptr;
+}
+
+/* The rows a wide map backs for a prompt of `rows` tokens (0: all). */
+uint32_t wide_map_rows(const SharedActivations& sh, uint64_t rows) {
+  const uint64_t cap = sh.wide.capacity;
+  if (!rows || rows >= cap)
+    return (uint32_t)cap;
+  return (uint32_t)std::max<uint64_t>(sh.narrow.capacity + 16,
+                                      (rows + 15) / 16 * 16);
+}
+
+/* The share of each wide buffer's extra rows a map of `rows` backs. */
+double wide_fraction(const SharedActivations& sh, uint32_t rows) {
+  return (double)(rows - sh.narrow.capacity) /
+         (double)(sh.wide.capacity - sh.narrow.capacity);
+}
+
+/* Bytes a wide pass of `rows` (0: all) maps beyond the narrow scratch:
+ * device rows and pinned host rows. */
+uint64_t wide_extra_bytes(const SharedActivations& sh, uint64_t rows = 0) {
+  if (!sh.wide_va)
+    return 0;
+  const uint32_t mapped = wide_map_rows(sh, rows);
+  const uint64_t extra = mapped - sh.narrow.capacity;
+  return sh.tail_pages.bytes(wide_fraction(sh, mapped)) +
+         2 * DS41_N_ENGRAM_LAYER * extra * kEngramIn * sizeof(float) +
+         (uint64_t)mapped * (kDim + kHc) * sizeof(float);
+}
+
+/* An Engram buffer set's host rows for slot (set 1 is the lookahead's). */
+HostRows engram_host_rows(const SharedActivations& sh, int set, uint32_t slot) {
+  return {set ? sh.engram_ahead[slot] : sh.narrow.engram_pinned[slot],
+          sh.engram_wide[set][slot], sh.narrow.capacity};
+}
+
+std::mutex g_shared_mutex;
+std::vector<std::weak_ptr<SharedActivations>> g_shared;
+
+}  // namespace
+
+struct ds41_decoder : Activations {
+  ds41_engine* engine = nullptr;
+  uint32_t context = 0;
+  uint32_t pos = 0;
+  uint64_t views_gen =
+      0;  // the SharedActivations::gen of this copy of its views
+  uint64_t score_stride = 0;
+  uint64_t block_stride = 0;
+  uint64_t mask_words = 0;
+  std::vector<void*> allocations;  // decoder state
+  std::shared_ptr<SharedActivations> shared;
+  LayerState layer[DS41_N_LAYER];
+  float* freq_plain = nullptr;
+  float* freq_compress = nullptr;
+
+  int comp_layer = -1;
+  /* Positions whose encoder window rings prompt evaluations keep aside
+   * (ds41_decoder_set_captures): capture_rings holds
+   * [capture][encoder layer][DS41_N_SWA, head_dim], and capture_held marks
+   * the ones an evaluation has covered since they were set. */
+  uint32_t capture_pos[DS41_DECODER_MAX_CAPTURES] = {};
+  bool capture_held[DS41_DECODER_MAX_CAPTURES] = {};
+  uint32_t capture_n = 0;
+  float* capture_rings = nullptr;
+  /* During a bounded-replay prompt evaluation, the decoder layers' first
+   * visible window position; 0 otherwise. */
+  uint32_t window_floor = 0;
+  /* A speculative batch of spec_n rows from spec_pos0 holds every layer's
+   * window rows and the KV source layers' compressor inputs (kv, score)
+   * here until ds41_decoder_commit; spec_n is 0 otherwise. spec_eval marks
+   * the evaluation of that batch. */
+  uint32_t spec_pos0 = 0, spec_n = 0;
+  bool spec_eval = false;
+  float* spec_window =
+      nullptr;  // [layer][DS41_DECODER_MAX_SPECULATIVE][head_dim]
+  float* spec_pool =
+      nullptr;  // [layer][kv, score][DS41_DECODER_MAX_SPECULATIVE][head_dim]
+  /* DSpark target features: [DS41_DSPARK_FEATURE_ROWS][3 * dim] hc-means of
+   * the target layers' inputs for positions feature_pos0 .. + feature_rows. */
+  float* features = nullptr;
+  uint32_t feature_pos0 = 0, feature_rows = 0;
+  /* Rows of the last evaluation's logits still resident in the shared
+   * logits (all of them up to one output pass, until another decoder of the
+   * engine evaluates), and ds41_decoder_sample's scratch. */
+  uint32_t resident_logits = 0;
+  uint32_t logits_row0 = 0;  // their first row there
+  uint64_t logits_gen = 0;   // the evaluation that left them
+  void* sample_scratch = nullptr;
+  /* The grammar mask of a constrained draw on the device, and the words it
+   * holds (uploaded again only when they change). */
+  uint32_t* sample_mask = nullptr;
+  std::vector<uint32_t> sample_mask_words;
+  /* Rows' device argmax for the speculative evaluations (row_argmax), and
+   * where eval_rows leaves them on the host (null: not wanted). */
+  int32_t* row_argmax = nullptr;
+  int32_t* argmax_out = nullptr;
+  /* Streamed-expert prefetch (expert_store.h): the next layer's router is
+   * evaluated one layer early on this layer's FFN input, and the store's
+   * thread submits a background read when each prediction's ids land. The
+   * per-layer pinned rows and events keep concurrent predictions valid. */
+  int32_t* pred_ids = nullptr;  // device [capacity][DS41_N_EXPERT_USED]
+  float* pred_w = nullptr;      // device [capacity][DS41_N_EXPERT_USED]
+  int32_t* pred_pinned =
+      nullptr;  // pinned [DS41_N_LAYER][capacity][DS41_N_EXPERT_USED]
+  hipEvent_t pred_events[DS41_N_LAYER] = {};
+  bool pred_ok = true;
+  /* The last rows whose last-layer FFN this evaluation uses (its logit
+   * rows); the routes of the rows before them are dropped there. */
+  uint32_t last_ffn_rows = UINT32_MAX;
+  /* Layers this eval runs: a prompt batch whose rows all stop at the replay
+   * boundary ends at the first decoder layer, and predicts nothing past it. */
+  uint32_t pass_end = DS41_N_LAYER;
+  /* Expert trace (ds41_expert_store_tracing): top-kTraceK router predictions
+   * for the next kTraceLeads layers of every batch of up to kTraceRows
+   * rows, copied asynchronously and written once the target layer's prepare
+   * returns (its routes copy orders them). */
+  bool tracing = false;
+  uint32_t trace_tail =
+      0;  // rows of this eval the decoder replay keeps (trace mode)
+  int32_t* trace_ids = nullptr;  // device [kTraceLeads][kTraceRows][kTraceK]
+  float* trace_w = nullptr;      // device, as trace_ids
+  int32_t* trace_pinned =
+      nullptr;  // pinned [DS41_N_LAYER][kTraceLeads][kTraceRows][kTraceK]
+  uint32_t trace_rows[DS41_N_LAYER][kTraceLeads] = {};
+  /* Recorded after the router so the store reads the routes while the
+   * shared expert runs; without it the store's copy waits for the stream. */
+  hipEvent_t routes_ready = nullptr;
+  /* A decode batch's router runs here, beside the shared expert's gate/up:
+   * both read only the FFN input, recorded ready in router_start. */
+  hipStream_t router_stream = nullptr;
+  hipEvent_t router_start = nullptr;
+  /* hc_mix's side stream: mixes overlap the projections of their half. */
+  hipStream_t mix_stream = nullptr;
+  hipEvent_t mix_start = nullptr, mix_done = nullptr;
+  /* Batches of up to this many rows take the decode paths (FP32 GEMV,
+   * grouped experts, per-row state mixes), where each row sees the
+   * arithmetic of a single-token evaluation; up to
+   * DS41_V41_GEMV_MAX_TOKENS for joint evaluations of independent rows. */
+  uint32_t decode_rows = kDecodeRows;
+  std::vector<int64_t> engram_history;
+  /* Tokens of the prompt batch after the next evaluation
+   * (ds41_decoder_set_lookahead). */
+  std::vector<int> lookahead;
+  /* Image spans (ds41_decoder_set_images) and, during an evaluation, its
+   * runs of image positions as [first, end) pairs. */
+  std::vector<ds41_image_span> images;
+  std::vector<std::pair<uint32_t, uint32_t>> image_runs;
+  std::vector<float> host_h;
+  std::vector<int32_t> host_ids;
+  /* A TP2 prefill pass's sd gather, started by moe() in two halves of rows
+   * (sd_split rows, then the rest) and finished by block() before each
+   * half's state pass; 0 without one. */
+  gufo::distributed::StartedGather sd_started[2];
+  uint32_t sd_split = 0;
+  /* The installed request LoRA (null: none) and the plan before it, whose
+   * last launches may still run. lora_scratch holds the rank vectors of a
+   * decode batch's rows, lora_status a word per checked logit row, and
+   * lora_pool_backup the compressor frontiers saved across an adapted joint
+   * evaluation so a nonfinite fallback leaves every decoder intact. */
+  std::unique_ptr<gufo::hip::DeviceLoraPlan> lora, lora_retired;
+  float* lora_scratch = nullptr;
+  uint32_t* lora_status = nullptr;
+  float* lora_pool_backup = nullptr;
+  bool lora_nonfinite = false;
+};
+
+namespace {
+
+template<typename T>
+T* alloc(std::vector<void*>& owned, uint64_t count) {
+  void* p = nullptr;
+  if (hipMalloc(&p, count * sizeof(T)) != hipSuccess)
+    return nullptr;
+  (void)hipMemset(p, 0, count * sizeof(T));
+  owned.push_back(p);
+  return static_cast<T*>(p);
+}
+
+const ds41_model* model(const ds41_decoder* d) {
+  return d->engine->model;
+}
+
+const void* dev(const ds41_decoder* d, const ds41_tensor* t) {
+  return ds41_gpu_model_ptr(model(d), t->abs_offset, t->bytes);
+}
+
+/* Attention heads this GPU computes: half of them on a TP2 rank. */
+uint32_t n_heads(const ds41_decoder* d) {
+  return d->engine->tp ? ds41_tp_split::kHeads : DS41_N_HEAD;
+}
+
+/* Floats of q and o per row: this GPU's heads. */
+uint64_t q_dim(const ds41_decoder* d) {
+  return (uint64_t)n_heads(d) * DS41_N_HEAD_DIM;
+}
+
+/* The device rows of TP2 scratch for this rank's block of a split output
+ * (make_activations sizes it); null on one GPU. */
+void* tp_own(const ds41_decoder* d) {
+  return d->tp_own;
+}
+
+/* Joins this rank's `own` block of a split output, rows x its columns of
+ * `full` with rank 0 holding `rank0` (packed, element_bytes each), and the
+ * peer's into the full rows of `out`, queued on the stream in chunks that fit
+ * one exchange. Staging reads the wider rank's block size from `own`. */
+bool tp_gather(const ds41_decoder* d, const void* own, void* out, uint64_t rows,
+               uint64_t full, uint64_t rank0, size_t element_bytes) {
+  ds41_tp* tp = d->engine->tp;
+  const uint64_t cols0 = rank0, cols1 = full - rank0;
+  const uint64_t own_cols = tp->rank == 0 ? cols0 : cols1;
+  const uint64_t row_bytes = std::max(cols0, cols1) * element_bytes;
+  const uint64_t per = std::max<uint64_t>(
+      1, (tp->communicator->MaxPartialBytes() - 16) / row_bytes);
+  for (uint64_t r = 0; r < rows; r += per) {
+    const uint64_t m = std::min(per, rows - r);
+    const gufo::distributed::GatherBlock block{
+        .offset = 0,
+        .out = static_cast<char*>(out) + r * full * element_bytes,
+        .rows = m,
+        .cols0 = cols0,
+        .cols1 = cols1,
+        .element_bytes = element_bytes};
+    if (!gufo::distributed::QueueGather(
+            *tp->communicator,
+            static_cast<const char*>(own) + r * own_cols * element_bytes,
+            {&block, 1}, nullptr, &tp->error))
+      return false;
+  }
+  return true;
+}
+
+const uint8_t* host(const ds41_decoder* d, const ds41_tensor* t) {
+  return ds41_model_bytes(model(d), t->abs_offset);
+}
+
+bool grouped_vec_type(uint32_t type) {
+  switch (type) {
+    case DS41_TENSOR_Q8_0:
+    case DS41_TENSOR_Q5_K:
+    case DS41_TENSOR_Q6_K:
+    case DS41_TENSOR_IQ1_S:
+    case DS41_TENSOR_IQ1_M:
+    case DS41_TENSOR_IQ2_XXS:
+    case DS41_TENSOR_IQ2_XS:
+    case DS41_TENSOR_IQ2_S:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Waves per row group of the single-token GEMV, from a slice sweep over the
+ * V4.1 shapes: short rows split fewer ways, so more rows run per block.
+ * Q8_0 q_b (k 1280) is faster with 4 at every verification width (1-16 rows:
+ * 208-267 us against 215-275 us with 2); 8 wins one row but loses from 8. */
+int gemv_slices(uint32_t type, uint32_t rows, uint32_t k) {
+  if (type == DS41_TENSOR_Q8_0) {
+    if (k <= 2304)
+      return 4;
+    return 8;
+  }
+  if (type == DS41_TENSOR_Q6_K && k >= 5120)
+    return 8;
+  if (k <= 2304)
+    return 2;
+  if (k <= 5120 && rows <= 4096)
+    return 4;
+  return 8;
+}
+
+bool gemv_type(uint32_t type) {
+  return type == DS41_TENSOR_Q5_K || type == DS41_TENSOR_Q6_K ||
+         type == DS41_TENSOR_Q8_0;
+}
+
+/* Batches of Q5_K, Q6_K and Q8_0 rows run on the FP16 matrix cores
+ * (ds41_v41_dense_f16). */
+bool dense_f16(uint32_t type, uint32_t rows, uint32_t k, uint32_t n) {
+  return n > 8 &&
+         (type == DS41_TENSOR_Q5_K || type == DS41_TENSOR_Q6_K ||
+          type == DS41_TENSOR_Q8_0) &&
+         rows % 256 == 0 && k % 256 == 0;
+}
+
+/* Whether out1 = W1 x and out2 = W2 x fit one ds41_v41_dense_f16_pair launch.
+ */
+bool dense_f16_pair(const ds41_tensor* w1, const ds41_tensor* w2, uint32_t n) {
+  const uint32_t k = (uint32_t)w1->dim[0];
+  return w1->type == w2->type && w2->dim[0] == k &&
+         dense_f16(w1->type, (uint32_t)(w1->elements / k), k, n) &&
+         dense_f16(w2->type, (uint32_t)(w2->elements / k), k, n);
+}
+
+bool run_dense_f16_pair(const ds41_decoder* d, const ds41_tensor* w1,
+                        void* out1, const ds41_tensor* w2, void* out2,
+                        const void* x, uint32_t n, uint32_t io) {
+  const uint32_t k = (uint32_t)w1->dim[0];
+  const void* p1 = dev(d, w1);
+  const void* p2 = dev(d, w2);
+  return p1 && p2 &&
+         ds41_v41_dense_f16_pair(
+             (int)w1->type, p1, out1, (uint32_t)(w1->elements / k), p2, out2,
+             (uint32_t)(w2->elements / k), x, n, k, io) == 0;
+}
+
+/* out[t] = W x[t] for n tokens and a [rows, k] weight at `p` of `type`. */
+/* `slice_rows`, when set, is the whole tensor's rows for a TP2 rank's slice:
+ * the GEMV splits its rows as it would the whole tensor's, so each row sums
+ * in the same order. */
+bool linear_raw(uint32_t type, const void* p, uint32_t rows, uint32_t k,
+                const float* x, float* out, uint32_t n,
+                uint32_t decode_rows = kDecodeRows, uint32_t slice_rows = 0) {
+  if (!p)
+    return false;
+  switch (type) {
+    case DS41_TENSOR_BF16:
+      /* Decode batches keep the per-row kernel: from 16 rows WMMA tiles take
+       * over. */
+      if (n > kDecodeRows && n <= decode_rows) {
+        for (uint32_t t = 0; t < n; t += kDecodeRows)
+          if (ds41_v41_matmul_bf16((const uint16_t*)p, x + (uint64_t)t * k,
+                                   out + (uint64_t)t * rows, rows, k,
+                                   std::min(kDecodeRows, n - t)))
+            return false;
+        return true;
+      }
+      return ds41_v41_matmul_bf16((const uint16_t*)p, x, out, rows, k, n) == 0;
+    case DS41_TENSOR_F32:
+      return ds41_v41_matmul_f32((const float*)p, x, out, rows, k, n) == 0;
+    case DS41_TENSOR_F16:
+      return ds41_v41_matmul_f16((const uint16_t*)p, x, out, rows, k, n) == 0;
+    default:
+      /* Decode batches: FP32 activations, no Q8_1 pass, each weight read once.
+       */
+      if (n <= decode_rows && gemv_type(type))
+        return ds41_v41_gemv(
+                   (int)type, p, x, out, rows, k, 0,
+                   gemv_slices(type, slice_rows ? slice_rows : rows, k), n, k,
+                   rows) == 0;
+      if (dense_f16(type, rows, k, n))
+        return ds41_v41_dense_f16((int)type, p, x, out, rows, n, k, 1, 0) == 0;
+      for (uint32_t t = 0; t < n; t += 8) {
+        const uint32_t cols = std::min(8u, n - t);
+        if (ds41_mmq_dense_vec_typed((int)type, p, x + (uint64_t)t * k,
+                                     out + (uint64_t)t * rows, (int)rows,
+                                     (int)cols, (int)k, 0))
+          return false;
+      }
+      return true;
+  }
+}
+
+bool linear(const ds41_decoder* d, const ds41_tensor* w, const float* x,
+            float* out, uint32_t n) {
+  const uint32_t k = (uint32_t)w->dim[0];
+  return linear_raw(w->type, dev(d, w), (uint32_t)(w->elements / k), k, x, out,
+                    n, d->decode_rows, (uint32_t)ds41_tensor_full_rows(w));
+}
+
+/* out1 = W1 x and out2 = W2 x; FP16 batches of one type take one launch. */
+bool linear_pair(const ds41_decoder* d, const ds41_tensor* w1, float* out1,
+                 const ds41_tensor* w2, float* out2, const float* x,
+                 uint32_t n) {
+  if (n > d->decode_rows && dense_f16_pair(w1, w2, n))
+    return run_dense_f16_pair(d, w1, out1, w2, out2, x, n, 0);
+  return linear(d, w1, x, out1, n) && linear(d, w2, x, out2, n);
+}
+
+const float* f32(const ds41_decoder* d, const ds41_tensor* t) {
+  return (const float*)dev(d, t);
+}
+
+/* Rows whose LoRA rank vectors the decoder's scratch holds: every batch that
+ * takes the decode paths. */
+constexpr uint32_t kLoraRows =
+    std::max<uint32_t>(DS41_DECODER_MAX_SPECULATIVE, DS41_DECODER_MAX_JOINT);
+static_assert(kDecodeRows <= kLoraRows && kPromptDecodeRows <= kLoraRows);
+
+size_t lora_site(uint32_t il, ds41_lora_site site) {
+  return (size_t)il * DS41_N_LORA_SITES + site;
+}
+
+/* Decode and verification rows must not depend on their batch, as with the
+ * base projections. */
+gufo::hip::LowRankRegime lora_regime(const ds41_decoder* d, uint32_t n) {
+  return n <= d->decode_rows ? gufo::hip::LowRankRegime::SmallRows
+                             : gufo::hip::LowRankRegime::Matrix;
+}
+
+/* Runs the plan's launches. Evaluations report errors by return value: an
+ * exception would skip the state their callers restore. */
+template<typename Launch>
+bool lora_launch(const ds41_decoder* d, Launch&& launch) {
+  if (!d->lora)
+    return true;
+  try {
+    launch(*d->lora);
+    return true;
+  } catch (const std::exception& e) {
+    fprintf(stderr, "ds41: LoRA update failed: %s\n", e.what());
+    return false;
+  }
+}
+
+/* Adds the request's updates of layer il's dense projection `site` to its n
+ * output rows y, from the projection's input rows x (FP16 with x_half). */
+bool lora_add(const ds41_decoder* d, uint32_t il, ds41_lora_site site,
+              const float* x, bool x_half, float* y, uint32_t n) {
+  return lora_launch(d, [&](const gufo::hip::DeviceLoraPlan& plan) {
+    const size_t at = lora_site(il, site);
+    if (x_half)
+      plan.AddFp16(at, x, y, n, lora_regime(d, n), nullptr);
+    else
+      plan.Add(at, x, y, n, lora_regime(d, n), nullptr);
+  });
+}
+
+/* Records the plan's last use, also when an evaluation fails part way. */
+std::optional<gufo::hip::DeviceLoraPlan::Submission> lora_submission(
+    const ds41_decoder* d) {
+  std::optional<gufo::hip::DeviceLoraPlan::Submission> submission;
+  if (d->lora)
+    submission.emplace(*d->lora, nullptr);
+  return submission;
+}
+
+/* Queues the nonfinite-logit check for the n rows of d->logits (adapted
+ * targets only). When `target` is non-null (row_argmax already populated by
+ * ds41_v41_argmax_rows), nonfinite rows overwrite their token with
+ * UINT32_MAX (-1) in place so the caller's single argmax copy detects them
+ * without an extra sync; otherwise d->lora_status is zeroed and written. */
+bool lora_queue_check(const ds41_decoder* d, uint32_t n, uint32_t* target) {
+  if (!d->lora)
+    return true;
+  if (n > kLogitRows)
+    return false;
+  if (target == nullptr) {
+    if (hipMemsetAsync(d->lora_status, 0, n * sizeof(uint32_t), nullptr) !=
+        hipSuccess)
+      return false;
+    target = d->lora_status;
+  }
+  d->lora->check_logits(d->logits, target, n, DS41_N_VOCAB, nullptr);
+  return true;
+}
+
+/* Reads back d->lora_status after lora_queue_check(..., nullptr). */
+bool lora_read_status(ds41_decoder* d, uint32_t n) {
+  if (!d->lora)
+    return true;
+  if (n > kLogitRows)
+    return false;
+  uint32_t status[kLogitRows] = {};
+  if (hipMemcpy(status, d->lora_status, n * sizeof(uint32_t),
+                hipMemcpyDeviceToHost) != hipSuccess)
+    return false;
+  d->lora_nonfinite =
+      std::any_of(status, status + n, [](uint32_t s) { return s != 0; });
+  return !d->lora_nonfinite;
+}
+
+const float* layer_freq(const ds41_decoder* d, uint32_t il) {
+  return ds41_layer_compress_ratio(il) ? d->freq_compress : d->freq_plain;
+}
+
+/* NgramHashState's cache entry for an image position. */
+constexpr int64_t kEngramDead = -1;
+
+bool is_image(const ds41_decoder* d, int token) {
+  return d->engine->image_bias && token == DS41_IMAGE_TOKEN;
+}
+
+/* Engram row ids for the newest token; mirrors NgramHashState.forward,
+ * whose look-back stops at image positions. */
+void engram_hash_on(const ds41_decoder* d, std::vector<int64_t>& history,
+                    int token, int64_t (*rows)[DS41_ENGRAM_COLS]) {
+  const ds41_weights* w = d->engine->weights;
+  const int32_t* token_map = w->engram_token_map;
+  const int64_t* primes = w->engram_head_vocab;
+  const int64_t* offsets = w->engram_head_offsets;
+  const int64_t* multipliers = w->engram_multipliers;
+  const int64_t pad = token_map[DS41_ENGRAM_PAD_TOKEN];
+  history.push_back(is_image(d, token) ? kEngramDead : token_map[token]);
+  const int64_t p = (int64_t)history.size() - 1;
+  int64_t grams[DS41_ENGRAM_MAX_NGRAM];
+  bool blocked = false;
+  for (int64_t shift = 0; shift < DS41_ENGRAM_MAX_NGRAM; shift++) {
+    blocked = blocked || p < shift || history[p - shift] == kEngramDead;
+    grams[shift] = blocked ? pad : history[p - shift];
+  }
+  for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++) {
+    const int64_t* mult = multipliers + layer * DS41_ENGRAM_MAX_NGRAM;
+    int64_t rolling = grams[0] * mult[0];
+    for (uint32_t i = 1; i < DS41_ENGRAM_MAX_NGRAM; i++) {
+      rolling ^= grams[i] * mult[i];
+      for (uint32_t head = 0; head < DS41_ENGRAM_HEADS; head++) {
+        const uint32_t col = (i - 1) * DS41_ENGRAM_HEADS + head;
+        rows[layer][col] = rolling % primes[layer * DS41_ENGRAM_COLS + col] +
+                           offsets[layer * DS41_ENGRAM_COLS + col];
+      }
+    }
+  }
+}
+
+void engram_hash(ds41_decoder* d, int token,
+                 int64_t (*rows)[DS41_ENGRAM_COLS]) {
+  engram_hash_on(d, d->engram_history, token, rows);
+}
+
+/* The n-gram history entries before position `size` that the next hashes read.
+ */
+void engram_tail(const std::vector<int64_t>& history, size_t size,
+                 int64_t* tail) {
+  for (uint32_t i = 0; i + 1 < DS41_ENGRAM_MAX_NGRAM; i++)
+    tail[i] = size > i ? history[size - 1 - i] : kEngramDead;
+}
+
+bool engram_tail_matches(const int64_t* tail,
+                         const std::vector<int64_t>& history, size_t size) {
+  int64_t now[DS41_ENGRAM_MAX_NGRAM - 1];
+  engram_tail(history, size, now);
+  return std::equal(now, now + DS41_ENGRAM_MAX_NGRAM - 1, tail);
+}
+
+/* Adds layer il's Engram term from rows read by engram_pool. */
+bool engram(ds41_decoder* d, uint32_t il, HostRows rows, uint32_t n) {
+  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  const uint64_t lo = std::min<uint64_t>(n, rows.split),
+                 row_bytes = (uint64_t)kEngramIn * sizeof(float);
+  if (hipMemcpyAsync(d->engram_in, rows.lo, lo * row_bytes,
+                     hipMemcpyHostToDevice, 0) != hipSuccess ||
+      (n > lo && hipMemcpyAsync(d->engram_in + lo * kEngramIn, rows.hi,
+                                (n - lo) * row_bytes, hipMemcpyHostToDevice,
+                                0) != hipSuccess))
+    return false;
+  if (!linear(d, l->engram_kv, d->engram_in, d->engram_kv, n) ||
+      !lora_add(d, il, DS41_LORA_ENGRAM_KV, d->engram_in, false, d->engram_kv,
+                n))
+    return false;
+  return ds41_v41_engram_gate(d->h, d->engram_kv, f32(d, l->engram_gate), kHc,
+                              kDim, DS41_RMS_EPS, n) == 0;
+}
+
+/* Up to this many tokens hc_mix is one kernel, which can run on mix_stream. */
+constexpr uint32_t kMixStreamTokens = 16;
+
+/* With a side stream (mix_stream, up to kMixStreamTokens), the mix runs there
+ * once the null stream reaches it; the mixes feed only the expand closing
+ * their half, which waits for mix_done first (join_mix). */
+bool hc_mix(ds41_decoder* d, const ds41_tensor* fn, const ds41_tensor* scale,
+            const ds41_tensor* base, const float* h, float* pre, float* post,
+            float* comb, uint32_t n) {
+  const bool side = d->mix_stream && n <= kMixStreamTokens;
+  hipStream_t stream = side ? d->mix_stream : nullptr;
+  if (side && (hipEventRecord(d->mix_start, nullptr) != hipSuccess ||
+               hipStreamWaitEvent(stream, d->mix_start, 0) != hipSuccess))
+    return false;
+  return ds41_v41_hc_mix(f32(d, fn), h, f32(d, scale), f32(d, base), d->mixes,
+                         pre, post, comb, kHc, kDim, DS41_RMS_EPS,
+                         DS41_N_HC_SINKHORN_ITER, DS41_HC_EPS, n,
+                         stream) == 0 &&
+         (!side || hipEventRecord(d->mix_done, stream) == hipSuccess);
+}
+
+bool join_mix(ds41_decoder* d, uint32_t n) {
+  return !d->mix_stream || n > kMixStreamTokens ||
+         hipStreamWaitEvent(nullptr, d->mix_done, 0) == hipSuccess;
+}
+
+bool copy_dev(float* dst, const float* src, uint64_t count) {
+  return count == 0 || hipMemcpyAsync(dst, src, count * sizeof(float),
+                                      hipMemcpyDeviceToDevice, 0) == hipSuccess;
+}
+
+/* Device copies launched together (ds41_v41_copy_many): each small copy
+ * on its own costs a dependent launch. */
+struct CopyQueue {
+  ds41_v41_copy_list list{};
+  bool ok = true;
+  void add(float* dst, const float* src, uint64_t count) {
+    if (count == 0)
+      return;
+    if (list.count == DS41_V41_COPY_LIST)
+      flush();
+    list.copy[list.count++] = {dst, src, (uint32_t)count};
+  }
+  bool flush() {
+    ok = ok && ds41_v41_copy_many(&list) == 0;
+    list.count = 0;
+    return ok;
+  }
+};
+
+/* Queues the newest DS41_N_SWA of the batch's window rows into the ring. */
+void queue_window(CopyQueue& q, LayerState& s, const float* rows, uint32_t pos0,
+                  uint32_t n) {
+  const uint32_t first = n > DS41_N_SWA ? n - DS41_N_SWA : 0;
+  for (uint32_t t = first; t < n;) {
+    const uint32_t slot = (pos0 + t) % DS41_N_SWA;
+    const uint32_t run = std::min(n - t, DS41_N_SWA - slot);
+    q.add(s.window + (uint64_t)slot * kHeadDim, rows + (uint64_t)t * kHeadDim,
+          (uint64_t)run * kHeadDim);
+    t += run;
+  }
+}
+
+/* Keeps the newest DS41_N_SWA of the batch's window rows in the ring. */
+bool store_window(LayerState& s, const float* rows, uint32_t pos0, uint32_t n) {
+  CopyQueue q;
+  queue_window(q, s, rows, pos0, n);
+  return q.flush();
+}
+
+/* Saves (restore == false) or restores (restore == true) the unfinished
+ * compressor frontiers (pos % ratio slots) of every decoder in `ds`. Only
+ * needed for adapted joint evaluations, which may return 3 without committing
+ * and fall back to per-session evaluations. */
+bool lora_joint_pools(ds41_decoder* const* ds, uint32_t count, bool restore) {
+  CopyQueue q;
+  for (uint32_t i = 0; i < count; i++) {
+    ds41_decoder* d = ds[i];
+    uint64_t offset = 0;
+    for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
+      LayerState& s = d->layer[il];
+      const uint32_t ratio = ds41_layer_compress_ratio(il);
+      if (!s.pool_kv || ratio < 2)
+        continue;
+      const uint32_t pending = d->pos % ratio;
+      if (pending > 0) {
+        const uint64_t floats = (uint64_t)pending * kHeadDim;
+        float* bak_kv = d->lora_pool_backup + offset;
+        float* bak_score = bak_kv + (uint64_t)ratio * kHeadDim;
+        if (restore) {
+          q.add(s.pool_kv, bak_kv, floats);
+          q.add(s.pool_score, bak_score, floats);
+        } else {
+          q.add(bak_kv, s.pool_kv, floats);
+          q.add(bak_score, s.pool_score, floats);
+        }
+      }
+      offset += 2 * (uint64_t)ratio * kHeadDim;
+    }
+  }
+  return q.list.count == 0 ? q.ok : q.flush();
+}
+
+/* Layer il's pending rows of a speculative buffer; `part` selects kv or score
+ * of spec_pool. */
+float* spec_rows(const ds41_decoder* d, float* base, uint32_t il,
+                 uint32_t part) {
+  const uint64_t parts = base == d->spec_pool ? 2 : 1;
+  return base + ((uint64_t)il * parts + part) * DS41_DECODER_MAX_SPECULATIVE *
+                    kHeadDim;
+}
+
+/* Stores the compressed rows r0 .. r0 + rows - 1 of KV source layer il from
+ * their unrotated latent in d->latent: the index keys (index sources) and
+ * the rotated FP4 KV rows. */
+bool store_compressed(ds41_decoder* d, uint32_t il, uint32_t r0, uint32_t rows,
+                      uint32_t ratio) {
+  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  LayerState& s = d->layer[il];
+  const float* freq = layer_freq(d, il);
+  const float eps = DS41_RMS_EPS;
+  if (ds41_layer_is_index_source(il) &&
+      (!linear(d, l->indexer_attn_k, d->latent, d->ik, rows) ||
+       ds41_v41_rms_norm(d->ik, f32(d, l->indexer_k_norm), d->ikn, rows,
+                         DS41_N_INDEXER_HEAD_DIM, eps) ||
+       ds41_v41_rope_tail(d->ikn, rows, DS41_N_INDEXER_HEAD_DIM, kRot, freq,
+                          r0 * ratio, 1, ratio, 0) ||
+       ds41_v41_fp4_store(d->ikn, s.index_k + (uint64_t)r0 * kIndexCodeBytes,
+                          s.index_scale + (uint64_t)r0 * kIndexScaleBytes,
+                          rows * DS41_N_INDEXER_HEAD_DIM, 32, 0)))
+    return false;
+  return ds41_v41_rope_tail(d->latent, rows, kHeadDim, kRot, freq, r0 * ratio,
+                            1, ratio, 0) == 0 &&
+         ds41_v41_fp4_store(d->latent, s.comp + (uint64_t)r0 * kCompCodeBytes,
+                            s.comp_scale + (uint64_t)r0 * kCompScaleBytes,
+                            rows * kHeadDim, 16, 1) == 0;
+}
+
+/* The views of a with every per-row buffer advanced by r rows. */
+Activations rows_view(const Activations& a, uint64_t mask_words,
+                      uint32_t experts, uint64_t r) {
+  const uint64_t hd = (uint64_t)kHc * kDim;
+  const uint64_t routed = (uint64_t)DS41_N_EXPERT_USED * DS41_N_FF_EXP;
+  Activations v = a;
+  for (float** p : {&v.h, &v.h2})
+    *p += r * hd;
+  for (float** p : {&v.xn, &v.attn_out, &v.sd})
+    *p += r * kDim;
+  v.mixes += r * kMixes;
+  for (float** p : {&v.pre[0], &v.pre[1], &v.post, &v.ffn_post})
+    *p += r * kHc;
+  for (float** p : {&v.comb, &v.ffn_comb})
+    *p += r * kHc * kHc;
+  for (float** p : {&v.qa, &v.qr})
+    *p += r * DS41_N_LORA_Q;
+  for (float** p : {&v.q, &v.o})
+    *p += r * kQDim;
+  for (float** p : {&v.kv, &v.kvn, &v.ckv, &v.cscore, &v.craw, &v.latent})
+    *p += r * kHeadDim;
+  for (float** p : {&v.ik, &v.ikn})
+    *p += r * DS41_N_INDEXER_HEAD_DIM;
+  v.iq += r * kIndexQDim;
+  v.iw += r * DS41_N_INDEXER_HEAD;
+  v.candidates += r * mask_words;
+  v.topk += r * DS41_N_INDEXER_TOP_K;
+  v.oa += r * DS41_N_OUT_GROUP * DS41_N_LORA_O;
+  v.rope += r * kRot;
+  v.router += r * experts;
+  v.route_w += r * DS41_N_EXPERT_USED;
+  v.route_ids += r * DS41_N_EXPERT_USED;
+  for (float** p : {&v.g6, &v.u6, &v.mid6})
+    *p += r * routed;
+  v.down6 += r * DS41_N_EXPERT_USED * kDim;
+  for (float** p : {&v.sg, &v.su, &v.sm})
+    *p += r * DS41_N_FF_EXP;
+  v.engram_in += r * kEngramIn;
+  v.engram_kv += r * kEngramOut;
+  return v;
+}
+
+/* A joint evaluation of independent sessions: session i's rows follow those
+ * of the sessions before it, and d[i]'s views start at its first row. */
+struct Joint {
+  ds41_decoder* const* d;
+  const uint32_t* n;
+  uint32_t count;
+};
+
+/* Projections run over all n rows of d; the phases that depend on a
+ * session's positions and state run per session of `joint`. */
+/* Whether attention leaves the output projection's input oa as FP16
+ * rows (a single batch on the matrix cores). */
+bool attention_oa_half(const ds41_decoder* d, const ds41_layer_weights* l,
+                       uint32_t n, const Joint* joint) {
+  const ds41_tensor* wo_a = l->attn_output_a;
+  const ds41_tensor* wo_b = l->attn_output_b;
+  return !joint && n >= DS41_V41_ATTN_SPLIT_TOKENS && n > d->decode_rows &&
+         dense_f16(wo_a->type, DS41_N_LORA_O, kGroupDim, n) &&
+         dense_f16(wo_b->type, (uint32_t)(wo_b->elements / wo_b->dim[0]),
+                   (uint32_t)wo_b->dim[0], n);
+}
+
+/* The ring of encoder layer il at capture `index`. */
+float* capture_ring(const ds41_decoder* d, uint32_t index, uint32_t il) {
+  return d->capture_rings + ((uint64_t)index * DS41_FIRST_DECODER_LAYER + il) *
+                                DS41_N_SWA * kHeadDim;
+}
+
+/* Keeps aside encoder layer il's window ring as a batch ending at each
+ * capture position inside this one would leave it: the ring before this
+ * batch, then the batch's rows before the position (kvn holds its n rows
+ * from d->pos). Runs before the batch's rows enter the ring. */
+bool keep_captures(ds41_decoder* d, uint32_t il, uint32_t n) {
+  if (il >= DS41_FIRST_DECODER_LAYER || !d->capture_n)
+    return true;
+  const auto inside = [&](uint32_t at) {
+    return at > d->pos && at <= d->pos + n;
+  };
+  /* Rows the batch does not replace come from the ring; those copies end
+   * before the batch's rows overwrite part of them. */
+  CopyQueue rings;
+  bool old = false;
+  for (uint32_t i = 0; i < d->capture_n; i++)
+    if (inside(d->capture_pos[i]) && d->capture_pos[i] - d->pos < DS41_N_SWA) {
+      rings.add(capture_ring(d, i, il), d->layer[il].window,
+                (uint64_t)DS41_N_SWA * kHeadDim);
+      old = true;
+    }
+  if (old && !rings.flush())
+    return false;
+  for (uint32_t i = 0; i < d->capture_n; i++) {
+    const uint32_t at = d->capture_pos[i];
+    if (!inside(at))
+      continue;
+    const uint32_t end = at - d->pos;
+    float* ring = capture_ring(d, i, il);
+    for (uint32_t t = end - std::min(end, DS41_N_SWA); t < end;) {
+      const uint32_t slot = (d->pos + t) % DS41_N_SWA;
+      const uint32_t run = std::min(end - t, DS41_N_SWA - slot);
+      rings.add(ring + (uint64_t)slot * kHeadDim,
+                d->kvn + (uint64_t)t * kHeadDim, (uint64_t)run * kHeadDim);
+      t += run;
+    }
+    if (il + 1 == DS41_FIRST_DECODER_LAYER)
+      d->capture_held[i] = true;
+  }
+  return rings.flush();
+}
+
+/* A TP2 prefill pass's two gathers after attention (oa, then attn_out) in two
+ * halves of rows, so each half's transfer runs while the GPU computes the
+ * other half: o_a(A) o_a(B) o_b(A) o_b(B), each half's gather started after
+ * its rows and finished before the next projection reads them. Every row's
+ * arithmetic is the whole batch's: the halves start at multiples of 128
+ * rows. */
+constexpr uint32_t kOverlapRows = 512;
+
+bool output_overlapped(ds41_decoder* d, const ds41_tensor* wo_a,
+                       const uint8_t* wo_a_dev, const ds41_tensor* wo_b,
+                       uint32_t groups, bool o_half, uint32_t n) {
+  using gufo::distributed::FinishGather;
+  using gufo::distributed::GatherBlock;
+  using gufo::distributed::StartedGather;
+  using gufo::distributed::StartGather;
+  ds41_tp* tp = d->engine->tp;
+  const void* wo_b_dev = dev(d, wo_b);
+  if (!wo_b_dev)
+    return false;
+  const uint32_t h = std::min<uint32_t>(n - 1, (n / 2 + 127) / 128 * 128);
+  const uint32_t first[2] = {0, h}, count[2] = {h, n - h};
+  const uint64_t qd = q_dim(d);
+  const uint64_t x_bytes = o_half ? sizeof(uint16_t) : sizeof(float);
+  const uint32_t oa_rows = groups * DS41_N_LORA_O;
+  const uint64_t oa_full = (uint64_t)DS41_N_OUT_GROUP * DS41_N_LORA_O;
+  const uint32_t ob_rows = (uint32_t)(wo_b->elements / wo_b->dim[0]);
+  char* own = static_cast<char*>(tp_own(d));
+  /* A started gather's join reads this rank's rows when it finishes, so o_b
+   * writes its rows past the oa rows (tp_own holds both). */
+  const uint64_t ob_offset =
+      ((uint64_t)n * oa_rows * sizeof(uint16_t) + 255) / 256 * 256;
+  StartedGather oa[2], out[2];
+  for (int i = 0; i < 2; i++) {
+    char* rows = own + (uint64_t)first[i] * oa_rows * sizeof(uint16_t);
+    if (ds41_v41_dense_f16(
+            (int)wo_a->type, wo_a_dev,
+            reinterpret_cast<const char*>(d->o) + first[i] * qd * x_bytes, rows,
+            DS41_N_LORA_O, count[i], kGroupDim, groups,
+            (o_half ? DS41_V41_DENSE_X_HALF : 0) | DS41_V41_DENSE_OUT_HALF))
+      return false;
+    const GatherBlock block{.offset = 0,
+                            .out = reinterpret_cast<char*>(d->oa) +
+                                   first[i] * oa_full * sizeof(uint16_t),
+                            .rows = count[i],
+                            .cols0 = ds41_tp_split::kOutputARows,
+                            .cols1 = oa_full - ds41_tp_split::kOutputARows,
+                            .element_bytes = sizeof(uint16_t)};
+    if (!StartGather(*tp->communicator, rows, block, nullptr, &oa[i],
+                     &tp->error))
+      return false;
+  }
+  for (int i = 0; i < 2; i++) {
+    FinishGather(oa[i], nullptr);
+    /* After the oa rows, which the other half's join still reads. */
+    char* rows = own + ob_offset + (uint64_t)first[i] * ob_rows * sizeof(float);
+    if (ds41_v41_dense_f16((int)wo_b->type, wo_b_dev,
+                           reinterpret_cast<const char*>(d->oa) +
+                               first[i] * oa_full * sizeof(uint16_t),
+                           rows, ob_rows, count[i], (uint32_t)wo_b->dim[0], 1,
+                           DS41_V41_DENSE_X_HALF))
+      return false;
+    const GatherBlock block{.offset = 0,
+                            .out = d->attn_out + (uint64_t)first[i] * kDim,
+                            .rows = count[i],
+                            .cols0 = ds41_tp_split::kDimRows,
+                            .cols1 = kDim - ds41_tp_split::kDimRows,
+                            .element_bytes = sizeof(float)};
+    if (!StartGather(*tp->communicator, rows, block, nullptr, &out[i],
+                     &tp->error))
+      return false;
+  }
+  for (int i = 0; i < 2; i++)
+    FinishGather(out[i], nullptr);
+  return true;
+}
+bool attention(ds41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
+  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  const uint32_t ratio = ds41_layer_compress_ratio(il);
+  const float* freq = layer_freq(d, il);
+  const float eps = DS41_RMS_EPS;
+  const auto each = [&](auto&& fn) {
+    if (!joint)
+      return fn(d, n);
+    for (uint32_t i = 0; i < joint->count; i++)
+      if (!fn(joint->d[i], joint->n[i]))
+        return false;
+    return true;
+  };
+
+  /* q_a and kv share the input; one token takes both in one launch. */
+  const ds41_tensor* wqa = l->attn_q_a;
+  const ds41_tensor* wkv = l->attn_kv;
+  const bool pair = n <= d->decode_rows && wqa->type == wkv->type &&
+                    wqa->dim[0] == wkv->dim[0] && gemv_type(wqa->type);
+  if (pair) {
+    const uint32_t k = (uint32_t)wqa->dim[0];
+    const uint32_t m = (uint32_t)((wqa->elements + wkv->elements) / k);
+    if (ds41_v41_gemv_pair((int)wqa->type, dev(d, wqa), d->qa, DS41_N_LORA_Q,
+                           dev(d, wkv), d->kv, kHeadDim, d->xn, k,
+                           gemv_slices(wqa->type, m, k), n))
+      return false;
+  } else if (n > d->decode_rows && dense_f16_pair(wqa, wkv, n)) {
+    /* FP16 rows of xn (rounded as the kernel would stage them) in o, idle
+     * until the attention writes it: half the bytes per staged tile. */
+    auto* x16 = reinterpret_cast<uint16_t*>(d->o);
+    if (ds41_v41_to_half(d->xn, x16, (uint64_t)n * wqa->dim[0]) ||
+        !run_dense_f16_pair(d, wqa, d->qa, wkv, d->kv, x16, n,
+                            DS41_V41_DENSE_X_HALF))
+      return false;
+  } else if (!linear_pair(d, wqa, d->qa, wkv, d->kv, d->xn, n)) {
+    return false;
+  }
+  /* A single batch on the matrix cores also gets qr as FP16 rows for q_b
+   * (rounded as the dense kernel would stage them), in o: idle until the
+   * attention writes it. */
+  const ds41_tensor* wqb = l->attn_q_b;
+  const uint32_t qb_k = (uint32_t)wqb->dim[0],
+                 qb_rows = (uint32_t)(wqb->elements / qb_k);
+  uint16_t* qr16 =
+      !joint && n > d->decode_rows && dense_f16(wqb->type, qb_rows, qb_k, n)
+          ? reinterpret_cast<uint16_t*>(d->o)
+          : nullptr;
+  /* Its matrix-core attention then takes q in FP16 except the rope
+   * dimensions (the values it would round to): 44% fewer Q bytes. */
+  const bool q_rope = qr16 != nullptr && n >= DS41_V41_ATTN_SPLIT_TOKENS &&
+                      kHeadDim == 512 && kRot == 64 && n_heads(d) % 32 == 0;
+  if (!each([&](ds41_decoder* e, uint32_t m) {
+        return ds41_v41_q_kv_norm(e->qa, f32(e, l->attn_q_a_norm), e->qr, qr16,
+                                  DS41_N_LORA_Q, e->kv,
+                                  f32(e, l->attn_kv_a_norm), e->kvn, kHeadDim,
+                                  kRot, freq, e->pos, m, eps) == 0;
+      }))
+    return false;
+  if (qr16 ? !dev(d, wqb) ||
+                 ds41_v41_dense_f16((int)wqb->type, dev(d, wqb), qr16, d->q,
+                                    qb_rows, n, qb_k, 1,
+                                    DS41_V41_DENSE_X_HALF |
+                                        (q_rope ? DS41_V41_DENSE_OUT_QROPE : 0))
+           : !linear(d, wqb, d->qr, d->q, n))
+    return false;
+
+  if (ratio && ds41_layer_is_kv_source(il)) {
+    CopyQueue pending;
+    if (!linear(d, l->attn_compressor_kv, d->xn, d->ckv, n) ||
+        (ratio > 1 &&
+         !linear(d, l->attn_compressor_gate, d->xn, d->cscore, n)) ||
+        !each([&](ds41_decoder* e, uint32_t m) {
+          LayerState& s = e->layer[il];
+          /* Compressed rows r0 .. r0 + emitted - 1 complete inside this batch.
+           */
+          const uint32_t r0 = e->pos / ratio;
+          const uint32_t emitted = (e->pos + m) / ratio - r0;
+          if (ratio == 1) {
+            if (ds41_v41_rms_norm(e->ckv, f32(e, l->attn_compressor_norm),
+                                  e->latent, m, kHeadDim, eps))
+              return false;
+          } else if (e->spec_eval) {
+            pending.add(spec_rows(e, e->spec_pool, il, 0), e->ckv,
+                        (uint64_t)m * kHeadDim);
+            pending.add(spec_rows(e, e->spec_pool, il, 1), e->cscore,
+                        (uint64_t)m * kHeadDim);
+          }
+          if (ratio > 1 &&
+              (ds41_v41_compress_pool(e->ckv, e->cscore, s.pool_kv,
+                                      s.pool_score, e->pos, m, ratio, e->craw,
+                                      kHeadDim) ||
+               ds41_v41_rms_norm(e->craw, f32(e, l->attn_compressor_norm),
+                                 e->latent, emitted, kHeadDim, eps)))
+            return false;
+          if (emitted && !store_compressed(e, il, r0, emitted, ratio))
+            return false;
+          e->comp_layer = (int)il;
+          return true;
+        }) ||
+        !pending.flush())
+      return false;
+  }
+  if (ratio && ds41_layer_is_index_source(il)) {
+    const float w_scale = 1.0f / sqrtf((float)DS41_N_INDEXER_HEAD_DIM) /
+                          sqrtf((float)DS41_N_INDEXER_HEAD);
+    if (!linear(d, l->indexer_attn_q_b, d->qr, d->iq, n) ||
+        !each([&](ds41_decoder* e, uint32_t m) {
+          return ds41_v41_rope_tail(e->iq, m * DS41_N_INDEXER_HEAD,
+                                    DS41_N_INDEXER_HEAD_DIM, kRot, freq, e->pos,
+                                    DS41_N_INDEXER_HEAD, 1, 0) == 0;
+        }) ||
+        ds41_v41_fp4_fake_quant(d->iq, n * kIndexQDim, 32, 0) ||
+        !linear(d, l->indexer_proj, d->xn, d->iw, n))
+      return false;
+    const bool scored = each([&](ds41_decoder* e, uint32_t n) {
+      const LayerState& source = e->layer[e->comp_layer];
+      // Verification retains the FP32 score/reduction used by serial decode.
+      // Prefill may use the wider WMMA scorer; grouping by at most four rows
+      // also keeps compact candidate rescoring active for wider verifications.
+      const uint32_t score_rows =
+          e->spec_eval ? std::min(e->score_rows, 4u) : e->score_rows;
+      for (uint32_t t0 = 0; t0 < n; t0 += score_rows) {
+        const uint32_t m = std::min(score_rows, n - t0);
+        const uint32_t p0 = e->pos + t0;
+        uint32_t* mask = e->candidates + t0 * e->mask_words;
+        const bool compact = il > DS41_CANDIDATE_SOURCE_LAYER && m <= 4 &&
+                             p0 / ratio >= DS41_CANDIDATE_TOPK_BLOCKS *
+                                               DS41_CANDIDATE_BLOCK_SIZE;
+        if (compact) {
+          if (ds41_v41_indexer_score_candidates(
+                  e->iq + (uint64_t)t0 * kIndexQDim,
+                  {source.index_k, source.index_scale},
+                  e->iw + (uint64_t)t0 * DS41_N_INDEXER_HEAD, w_scale,
+                  e->scores, e->score_stride, mask, e->mask_words,
+                  e->block_select, DS41_CANDIDATE_TOPK_BLOCKS, p0, m, ratio))
+            return false;
+        } else if (il > DS41_CANDIDATE_SOURCE_LAYER &&
+                   DS41_CANDIDATE_BLOCK_SIZE == 8) {
+          if (ds41_v41_indexer_score_masked(
+                  e->iq + (uint64_t)t0 * kIndexQDim,
+                  {source.index_k, source.index_scale},
+                  e->iw + (uint64_t)t0 * DS41_N_INDEXER_HEAD, w_scale,
+                  e->scores, e->score_stride, mask, e->mask_words, p0, m, ratio,
+                  DS41_N_INDEXER_HEAD, DS41_N_INDEXER_HEAD_DIM))
+            return false;
+        } else {
+          if (ds41_v41_indexer_score(e->iq + (uint64_t)t0 * kIndexQDim,
+                                     {source.index_k, source.index_scale},
+                                     e->iw + (uint64_t)t0 * DS41_N_INDEXER_HEAD,
+                                     w_scale, e->scores, e->score_stride, p0, m,
+                                     ratio, DS41_N_INDEXER_HEAD,
+                                     DS41_N_INDEXER_HEAD_DIM))
+            return false;
+          if (il == DS41_CANDIDATE_SOURCE_LAYER) {
+            if (ds41_v41_candidate_mask(e->scores, e->score_stride, mask,
+                                        e->mask_words, e->block_scores,
+                                        e->block_stride, e->block_select, p0, m,
+                                        ratio, DS41_CANDIDATE_BLOCK_SIZE,
+                                        DS41_CANDIDATE_TOPK_BLOCKS))
+              return false;
+          } else if (il > DS41_CANDIDATE_SOURCE_LAYER &&
+                     ds41_v41_apply_mask(e->scores, e->score_stride, mask,
+                                         e->mask_words, p0, m, ratio,
+                                         DS41_CANDIDATE_BLOCK_SIZE)) {
+            return false;
+          }
+        }
+        if (ds41_v41_topk(e->scores, e->score_stride,
+                          e->topk + (uint64_t)t0 * DS41_N_INDEXER_TOP_K,
+                          DS41_N_INDEXER_TOP_K, p0, m, ratio, 1))
+          return false;
+      }
+      return true;
+    });
+    if (!scored)
+      return false;
+  }
+
+  /* A single batch on the matrix cores leaves its output as FP16 rows in o
+   * when the FP16 output projections take them (they round them so too). */
+  const ds41_tensor* wo_a = l->attn_output_a;
+  const ds41_tensor* wo_b = l->attn_output_b;
+  const bool o_half = !joint && n >= DS41_V41_ATTN_SPLIT_TOKENS &&
+                      n > d->decode_rows &&
+                      dense_f16(wo_a->type, DS41_N_LORA_O, kGroupDim, n);
+  const bool oa_half = attention_oa_half(d, l, n, joint);
+  /* A TP2 rank's heads and their sinks. */
+  const uint32_t heads = n_heads(d);
+  const float* sinks = f32(d, l->attn_sinks);
+  if (!sinks)
+    return false;
+  sinks += ds41_tp_head0(d->engine->tp);
+  /* Speculative window rows wait for the commit; the ring keeps the rows
+   * that rejected positions would overwrite. */
+  CopyQueue windows;
+  if (!joint && !d->spec_eval && !keep_captures(d, il, n))
+    return false;
+  if (!each([&](ds41_decoder* e, uint32_t m) {
+        LayerState& s = e->layer[il];
+        ds41_fp4_rows comp{};
+        if (ratio)
+          comp = {e->layer[e->comp_layer].comp,
+                  e->layer[e->comp_layer].comp_scale};
+        const uint32_t floor =
+            il >= DS41_FIRST_DECODER_LAYER ? e->window_floor : 0;
+        /* Decode batches keep the split form's single-row arithmetic. */
+        float* partial = m < DS41_V41_ATTN_SPLIT_TOKENS || m <= e->decode_rows
+                             ? e->attn_partial
+                             : nullptr;
+        /* q_rope holds a single batch: m is n, so partial is null. */
+        const int attn_rc =
+            q_rope ? ds41_v41_attention_qrope(
+                         e->q, s.window, e->kvn, DS41_N_SWA, floor, comp,
+                         e->topk, DS41_N_INDEXER_TOP_K, ratio, sinks, e->o,
+                         o_half ? reinterpret_cast<uint16_t*>(e->o) : nullptr,
+                         e->pos, m, heads, kHeadDim,
+                         1.0f / sqrtf((float)kHeadDim), freq, kRot, e->rope)
+                   : ds41_v41_attention(
+                         e->q, s.window, e->kvn, DS41_N_SWA, floor, comp,
+                         e->topk, DS41_N_INDEXER_TOP_K, ratio, sinks, e->o,
+                         o_half ? reinterpret_cast<uint16_t*>(e->o) : nullptr,
+                         partial, e->pos, m, heads, kHeadDim,
+                         1.0f / sqrtf((float)kHeadDim), freq, kRot, e->rope);
+        return attn_rc == 0 &&
+               (e->spec_eval
+                    ? (windows.add(spec_rows(e, e->spec_window, il, 0), e->kvn,
+                                   (uint64_t)m * kHeadDim),
+                       true)
+                    : (queue_window(windows, s, e->kvn, e->pos, m), true));
+      }) ||
+      !windows.flush())
+    return false;
+
+  /* Grouped LoRA output: group g maps head slice g of every token. A TP2
+   * rank holds the groups of its heads: it writes their rows of oa packed in
+   * its scratch and gathers the full oa, then o_b's output rows likewise. */
+  ds41_tp* tp = d->engine->tp;
+  const uint32_t groups =
+      tp ? DS41_N_OUT_GROUP * ds41_tp_split::kHeads / DS41_N_HEAD
+         : DS41_N_OUT_GROUP;
+  const uint32_t oa_rows = groups * DS41_N_LORA_O;
+  const uint64_t qd = q_dim(d);
+  float* oa = tp ? static_cast<float*>(tp_own(d)) : d->oa;
+  const auto gather_oa = [&](bool half) {
+    return !tp || tp_gather(d, oa, d->oa, n,
+                            (uint64_t)DS41_N_OUT_GROUP * DS41_N_LORA_O,
+                            ds41_tp_split::kOutputARows,
+                            half ? sizeof(uint16_t) : sizeof(float));
+  };
+  /* o_b on the full oa (FP16 rows with oa_half), into attn_out. */
+  const auto output_b = [&](bool half) {
+    float* out = tp ? static_cast<float*>(tp_own(d)) : d->attn_out;
+    bool ok;
+    if (half) {
+      const void* wo_b_dev = dev(d, wo_b);
+      ok = wo_b_dev &&
+           ds41_v41_dense_f16((int)wo_b->type, wo_b_dev, d->oa, out,
+                              (uint32_t)(wo_b->elements / wo_b->dim[0]), n,
+                              (uint32_t)wo_b->dim[0], 1,
+                              DS41_V41_DENSE_X_HALF) == 0;
+    } else {
+      ok = linear(d, wo_b, d->oa, out, n);
+    }
+    return ok && (!tp || tp_gather(d, out, d->attn_out, n, kDim,
+                                   ds41_tp_split::kDimRows, sizeof(float)));
+  };
+  const uint64_t group_bytes = wo_a->bytes / groups;
+  const uint8_t* wo_a_dev = (const uint8_t*)dev(d, wo_a);
+  if (!wo_a_dev)
+    return false;
+  /* Small batches take all groups in one matvec launch. */
+  if (n <= d->decode_rows && gemv_type(wo_a->type)) {
+    if (ds41_v41_gemv((int)wo_a->type, wo_a_dev, d->o, oa, oa_rows, kGroupDim,
+                      DS41_N_LORA_O,
+                      gemv_slices(wo_a->type, DS41_N_OUT_GROUP * DS41_N_LORA_O,
+                                  kGroupDim),
+                      n, qd, oa_rows))
+      return false;
+    return gather_oa(false) && output_b(false);
+  }
+  if (n <= 8 && grouped_vec_type(wo_a->type)) {
+    if (ds41_mmq_grouped_vec_typed((int)wo_a->type, wo_a_dev, d->o, oa,
+                                   DS41_N_LORA_O, (int)n, kGroupDim, groups, 0))
+      return false;
+    return gather_oa(false) && output_b(false);
+  }
+  /* Batches take all groups in one launch of the FP16 kernel's grid groups. */
+  if (tp && oa_half && n >= kOverlapRows &&
+      dense_f16(wo_a->type, DS41_N_LORA_O, kGroupDim, n) &&
+      dense_f16(wo_b->type, (uint32_t)(wo_b->elements / wo_b->dim[0]),
+                (uint32_t)wo_b->dim[0], n))
+    return output_overlapped(d, wo_a, wo_a_dev, wo_b, groups, o_half, n);
+  if (dense_f16(wo_a->type, DS41_N_LORA_O, kGroupDim, n)) {
+    if (ds41_v41_dense_f16((int)wo_a->type, wo_a_dev, d->o, oa, DS41_N_LORA_O,
+                           n, kGroupDim, groups,
+                           (o_half ? DS41_V41_DENSE_X_HALF : 0) |
+                               (oa_half ? DS41_V41_DENSE_OUT_HALF : 0)))
+      return false;
+    return gather_oa(oa_half) && output_b(oa_half);
+  }
+  for (uint32_t g = 0; g < groups; g++) {
+    const float* in = d->o + (uint64_t)g * kGroupDim;
+    float* out = oa + (uint64_t)g * DS41_N_LORA_O;
+    if (n > 1) {
+      if (ds41_v41_copy_rows(d->o_group, kGroupDim, in, qd, n, kGroupDim))
+        return false;
+      in = d->o_group;
+      out = d->oa_group;
+    }
+    if (!linear_raw(wo_a->type, wo_a_dev + g * group_bytes, DS41_N_LORA_O,
+                    kGroupDim, in, out, n))
+      return false;
+    if (n > 1 &&
+        ds41_v41_copy_rows(oa + (uint64_t)g * DS41_N_LORA_O, oa_rows,
+                           d->oa_group, DS41_N_LORA_O, n, DS41_N_LORA_O))
+      return false;
+  }
+  return gather_oa(false) && output_b(false);
+}
+
+/* attention() with the request's update of its output projection. */
+bool adapted_attention(ds41_decoder* d, uint32_t il, uint32_t n,
+                       const Joint* joint) {
+  return attention(d, il, n, joint) &&
+         lora_add(
+             d, il, DS41_LORA_ATTN_OUTPUT_B, d->oa,
+             attention_oa_half(d, &d->engine->weights->layer[il], n, joint),
+             d->attn_out, n);
+}
+
+/* Batched routed projections on the FP16 matrix cores (ds41_v41_routed_f16). */
+bool routed_f16_type(int type) {
+  return type == (int)DS41_TENSOR_IQ1_S || type == (int)DS41_TENSOR_IQ1_M ||
+         type == (int)DS41_TENSOR_IQ2_XXS || type == (int)DS41_TENSOR_IQ2_XS ||
+         type == (int)DS41_TENSOR_IQ2_S || type == (int)DS41_TENSOR_IQ3_XXS ||
+         type == (int)DS41_TENSOR_MXFP4;
+}
+
+/* Down projections also take IQ3_S and Q2_K (the Unsloth Dynamic builds). */
+bool routed_f16_down_type(int type) {
+  return routed_f16_type(type) || type == (int)DS41_TENSOR_IQ3_S ||
+         type == (int)DS41_TENSOR_Q2_K;
+}
+
+/* Routed experts per layer of the loaded build. */
+uint32_t n_expert(const ds41_decoder* d) {
+  return d->engine->weights->n_expert;
+}
+
+/* ds41_v41_routed_plan's rows, bounds and tiles for batches up to cap tokens.
+ */
+uint64_t routed_plan_ints(uint64_t cap) {
+  const uint64_t slots = cap * DS41_N_EXPERT_USED;
+  return slots + (DS41_MAX_EXPERT + 1) + (slots / 64 + DS41_MAX_EXPERT);
+}
+
+uint64_t expert_block_bytes(int type) {
+  switch ((uint32_t)type) {
+    case DS41_TENSOR_IQ1_S:
+      return 50;
+    case DS41_TENSOR_IQ1_M:
+      return 56;
+    case DS41_TENSOR_IQ2_XXS:
+      return 66;
+    case DS41_TENSOR_IQ2_XS:
+      return 74;
+    case DS41_TENSOR_IQ2_S:
+      return 82;
+    case DS41_TENSOR_Q2_K:
+      return 84;
+    case DS41_TENSOR_IQ3_XXS:
+      return 98;
+    case DS41_TENSOR_IQ3_S:
+      return 110;
+    case DS41_TENSOR_MXFP4:
+      return 8 * 17;
+    default:
+      return 0;
+  }
+}
+
+/* Single-token expert projection through the FP32-activation expert GEMV
+ * where it measured faster than mmvq: IQ1 always, IQ2 with one input per slot
+ * (down). Returns false to fall back to mmvq. */
+bool expert_gemv(int type, const void* w, const int32_t* ids, uint32_t slots,
+                 const float* x, bool per_slot, float* y, uint32_t m,
+                 uint32_t k, int* status, const void* const* w_table = nullptr,
+                 int zero_dropped = 1) {
+  const uint64_t block = expert_block_bytes(type);
+  const bool iq1 =
+      type == (int)DS41_TENSOR_IQ1_S || type == (int)DS41_TENSOR_IQ1_M;
+  if (block == 0 || (!per_slot && !iq1))
+    return false;
+  *status = ds41_v41_gemv_experts(type, w, (uint64_t)m * k / 256 * block, ids,
+                                  slots, x, per_slot ? k : 0, 1, y, m, k,
+                                  w_table, zero_dropped);
+  return true;
+}
+
+/* Decode batches of 2 or more rows take the routed experts through the
+ * grouped expert GEMV: each expert's weights are read once for its tokens,
+ * with the single-token arithmetic and no host round trip for a plan. */
+static_assert(DS41_V41_GEMV_MAX_TOKENS <= DS41_V41_EXPERT_PLAN_COLS &&
+              DS41_V41_GEMV_MAX_TOKENS * DS41_N_EXPERT_USED <=
+                  DS41_V41_EXPERT_PLAN_SLOTS);
+
+/* x16, when set, is the FFN input as FP16 rows (the dense FP16 kernel takes
+ * those as it would round xn). */
+/* `act_only` (a TP2 rank): leaves the SwiGLU rows at the start of the
+ * rank's scratch for moe() to gather beside the routed rows. */
+bool shared_moe(ds41_decoder* d, const ds41_layer_weights* l, uint32_t n,
+                const uint16_t* x16, bool act_only = false) {
+  const ds41_tensor* sg = l->ffn_gate_shexp;
+  const ds41_tensor* su = l->ffn_up_shexp;
+  /* A TP2 rank's SwiGLU rows land in its scratch; the down projection takes
+   * the gathered rows and leaves this rank's output rows in sd. */
+  ds41_tp* tp = d->engine->tp;
+  float* sm = tp ? static_cast<float*>(tp_own(d)) : d->sm;
+  const uint32_t k = (uint32_t)sg->dim[0];
+  const uint32_t m = (uint32_t)(sg->elements / k);
+  if (x16 && dense_f16_pair(sg, su, n)) {
+    if (!run_dense_f16_pair(d, sg, d->sg, su, d->su, x16, n,
+                            DS41_V41_DENSE_X_HALF) ||
+        ds41_v41_swiglu(d->sg, d->su, nullptr, sm, n, m, kSwigluLimit))
+      return false;
+  } else if (n <= d->decode_rows && sg->type == su->type &&
+             sg->elements == su->elements && gemv_type(sg->type)) {
+    if (ds41_v41_gemv_swiglu(
+            (int)sg->type, dev(d, sg), dev(d, su), d->xn, sm, m, k,
+            kSwigluLimit,
+            gemv_slices(sg->type, (uint32_t)ds41_tensor_full_rows(sg), k), n))
+      return false;
+  } else if (!linear_pair(d, sg, d->sg, su, d->su, d->xn, n) ||
+             ds41_v41_swiglu(d->sg, d->su, nullptr, sm, n, m, kSwigluLimit)) {
+    return false;
+  }
+  if (act_only)
+    return true;
+  if (tp && !tp_gather(d, sm, d->sm, n, DS41_N_FF_EXP,
+                       ds41_tp_split::kSharedRows, sizeof(float)))
+    return false;
+  return linear(d, l->ffn_down_shexp, d->sm, d->sd, n) &&
+         lora_add(d, (uint32_t)(l - d->engine->weights->layer),
+                  DS41_LORA_FFN_DOWN_SHEXP, d->sm, false, d->sd, n);
+}
+
+/* Enqueues the next layer's router on this layer's FFN input (one layer
+ * stale) and records the prediction; the store's thread turns the landed
+ * ids into a background read the next layer's prepare adopts, skipping the
+ * experts the batch does not route. Called from the read overlap, where the
+ * extra matvec hides in the read stall. Single tokens and verification or
+ * joint batches predict only when this layer waited on reads: misses
+ * cluster in neighbouring layers, and a prediction without a stall to hide
+ * it costs more than the read it saves. Larger batches predict once any
+ * layer of the same evaluation has waited on reads, including the prompt's
+ * decoder replay: their layers then keep missing, and a stale prediction's
+ * extra reads still arrive before they are needed. A model whose experts
+ * stay cached never pays for the extra router pass. */
+/* Router logits of layer il (the narrowed BF16 copy when there is one). */
+bool router_logits(ds41_decoder* d, uint32_t il, uint32_t n,
+                   const float* x = nullptr) {
+  const ds41_weights* w = d->engine->weights;
+  if (!x)
+    x = d->xn;
+  if (!w->router_bf16)
+    return linear(d, w->layer[il].ffn_gate_inp, x, d->router, n);
+  return linear_raw(DS41_TENSOR_BF16,
+                    w->router_bf16 + (uint64_t)il * n_expert(d) * DS41_N_EMBD,
+                    n_expert(d), DS41_N_EMBD, x, d->router, n, d->decode_rows);
+}
+
+/* Trace mode: route the next kTraceLeads layers on this layer's FFN input
+ * (x: n rows of it; the whole input when null). */
+bool trace_predict(ds41_decoder* d, uint32_t il, uint32_t n,
+                   const float* x = nullptr) {
+  const uint64_t span = (uint64_t)kTraceRows * kTraceK;
+  for (uint32_t lead = 1; lead <= kTraceLeads; ++lead) {
+    const uint32_t tl = il + lead;
+    if (tl >= DS41_N_LAYER)
+      break;
+    const ds41_layer_weights* nl = &d->engine->weights->layer[tl];
+    if (!nl->ffn_exp_probs_b)
+      continue;
+    int32_t* dev_ids = d->trace_ids + (lead - 1) * span;
+    int32_t* host =
+        d->trace_pinned + ((uint64_t)tl * kTraceLeads + (lead - 1)) * span;
+    if (!router_logits(d, tl, n, x) ||
+        ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b), dev_ids,
+                       d->trace_w + (lead - 1) * span, n_expert(d), kTraceK,
+                       DS41_EXPERT_WEIGHT_SCALE, n) ||
+        hipMemcpyAsync(host, dev_ids, (size_t)n * kTraceK * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, nullptr) != hipSuccess)
+      return false;
+    d->trace_rows[tl][lead - 1] = n;
+  }
+  return true;
+}
+
+/* Routes layer `target` on xn and records the prediction with the store. */
+void predict_layer(ds41_decoder* d, uint32_t target, uint32_t n) {
+  const ds41_weights* w = d->engine->weights;
+  const ds41_layer_weights* nl = &w->layer[target];
+  const uint32_t used = DS41_N_EXPERT_USED;
+  const uint64_t rows = (uint64_t)d->capacity * DS41_N_EXPERT_USED;
+  int32_t* ids = d->pred_pinned + (size_t)target * rows;
+  const bool routed = router_logits(d, target, n) &&
+                      ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b),
+                                     d->pred_ids, d->pred_w, n_expert(d), used,
+                                     DS41_EXPERT_WEIGHT_SCALE, n) == 0;
+  if (!routed ||
+      hipMemcpyAsync(ids, d->pred_ids, (size_t)n * used * sizeof(int32_t),
+                     hipMemcpyDeviceToHost, nullptr) != hipSuccess ||
+      hipEventRecord(d->pred_events[target], nullptr) != hipSuccess)
+    d->pred_ok = false;
+  else
+    (void)ds41_expert_store_predict(d->engine->expert_store, target,
+                                    d->pred_events[target], ids, n * used,
+                                    n >= kPrefillPredictTokens);
+}
+
+/* A prompt batch's next layer, routed on this layer's FFN input. */
+void predict_next_layer(ds41_decoder* d, uint32_t il, uint32_t n) {
+  if (d->tracing || !d->engine->expert_store || !d->pred_ok ||
+      il + 1 >= d->pass_end || n <= DS41_DECODER_MAX_JOINT)
+    return;
+  predict_layer(d, il + 1, n);
+}
+
+/* A prompt batch's first layer has no layer before it to predict its
+ * experts: route it on the embedding, normed with its FFN norm, so its
+ * reads run during its attention. xn is free once the streams are copied. */
+bool predict_first_layer(ds41_decoder* d, uint32_t n) {
+  if (d->tracing || !d->engine->expert_store || !d->pred_ok ||
+      n < kPrefillPredictTokens)
+    return true;
+  const ds41_layer_weights* l = &d->engine->weights->layer[0];
+  if (!l->ffn_exp_probs_b)
+    return true;
+  if (ds41_v41_rms_norm(d->xn, f32(d, l->ffn_norm), d->xn, n, kDim,
+                        DS41_RMS_EPS))
+    return false;
+  ds41_expert_store_expect(d->engine->expert_store, 0);
+  predict_layer(d, 0, n);
+  return true;
+}
+
+/* input_ready, when given, is an event recorded on the null stream after
+ * the FFN input and before anything else moe would wait behind; a side
+ * router waits on it instead of recording its own. */
+bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+         hipEvent_t input_ready = nullptr) {
+  const ds41_weights* w = d->engine->weights;
+  const ds41_layer_weights* l = &w->layer[il];
+  const int used = (int)DS41_N_EXPERT_USED;
+  const int gate_type = (int)l->ffn_gate_exps->type;
+  const int up_type = (int)l->ffn_up_exps->type;
+  const int down_type = (int)l->ffn_down_exps->type;
+  const int rows = (int)n * used;
+  /* A TP2 rank computes its rows of every expert: ff of the intermediate
+   * rows (gate, up) and dim_out of the output rows (down). Its SwiGLU rows
+   * land packed in its scratch (mid, or mid16_own as FP16) and the pair
+   * gathers the full rows into mid6 or mid16 before the down projection. */
+  ds41_tp* tp = d->engine->tp;
+  const uint32_t ff = (uint32_t)l->ffn_gate_exps->dim[1];
+  const uint32_t dim_out = (uint32_t)l->ffn_down_exps->dim[1];
+  /* The shared expert's SwiGLU rows lead the scratch; the routed rows
+   * follow, so one exchange gathers both. */
+  const uint64_t mid_offset =
+      tp ? gufo::distributed::GatherBlockBytes(
+               n, ds41_tp_split::kSharedRows,
+               DS41_N_FF_EXP - ds41_tp_split::kSharedRows, sizeof(float))
+         : 0;
+  float* mid =
+      tp ? reinterpret_cast<float*>(static_cast<char*>(tp_own(d)) + mid_offset)
+         : d->mid6;
+  /* Small batches take gate, up and SwiGLU in one pass when gate and up share
+   * a type (the IQ2 types too: the pair runs as fast as two mmvq launches;
+   * MXFP4's is 5% slower, but the streamed store's read overlap needs it). */
+  const bool fused_pair = gate_type == up_type && routed_f16_type(gate_type);
+  const bool grouped =
+      n > 1 && n <= d->decode_rows && expert_block_bytes(gate_type) &&
+      expert_block_bytes(up_type) && expert_block_bytes(down_type);
+  const bool small = n == 1 || grouped;
+  const bool fused_router = w->router_bf16 && n <= d->decode_rows &&
+                            n <= DS41_V41_ROUTER_FUSED_MAX_TOKENS &&
+                            d->image_runs.empty();
+  /* A decode batch over the expert store routes on router_stream, beside
+   * the shared expert (queued below), and hands the store routes_ready from
+   * there. Nothing on the null stream reads the routes before the host has
+   * seen them land, except the last layer's dropped rows and the trace. */
+  const bool side_router = fused_router && d->router_stream &&
+                           d->routes_ready && d->engine->expert_store &&
+                           small && !tp && !d->tracing &&
+                           !(il + 1 == DS41_N_LAYER && d->last_ffn_rows < n);
+  if (fused_router) {
+    hipStream_t stream = side_router ? d->router_stream : nullptr;
+    hipEvent_t start = input_ready ? input_ready : d->router_start;
+    if (side_router &&
+        ((!input_ready && hipEventRecord(start, nullptr) != hipSuccess) ||
+         hipStreamWaitEvent(stream, start, 0) != hipSuccess))
+      return false;
+    if (ds41_v41_router_bf16_route(
+            w->router_bf16 + (uint64_t)il * n_expert(d) * DS41_N_EMBD, d->xn,
+            d->router, f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w,
+            n_expert(d), DS41_N_EMBD, used, DS41_EXPERT_WEIGHT_SCALE, n,
+            stream) ||
+        (side_router && hipEventRecord(d->routes_ready, stream) != hipSuccess))
+      return false;
+  } else {
+    if (!router_logits(d, il, n) ||
+        ds41_v41_route(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids,
+                       d->route_w, n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE,
+                       n))
+      return false;
+  }
+  /* Image positions select with the image bias (the gate's bias_vl). */
+  for (const auto& [first, end] : d->image_runs) {
+    /* This layer's rows are the positions from d->pos. */
+    const uint32_t lo = std::max(first, d->pos), hi = std::min(end, d->pos + n);
+    if (lo >= hi)
+      continue;
+    const uint64_t r = lo - d->pos;
+    if (ds41_v41_route(d->router + r * n_expert(d),
+                       d->engine->image_bias + (uint64_t)il * n_expert(d),
+                       d->route_ids + r * used, d->route_w + r * used,
+                       n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE, hi - lo))
+      return false;
+  }
+  /* Rows whose last-layer output nothing reads skip their routed experts:
+   * a dropped route reads and computes nothing. */
+  if (il + 1 == DS41_N_LAYER && d->last_ffn_rows < n &&
+      hipMemsetAsync(d->route_ids, 0xFF,
+                     (uint64_t)(n - d->last_ffn_rows) * used * sizeof(int32_t),
+                     nullptr) != hipSuccess)
+    return false;
+  if (d->tracing && n <= kTraceRows && !trace_predict(d, il, n))
+    return false;
+  /* The replayed rows of a prompt's last batch are its last trace_tail rows. */
+  if (d->tracing && n > kTraceRows && d->trace_tail &&
+      il + 1 == DS41_FIRST_DECODER_LAYER &&
+      !trace_predict(d, il, d->trace_tail,
+                     d->xn + (uint64_t)(n - d->trace_tail) * kDim))
+    return false;
+  const bool f16_gate =
+      !small && gate_type == up_type && routed_f16_type(gate_type);
+  const bool f16_down = !small && routed_f16_down_type(down_type);
+  /* FP16 copies of the input and of the SwiGLU rows, in the buffers the
+   * unfused path uses for the gate and up rows. The routed FP16 gate/up
+   * and the shared expert's dense projections share the input copy. */
+  auto* x16 = reinterpret_cast<uint16_t*>(d->g6);
+  auto* mid16 = reinterpret_cast<uint16_t*>(d->u6);
+  auto* mid16_own = tp ? reinterpret_cast<uint16_t*>(mid) : mid16;
+  bool mid_half = false;
+  if (f16_gate && ds41_v41_to_half(d->xn, x16, (uint64_t)n * kDim))
+    return false;
+  const uint16_t* shared_x16 = f16_gate ? x16 : nullptr;
+  /* A TP2 prefill pass sends the shared SwiGLU rows while the routed gate
+   * and up run, and the routed rows while the shared down projection runs. */
+  const bool overlap = tp && !d->engine->expert_store && n >= kOverlapRows &&
+                       f16_gate && f16_down;
+  gufo::distributed::StartedGather sm_gather;
+  const void* gate = nullptr;
+  const void* up = nullptr;
+  const void* down = nullptr;
+  /* While the store streams the missing experts, the shared expert and the
+   * resident routed experts compute; the read rows complete the batch after
+   * the reads. */
+  struct StreamWork {
+    ds41_decoder* d;
+    const ds41_layer_weights* layer;
+    uint32_t il, n, rows, used;
+    int gate_type;
+    int32_t* plan_hit;
+    bool fused;
+    bool small;  // a decode-sized batch keeps the grouped-GEMV split below
+    bool f16;    // the batched FP16 pair path: its kernels take device plans
+    const uint16_t* x16;
+    uint16_t* mid16 = nullptr;
+    int down_type = 0;
+    bool gate_up_done = false;
+    bool down_done = false;
+    bool shared_done = false;
+    ds41_expert_overlap info{};
+  };
+  StreamWork work{d,
+                  l,
+                  il,
+                  n,
+                  (uint32_t)rows,
+                  (uint32_t)used,
+                  gate_type,
+                  d->expert_plan_split[0],
+                  fused_pair,
+                  small,
+                  f16_gate && f16_down,
+                  shared_x16,
+                  f16_gate ? reinterpret_cast<uint16_t*>(d->u6) : nullptr,
+                  down_type};
+  const auto streamed_overlap = [](void* context,
+                                   const ds41_expert_overlap* info) {
+    StreamWork& w = *static_cast<StreamWork*>(context);
+    if (!w.shared_done && !shared_moe(w.d, w.layer, w.n, w.x16))
+      return false;
+    /* A layer that read only a few of its rows (a cache holding nearly
+     * every expert) predicts nothing worth a router pass: the prediction's
+     * reads of experts the next layer does not route cost more than the
+     * rare misses it would hide. */
+    if (!info || (uint64_t)info->miss_rows * kPredictMissShare >= info->rows)
+      predict_next_layer(w.d, w.il, w.n);
+    /* A TP2 rank's down projection needs the gathered SwiGLU rows, and both
+     * ranks must gather in one order whatever their caches hold: the routed
+     * rows all run after the reads. */
+    if (w.d->engine->tp)
+      return true;
+    if (!info || !info->hit_ids || info->miss_rows == 0 ||
+        info->miss_rows == info->rows || !w.fused || !(w.f16 || w.small))
+      return true;
+    w.info = *info;
+    w.gate_up_done = true;
+    const uint64_t expert_bytes =
+        (uint64_t)DS41_N_FF_EXP * kDim / 256 * expert_block_bytes(w.gate_type);
+    if (w.f16) {
+      /* The resident experts' gate+up and down run while the reads stream:
+       * the plan and launches go into the routed plan buffer the batch's own
+       * kernels use, stream-ordered after this callback's work. */
+      int32_t* plan_rows = w.d->routed_plan;
+      int32_t* plan_bounds = plan_rows + w.rows;
+      int32_t* plan_tiles = plan_bounds + n_expert(w.d) + 1;
+      const uint32_t tile_slots =
+          ds41_v41_routed_tile_slots(w.rows, n_expert(w.d));
+      const uint32_t n_tiles =
+          std::min<uint32_t>(w.rows, w.rows / tile_slots + n_expert(w.d));
+      const uint64_t down_bytes = (uint64_t)DS41_N_FF_EXP * kDim / 256 *
+                                  expert_block_bytes(w.down_type);
+      const auto* down_table = static_cast<const void* const*>(info->table[2]);
+      return ds41_v41_routed_plan_device(info->hit_ids, w.rows, n_expert(w.d),
+                                         plan_rows, plan_bounds, plan_tiles,
+                                         tile_slots) == 0 &&
+             ds41_v41_routed_f16(
+                 w.gate_type, info->table[0], info->table[1], expert_bytes,
+                 w.x16, w.used, plan_rows, plan_bounds, plan_tiles, n_tiles,
+                 tile_slots, w.d->route_w, kSwigluLimit, w.mid16, 1,
+                 DS41_N_FF_EXP, kDim,
+                 static_cast<const void* const*>(info->table[0]),
+                 static_cast<const void* const*>(info->table[1])) == 0 &&
+             ds41_v41_routed_f16(w.down_type, info->table[2], nullptr,
+                                 down_bytes, w.mid16, 1, plan_rows, plan_bounds,
+                                 plan_tiles, n_tiles, tile_slots, nullptr, 0.0f,
+                                 w.d->down6, 0, kDim, DS41_N_FF_EXP, down_table,
+                                 nullptr) == 0;
+    }
+    if (w.n == 1) {
+      if (ds41_v41_gemv_experts_swiglu(
+              w.gate_type, info->table[0], info->table[1], expert_bytes,
+              info->hit_ids, w.used, w.d->xn, 0, 1, w.d->route_w, kSwigluLimit,
+              w.d->mid6, DS41_N_FF_EXP, kDim,
+              static_cast<const void* const*>(info->table[0]),
+              static_cast<const void* const*>(info->table[1]), 0))
+        return false;
+      const uint64_t down_block = expert_block_bytes(w.down_type);
+      if (!down_block)
+        return true;
+      const uint64_t down_bytes =
+          (uint64_t)kDim * DS41_N_FF_EXP / 256 * down_block;
+      w.down_done = true;
+      return ds41_v41_gemv_experts(
+                 w.down_type, info->table[2], down_bytes, info->hit_ids, w.used,
+                 w.d->mid6, DS41_N_FF_EXP, 1, w.d->down6, kDim, DS41_N_FF_EXP,
+                 static_cast<const void* const*>(info->table[2]), 0) == 0;
+    }
+    if (ds41_v41_expert_plan(info->hit_ids, w.rows, w.plan_hit) ||
+        ds41_v41_gemv_experts_grouped(
+            w.gate_type, info->table[0], info->table[1], w.d->route_w,
+            kSwigluLimit, expert_bytes, w.plan_hit, w.rows, w.n, w.d->xn, kDim,
+            w.used, w.d->mid6, DS41_N_FF_EXP, kDim,
+            static_cast<const void* const*>(info->table[0]),
+            static_cast<const void* const*>(info->table[1]), 0))
+      return false;
+    const uint64_t down_block = expert_block_bytes(w.down_type);
+    if (!down_block)
+      return true;
+    const uint64_t down_bytes =
+        (uint64_t)kDim * DS41_N_FF_EXP / 256 * down_block;
+    w.down_done = true;
+    return ds41_v41_gemv_experts_grouped(
+               w.down_type, info->table[2], nullptr, nullptr, 0.0f, down_bytes,
+               w.plan_hit, w.rows, w.n, w.d->mid6, DS41_N_FF_EXP, 1, w.d->down6,
+               kDim, DS41_N_FF_EXP,
+               static_cast<const void* const*>(info->table[2]), nullptr,
+               0) == 0;
+  };
+  if (d->engine->expert_store) {
+    /* Decode batches queue the shared expert, which reads none of the
+     * store's buffers, so it runs while the host reads the routes and plans
+     * the layer. Prefill keeps it in the read overlap, where the gap is
+     * small next to its reads. */
+    /* A TP2 rank always runs it here, so both ranks gather its rows at the
+     * same point. */
+    if ((small || tp) && d->routes_ready) {
+      if ((!side_router &&
+           hipEventRecord(d->routes_ready, nullptr) != hipSuccess) ||
+          !shared_moe(d, l, n, shared_x16, tp != nullptr))
+        return false;
+      work.shared_done = true;
+    } else if (tp) {
+      if (!shared_moe(d, l, n, shared_x16, true))
+        return false;
+      work.shared_done = true;
+    }
+    if (!ds41_expert_store_prepare(
+            d->engine->expert_store, il, d->route_ids, n, &gate, &up, &down,
+            streamed_overlap, &work,
+            work.shared_done ? d->routes_ready : nullptr))
+      return false;
+    for (uint32_t lead = 1; d->tracing && lead <= kTraceLeads; ++lead) {
+      uint32_t& rows_pred = d->trace_rows[il][lead - 1];
+      if (rows_pred == n)
+        ds41_expert_store_trace_prediction(
+            d->engine->expert_store, il, lead,
+            d->trace_pinned + ((uint64_t)il * kTraceLeads + (lead - 1)) *
+                                  kTraceRows * kTraceK,
+            n, kTraceK);
+      rows_pred = 0;
+    }
+  } else {
+    /* A TP2 rank's shared SwiGLU rows join the routed rows' gather, or
+     * leave first in a prefill pass. */
+    if (tp) {
+      if (!shared_moe(d, l, n, shared_x16, true))
+        return false;
+      work.shared_done = true;
+      if (overlap && !gufo::distributed::StartGather(
+                         *tp->communicator, tp_own(d),
+                         {.offset = 0,
+                          .out = d->sm,
+                          .rows = n,
+                          .cols0 = ds41_tp_split::kSharedRows,
+                          .cols1 = DS41_N_FF_EXP - ds41_tp_split::kSharedRows,
+                          .element_bytes = sizeof(float)},
+                         nullptr, &sm_gather, &tp->error))
+        return false;
+    }
+    gate = dev(d, l->ffn_gate_exps);
+    up = dev(d, l->ffn_up_exps);
+    down = dev(d, l->ffn_down_exps);
+  }
+  if (!gate || !up || !down)
+    return false;
+  /* The streamed tables map each expert index to its device weights; the
+   * resident path passes packed tensor bases instead. */
+  const void* const* gate_table =
+      d->engine->expert_store ? static_cast<const void* const*>(gate) : nullptr;
+  const void* const* up_table =
+      d->engine->expert_store ? static_cast<const void* const*>(up) : nullptr;
+  const void* const* down_table =
+      d->engine->expert_store ? static_cast<const void* const*>(down) : nullptr;
+  const int32_t* small_plan = d->expert_plan;
+  if (grouped) {
+    const int32_t* plan_ids =
+        work.gate_up_done ? work.info.miss_ids : d->route_ids;
+    int32_t* plan_dst =
+        work.gate_up_done ? d->expert_plan_split[1] : d->expert_plan;
+    if (ds41_v41_expert_plan(plan_ids, (uint32_t)rows, plan_dst))
+      return false;
+    small_plan = plan_dst;
+    if (work.gate_up_done && !work.down_done &&
+        ds41_v41_expert_plan(d->route_ids, (uint32_t)rows, d->expert_plan))
+      return false;
+  }
+  /* y = W x over the planned slots (with w_up: the routed SwiGLU into mid6). */
+  const auto grouped_gemv =
+      [&](int type, const void* w, const void* w_up, const float* x,
+          uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m,
+          uint32_t k, const void* const* w_table = nullptr,
+          const void* const* w_up_table = nullptr,
+          const int32_t* plan = nullptr, int zero_dropped = 1) {
+        return ds41_v41_gemv_experts_grouped(
+                   type, w, w_up, w_up ? d->route_w : nullptr,
+                   w_up ? kSwigluLimit : 0.0f,
+                   (uint64_t)m * k / 256 * expert_block_bytes(type),
+                   plan ? plan : d->expert_plan, (uint32_t)rows, n, x, x_slot,
+                   slots_per_x, y, m, k, w_table, w_up_table,
+                   zero_dropped) == 0;
+      };
+  const int32_t* plan_rows = d->routed_plan;
+  int32_t* plan_bounds = d->routed_plan + rows;
+  int32_t* plan_tiles = plan_bounds + n_expert(d) + 1;
+  uint32_t n_tiles = 0, tile_slots = 64;
+  if (!small) {
+    // The loader admits only routed types the FP16 kernels take. Both
+    // projections consume the device plan. When the store's read overlap
+    // already ran the resident experts' gate+up and down, both passes here
+    // cover only the rows the reads filled.
+    if (!f16_gate || !f16_down)
+      return false;
+    tile_slots = ds41_v41_routed_tile_slots((uint32_t)rows, n_expert(d));
+    n_tiles = std::min<uint32_t>((uint32_t)rows,
+                                 (uint32_t)rows / tile_slots + n_expert(d));
+    if (ds41_v41_routed_plan_device(
+            work.gate_up_done ? work.info.miss_ids : d->route_ids,
+            (uint32_t)rows, n_expert(d), d->routed_plan, plan_bounds,
+            plan_tiles, tile_slots))
+      return false;
+  }
+  /* The streamed store already ran the resident experts' gate+up during the
+   * reads; finish with the rows the reads filled, in place of the zeros the
+   * overlapped launch left. A batch without reads keeps one full pass. */
+  const bool streamed = d->engine->expert_store != nullptr;
+  if (streamed && small && fused_pair) {
+    const uint64_t expert_bytes =
+        (uint64_t)DS41_N_FF_EXP * kDim / 256 * expert_block_bytes(gate_type);
+    const int32_t* ids = work.gate_up_done ? work.info.miss_ids : d->route_ids;
+    if (n == 1) {
+      if (ds41_v41_gemv_experts_swiglu(gate_type, gate, up, expert_bytes, ids,
+                                       used, d->xn, 0, 1, d->route_w,
+                                       kSwigluLimit, mid, ff, kDim, gate_table,
+                                       up_table, work.gate_up_done ? 0 : 1))
+        return false;
+    } else if (!grouped_gemv(gate_type, gate, up, d->xn, kDim, used, mid, ff,
+                             kDim, gate_table, up_table, small_plan,
+                             work.gate_up_done ? 0 : 1)) {
+      return false;
+    }
+  } else if (grouped && gate_type == up_type) {
+    if (!grouped_gemv(gate_type, gate, up, d->xn, kDim, used, mid, ff, kDim,
+                      gate_table, up_table))
+      return false;
+  } else if (grouped) {
+    if (!grouped_gemv(gate_type, gate, nullptr, d->xn, kDim, used, d->g6, ff,
+                      kDim, gate_table) ||
+        !grouped_gemv(up_type, up, nullptr, d->xn, kDim, used, d->u6, ff, kDim,
+                      up_table))
+      return false;
+  } else if (n == 1 && fused_pair) {
+    if (ds41_v41_gemv_experts_swiglu(
+            gate_type, gate, up,
+            (uint64_t)ff * kDim / 256 * expert_block_bytes(gate_type),
+            d->route_ids, used, d->xn, 0, 1, d->route_w, kSwigluLimit, mid, ff,
+            kDim))
+      return false;
+  } else if (small) {
+    int status = 0;
+    if (!expert_gemv(gate_type, gate, d->route_ids, rows, d->xn, false, d->g6,
+                     ff, kDim, &status, gate_table))
+      status = streamed ? 1
+                        : ds41_mmq_moe_vec_typed(gate_type, gate, d->xn,
+                                                 d->route_ids, d->g6, ff, kDim,
+                                                 (int)n, n_expert(d), used, 0);
+    if (status)
+      return false;
+    if (!expert_gemv(up_type, up, d->route_ids, rows, d->xn, false, d->u6, ff,
+                     kDim, &status, up_table))
+      status = streamed ? 1
+                        : ds41_mmq_moe_vec_typed(up_type, up, d->xn,
+                                                 d->route_ids, d->u6, ff, kDim,
+                                                 (int)n, n_expert(d), used, 0);
+    if (status)
+      return false;
+  } else if (f16_gate && overlap) {
+    mid_half = true;  // the overlapped gathers below run the projections
+  } else if (f16_gate) {
+    const uint64_t expert_bytes =
+        (uint64_t)ff * kDim / 256 * expert_block_bytes(gate_type);
+    if (ds41_v41_routed_f16(gate_type, gate, up, expert_bytes, x16,
+                            (uint32_t)used, plan_rows, plan_bounds, plan_tiles,
+                            n_tiles, tile_slots, d->route_w, kSwigluLimit,
+                            f16_down ? (void*)mid16_own : (void*)mid, f16_down,
+                            ff, kDim, gate_table, up_table))
+      return false;
+    mid_half = f16_down;
+  } else {
+    return false;  // the loader admits only gate/up types the FP16 kernel takes
+  }
+  const bool mid_done = (n == 1 && fused_pair) ||
+                        (grouped && gate_type == up_type) ||
+                        (!small && gate_type == up_type);
+  if (!mid_done &&
+      ds41_v41_swiglu(d->g6, d->u6, d->route_w, mid, rows, ff, kSwigluLimit))
+    return false;
+  /* A TP2 rank gathers the shared and routed SwiGLU rows, in one exchange
+   * when they fit one, and runs the shared expert's down projection. */
+  if (overlap) {
+    /* The routed rows in parts that fit one exchange, in the plan's expert
+     * order (sorted): each part's gate/up runs while the previous part is in
+     * flight, and each part's down projection while the later ones are. The
+     * shared rows' gather finishes, and the shared down projection runs,
+     * after the first part. At most two gathers are started and unfinished.
+     * Every row's products are the unsplit call's (the kernel's tiles do not
+     * change), so results are unchanged. */
+    const uint64_t row_bytes =
+        std::max<uint64_t>(ds41_tp_split::kRoutedRows,
+                           DS41_N_FF_EXP - ds41_tp_split::kRoutedRows) *
+        sizeof(uint16_t);
+    const uint64_t per = std::max<uint64_t>(
+        1, (tp->communicator->MaxPartialBytes() - 16) / row_bytes);
+    constexpr uint32_t kMaxParts = 16;
+    const uint32_t parts = (uint32_t)std::clamp<uint64_t>(
+        ((uint64_t)rows + per - 1) / per, 2, kMaxParts);
+    if ((uint64_t)rows > per * kMaxParts) {
+      tp->error = "TP2 routed rows exceed the overlapped gather parts";
+      return false;
+    }
+    uint32_t bound[kMaxParts + 1];
+    for (uint32_t i = 0; i <= parts; i++)
+      bound[i] = (uint32_t)((uint64_t)rows * i / parts);
+    const uint64_t gu_bytes =
+        (uint64_t)ff * kDim / 256 * expert_block_bytes(gate_type);
+    const uint64_t down_bytes =
+        (uint64_t)dim_out * DS41_N_FF_EXP / 256 * expert_block_bytes(down_type);
+    gufo::distributed::StartedGather chunk[kMaxParts];
+    bool finished[kMaxParts] = {};
+    for (uint32_t i = 0; i < parts; i++) {
+      if (ds41_v41_routed_f16_range(
+              gate_type, gate, up, gu_bytes, x16, (uint32_t)used, plan_rows,
+              plan_bounds, plan_tiles, n_tiles, tile_slots, d->route_w,
+              kSwigluLimit, mid16_own, 1, ff, kDim, nullptr, nullptr,
+              (int32_t)bound[i], (int32_t)bound[i + 1], 1))
+        return false;
+      if (i >= 2) {
+        gufo::distributed::FinishGather(chunk[i - 2], nullptr);
+        finished[i - 2] = true;
+      }
+      const uint64_t r = bound[i], m = bound[i + 1] - bound[i];
+      if (!gufo::distributed::StartGather(
+              *tp->communicator, mid16_own + r * ds41_tp_split::kRoutedRows,
+              {.offset = 0,
+               .out = mid16 + r * DS41_N_FF_EXP,
+               .rows = m,
+               .cols0 = ds41_tp_split::kRoutedRows,
+               .cols1 = DS41_N_FF_EXP - ds41_tp_split::kRoutedRows,
+               .element_bytes = sizeof(uint16_t)},
+              nullptr, &chunk[i], &tp->error))
+        return false;
+      if (i == 0) {
+        gufo::distributed::FinishGather(sm_gather, nullptr);
+        if (!linear(d, l->ffn_down_shexp, d->sm, d->sd, n))
+          return false;
+      }
+    }
+    for (uint32_t i = 0; i < parts; i++) {
+      if (!finished[i])
+        gufo::distributed::FinishGather(chunk[i], nullptr);
+      if (ds41_v41_routed_f16_range(
+              down_type, down, nullptr, down_bytes, mid16, 1, plan_rows,
+              plan_bounds, plan_tiles, n_tiles, tile_slots, nullptr, 0.0f,
+              d->down6, 0, dim_out, DS41_N_FF_EXP, nullptr, nullptr,
+              (int32_t)bound[i], (int32_t)bound[i + 1], 1))
+        return false;
+    }
+  } else if (tp) {
+    const size_t mid_bytes = mid_half ? sizeof(uint16_t) : sizeof(float);
+    void* mid_out = mid_half ? (void*)mid16 : (void*)d->mid6;
+    const gufo::distributed::GatherBlock blocks[2] = {
+        {.offset = 0,
+         .out = d->sm,
+         .rows = n,
+         .cols0 = ds41_tp_split::kSharedRows,
+         .cols1 = DS41_N_FF_EXP - ds41_tp_split::kSharedRows,
+         .element_bytes = sizeof(float)},
+        {.offset = mid_offset,
+         .out = mid_out,
+         .rows = (size_t)rows,
+         .cols0 = ds41_tp_split::kRoutedRows,
+         .cols1 = DS41_N_FF_EXP - ds41_tp_split::kRoutedRows,
+         .element_bytes = mid_bytes}};
+    const uint64_t region =
+        mid_offset + gufo::distributed::GatherBlockBytes(
+                         rows, blocks[1].cols0, blocks[1].cols1, mid_bytes);
+    const bool gathered =
+        region <= tp->communicator->MaxPartialBytes()
+            ? gufo::distributed::QueueGather(*tp->communicator, tp_own(d),
+                                             blocks, nullptr, &tp->error)
+            : tp_gather(d, tp_own(d), d->sm, n, DS41_N_FF_EXP,
+                        ds41_tp_split::kSharedRows, sizeof(float)) &&
+                  tp_gather(d, mid, mid_out, rows, DS41_N_FF_EXP,
+                            ds41_tp_split::kRoutedRows, mid_bytes);
+    if (!gathered || !linear(d, l->ffn_down_shexp, d->sm, d->sd, n))
+      return false;
+  }
+  /* Each (token, slot) row multiplies its own expert's down projection
+   * (the overlapped gathers already ran it). */
+  if (overlap) {
+  } else if (grouped) {
+    if (!grouped_gemv(down_type, down, nullptr, d->mid6, DS41_N_FF_EXP, 1,
+                      d->down6, dim_out, DS41_N_FF_EXP, down_table, nullptr,
+                      work.down_done ? small_plan : d->expert_plan,
+                      work.down_done ? 0 : 1))
+      return false;
+  } else if (small) {
+    int status = 0;
+    const int32_t* down_ids =
+        work.down_done ? work.info.miss_ids : d->route_ids;
+    if (!expert_gemv(down_type, down, down_ids, rows, d->mid6, true, d->down6,
+                     dim_out, DS41_N_FF_EXP, &status, down_table,
+                     work.down_done ? 0 : 1))
+      status = streamed ? 1
+                        : ds41_mmq_moe_vec_typed(
+                              down_type, down, d->mid6, d->route_ids, d->down6,
+                              dim_out, DS41_N_FF_EXP, rows, n_expert(d), 1, 0);
+    if (status)
+      return false;
+  } else if (f16_down) {
+    const uint64_t expert_bytes =
+        (uint64_t)dim_out * DS41_N_FF_EXP / 256 * expert_block_bytes(down_type);
+    if (ds41_v41_routed_f16(down_type, down, nullptr, expert_bytes, mid16, 1,
+                            plan_rows, plan_bounds, plan_tiles, n_tiles,
+                            tile_slots, nullptr, 0.0f, d->down6, 0, dim_out,
+                            DS41_N_FF_EXP, down_table, nullptr))
+      return false;
+  } else {
+    return false;  // the loader admits only down types the FP16 kernel takes
+  }
+  /* The routed rows (down6) and the shared output (sd) are summed by block()'s
+   * hc expand. A TP2 rank sums its output columns of them as the expand
+   * would and gathers the sums into sd, which the expand then takes with no
+   * routed rows (ffn_rows). */
+  if (overlap) {
+    /* Each half's sums leave as soon as they are taken; block() finishes
+     * each half before its rows' state pass. */
+    const uint32_t h = std::min<uint32_t>(n - 1, (n / 2 + 127) / 128 * 128);
+    const uint32_t first[2] = {0, h}, count[2] = {h, n - h};
+    float* own = static_cast<float*>(tp_own(d));
+    for (int i = 0; i < 2; i++)
+      if (ds41_v41_slot_sum(
+              d->down6 + (uint64_t)first[i] * DS41_N_EXPERT_USED * dim_out,
+              d->sd + (uint64_t)first[i] * dim_out, DS41_N_EXPERT_USED,
+              own + (uint64_t)first[i] * dim_out, dim_out, count[i]) != 0 ||
+          !gufo::distributed::StartGather(
+              *tp->communicator, own + (uint64_t)first[i] * dim_out,
+              {.offset = 0,
+               .out = d->sd + (uint64_t)first[i] * kDim,
+               .rows = count[i],
+               .cols0 = ds41_tp_split::kDimRows,
+               .cols1 = kDim - ds41_tp_split::kDimRows,
+               .element_bytes = sizeof(float)},
+              nullptr, &d->sd_started[i], &tp->error))
+        return false;
+    d->sd_split = h;
+    return true;
+  }
+  if (tp)
+    return ds41_v41_slot_sum(d->down6, d->sd, DS41_N_EXPERT_USED,
+                             static_cast<float*>(tp_own(d)), dim_out, n) == 0 &&
+           tp_gather(d, tp_own(d), d->sd, n, kDim, ds41_tp_split::kDimRows,
+                     sizeof(float));
+  /* A streamed layer ran the shared expert beside its reads. */
+  if (!d->engine->expert_store && !shared_moe(d, l, n, shared_x16))
+    return false;
+  /* Each routed row takes its own expert's factors, from the down projection's
+   * input rows (weighted by the router). A batch adds a token's
+   * DS41_N_EXPERT_USED updates to the shared output, written once, instead of
+   * to each routed row; few rows finish sooner with a block per routed row. */
+  return lora_launch(d, [&](const gufo::hip::DeviceLoraPlan& plan) {
+    const size_t site = lora_site(il, DS41_LORA_FFN_DOWN_EXPS);
+    if (small)
+      plan.AddIndexed(site, d->mid6, d->down6, (uint32_t)rows,
+                      {.experts = d->route_ids,
+                       .weights = nullptr,
+                       .compact_to_pair = nullptr},
+                      nullptr);
+    else
+      plan.AddSum(site, f16_down ? static_cast<const void*>(mid16) : d->mid6,
+                  f16_down, d->sd, n, (uint32_t)used, d->route_ids, nullptr);
+  });
+}
+
+/* The routed rows block()'s FFN close adds to sd: none on a TP2 rank, whose
+ * sd already holds the gathered sums (moe). */
+uint32_t ffn_rows(const ds41_decoder* d) {
+  return d->engine->tp ? 0 : DS41_N_EXPERT_USED;
+}
+
+/* Tokens from which block() fuses the batched state passes. */
+constexpr uint32_t kStatePassTokens = 16;
+
+/* Runs layer il on n rows. `then`, when set, is layer il + 1, which runs
+ * next on the same h: a batch then closes with that layer's attention state
+ * pass (mixes and xn) on the expanded state, and *mixed tells the next call
+ * to skip its own; nothing may change h in between. */
+bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
+           const Joint* joint = nullptr, bool* mixed = nullptr,
+           const ds41_layer_weights* then = nullptr) {
+  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  const float eps = DS41_RMS_EPS;
+  const bool entered = mixed && *mixed;
+  if (mixed)
+    *mixed = false;
+  /* Batches read each state once for its mixes and collapse (the FFN's
+   * after the attention expand); the collapse uses the pre-mix that was
+   * known before the mix. */
+  if (n >= kStatePassTokens && n > d->decode_rows) {
+    const auto sinkhorn = [&](const ds41_tensor* scale, const ds41_tensor* base,
+                              float* pre, float* post, float* comb) {
+      return ds41_v41_hc_sinkhorn(d->mixes, f32(d, scale), f32(d, base), pre,
+                                  post, comb, kHc, DS41_N_HC_SINKHORN_ITER,
+                                  DS41_HC_EPS, n) == 0;
+    };
+    if (!(entered ||
+          ds41_v41_hc_state_pass(nullptr, nullptr, 0, nullptr, nullptr, d->h,
+                                 nullptr, d->pre[prev], f32(d, l->attn_norm),
+                                 d->xn, f32(d, l->hc_attn_fn), d->mixes, kHc,
+                                 kDim, eps, n) == 0) ||
+        !sinkhorn(l->hc_attn_scale, l->hc_attn_base, d->pre[next], d->post,
+                  d->comb) ||
+        !adapted_attention(d, il, n, joint) ||
+        ds41_v41_hc_state_pass(d->attn_out, nullptr, 0, d->post, d->comb, d->h,
+                               d->h2, d->pre[next], f32(d, l->ffn_norm), d->xn,
+                               f32(d, l->hc_ffn_fn), d->mixes, kHc, kDim, eps,
+                               n) ||
+        !sinkhorn(l->hc_ffn_scale, l->hc_ffn_base, d->pre[prev], d->ffn_post,
+                  d->ffn_comb) ||
+        !moe(d, il, n))
+      return false;
+    /* A TP2 prefill pass's sd arrives in two halves (moe): each half's rows
+     * close as soon as their half is in. */
+    if (const uint32_t split = d->sd_split) {
+      d->sd_split = 0;
+      const uint64_t hd = (uint64_t)kHc * kDim;
+      const uint32_t first[2] = {0, split}, count[2] = {split, n - split};
+      for (int i = 0; i < 2; i++) {
+        gufo::distributed::FinishGather(d->sd_started[i], nullptr);
+        const uint64_t f = first[i];
+        const bool ok =
+            then ? ds41_v41_hc_state_pass_summed(
+                       d->sd + f * kDim, d->ffn_post + f * kHc,
+                       d->ffn_comb + f * kHc * kHc, d->h2 + f * hd,
+                       d->h + f * hd, d->pre[prev] + f * kHc,
+                       f32(d, then->attn_norm), d->xn + f * kDim,
+                       f32(d, then->hc_attn_fn), d->mixes + f * kMixes, kHc,
+                       kDim, eps, count[i]) == 0
+                 : ds41_v41_hc_expand_sum(
+                       d->down6, d->sd + f * kDim, 0, d->h2 + f * hd,
+                       d->ffn_post + f * kHc, d->ffn_comb + f * kHc * kHc,
+                       d->h + f * hd, kHc, kDim, count[i]) == 0;
+        if (!ok)
+          return false;
+      }
+      if (then)
+        *mixed = true;
+      return true;
+    }
+    if (!then)
+      return ds41_v41_hc_expand_sum(d->down6, d->sd, ffn_rows(d), d->h2,
+                                    d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
+                                    n) == 0;
+    /* The next layer's attention collapse uses this FFN's pre-mix. */
+    if (d->engine->tp
+            ? ds41_v41_hc_state_pass_summed(
+                  d->sd, d->ffn_post, d->ffn_comb, d->h2, d->h, d->pre[prev],
+                  f32(d, then->attn_norm), d->xn, f32(d, then->hc_attn_fn),
+                  d->mixes, kHc, kDim, eps, n)
+            : ds41_v41_hc_state_pass(
+                  d->sd, d->down6, DS41_N_EXPERT_USED, d->ffn_post, d->ffn_comb,
+                  d->h2, d->h, d->pre[prev], f32(d, then->attn_norm), d->xn,
+                  f32(d, then->hc_attn_fn), d->mixes, kHc, kDim, eps, n))
+      return false;
+    *mixed = true;
+    return true;
+  }
+  /* Attention uses the pre-mix of the previous FFN (shifted mHC). When
+   * `entered` is set, the previous layer's fused close already wrote d->xn. */
+  if (!hc_mix(d, l->hc_attn_fn, l->hc_attn_scale, l->hc_attn_base, d->h,
+              d->pre[next], d->post, d->comb, n) ||
+      (!entered &&
+       ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm),
+                                 d->xn, kHc, kDim, eps, n)) ||
+      !adapted_attention(d, il, n, joint) || !join_mix(d, n) ||
+      ds41_v41_hc_expand_collapse_norm(d->attn_out, d->h, d->post, d->comb,
+                                       d->h2, d->pre[next], f32(d, l->ffn_norm),
+                                       d->xn, kHc, kDim, eps, n))
+    return false;
+  /* The FFN uses this layer's attention pre-mix; its own pre-mix feeds the next
+   * attention. */
+  /* A side-stream mix recorded mix_start right after the FFN input. */
+  const bool side_mix = d->mix_stream && n <= kMixStreamTokens;
+  if (!hc_mix(d, l->hc_ffn_fn, l->hc_ffn_scale, l->hc_ffn_base, d->h2,
+              d->pre[prev], d->ffn_post, d->ffn_comb, n) ||
+      !moe(d, il, n, side_mix ? d->mix_start : nullptr) || !join_mix(d, n))
+    return false;
+  if (then && mixed) {
+    if (ds41_v41_hc_expand_sum_collapse_norm(
+            d->down6, d->sd, ffn_rows(d), d->h2, d->ffn_post, d->ffn_comb, d->h,
+            d->pre[prev], f32(d, then->attn_norm), d->xn, kHc, kDim, eps, n))
+      return false;
+    *mixed = true;
+    return true;
+  }
+  return ds41_v41_hc_expand_sum(d->down6, d->sd, ffn_rows(d), d->h2,
+                                d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
+                                n) == 0;
+}
+
+/* Layer il + 1 for block()'s fused close when it runs next on the same rows
+ * and nothing changes h in between: no Engram add or replay boundary. */
+const ds41_layer_weights* next_layer(const ds41_decoder* d, uint32_t il,
+                                     bool boundary) {
+  const uint32_t nl = il + 1;
+  if (nl >= DS41_N_LAYER || ds41_layer_engram_slot(nl) >= 0 ||
+      (boundary && nl == DS41_FIRST_DECODER_LAYER))
+    return nullptr;
+  return &d->engine->weights->layer[nl];
+}
+
+/* Allocates the batch scratch, sizing the batch from the memory left after
+ * the decoder state. */
+std::shared_ptr<SharedActivations> make_activations(ds41_engine* engine,
+                                                    uint32_t context,
+                                                    uint64_t score_stride,
+                                                    uint64_t block_stride) {
+  auto sh = std::make_shared<SharedActivations>();
+  sh->engine = engine;
+  sh->context = context;
+  Activations& a = sh->views;
+  const uint64_t hd = (uint64_t)kHc * kDim;
+  const uint64_t routed = (uint64_t)DS41_N_EXPERT_USED * DS41_N_FF_EXP;
+  /* Buffers of one phase are dead outside it, so the three phases overlay
+   * one region: attention (dead after its hc expand), the FFN (dead after
+   * the closing hc expand) and the Engram add. */
+  enum Phase { kOwn, kAttention, kFfn, kEngram, kPhases };
+  struct Buf {
+    float** p;
+    uint64_t n;
+    Phase phase = kOwn;
+  };
+  const auto float_buffers = [&](uint64_t cap,
+                                 uint64_t rows) -> std::vector<Buf> {
+    std::vector<Buf> buffers = {
+        {&a.h, cap * hd},
+        {&a.h2, cap * hd},
+        {&a.xn, cap * kDim},
+        {&a.mixes, cap * kMixes},
+        {&a.pre[0], cap * kHc},
+        {&a.pre[1], cap * kHc},
+        {&a.post, cap * kHc},
+        {&a.comb, cap * kHc * kHc},
+        {&a.ffn_post, cap * kHc},
+        {&a.ffn_comb, cap * kHc * kHc},
+        {&a.qa, cap * DS41_N_LORA_Q, kAttention},
+        {&a.qr, cap * DS41_N_LORA_Q, kAttention},
+        {&a.q, cap * kQDim, kAttention},
+        {&a.kv, cap * kHeadDim, kAttention},
+        {&a.kvn, cap * kHeadDim, kAttention},
+        {&a.ckv, cap * kHeadDim, kAttention},
+        {&a.cscore, cap * kHeadDim, kAttention},
+        {&a.craw, cap * kHeadDim, kAttention},
+        {&a.latent, cap * kHeadDim, kAttention},
+        {&a.ik, cap * DS41_N_INDEXER_HEAD_DIM, kAttention},
+        {&a.ikn, cap * DS41_N_INDEXER_HEAD_DIM, kAttention},
+        {&a.iq, cap * kIndexQDim, kAttention},
+        {&a.iw, cap * DS41_N_INDEXER_HEAD, kAttention},
+        {&a.scores, rows * score_stride},
+        {&a.block_scores, rows * block_stride},
+        {&a.o, cap * kQDim, kAttention},
+        {&a.o_group, cap * kGroupDim, kAttention},
+        {&a.oa_group, cap * DS41_N_LORA_O, kAttention},
+        {&a.oa, cap * DS41_N_OUT_GROUP * DS41_N_LORA_O, kAttention},
+        {&a.attn_out, cap * kDim, kAttention},
+        {&a.rope, cap * kRot, kAttention},
+        {&a.router, cap * DS41_MAX_EXPERT, kFfn},
+        {&a.route_w, cap * DS41_N_EXPERT_USED, kFfn},
+        {&a.g6, cap * routed, kFfn},
+        {&a.u6, cap * routed, kFfn},
+        {&a.mid6, cap * routed, kFfn},
+        {&a.down6, cap * DS41_N_EXPERT_USED * kDim, kFfn},
+        {&a.sg, cap * DS41_N_FF_EXP, kFfn},
+        {&a.su, cap * DS41_N_FF_EXP, kFfn},
+        {&a.sm, cap * DS41_N_FF_EXP, kFfn},
+        {&a.sd, cap * kDim, kFfn},
+        {&a.engram_in, cap * kEngramIn, kEngram},
+        {&a.engram_kv, cap * kEngramOut, kEngram},
+        {&a.logits, (uint64_t)kLogitRows * DS41_N_VOCAB},
+        {&a.attn_partial, (uint64_t)DS41_V41_ATTN_SPLIT_MAX_TOKENS *
+                              DS41_N_HEAD * DS41_V41_ATTN_PARTIAL_PER_HEAD},
+    };
+    /* A TP2 rank's largest block before its gather: its o_a rows, its
+     * SwiGLU rows or its logits. */
+    if (engine->tp) {
+      /* Its shared expert's SwiGLU rows, then its routed rows: FP16 in
+       * batches, FP32 in decode batches. */
+      const uint64_t shared = cap * ds41_tp_split::kSharedRows + 4;
+      const uint64_t routed =
+          std::max(cap * DS41_N_EXPERT_USED * ds41_tp_split::kRoutedRows / 2,
+                   (uint64_t)DS41_V41_GEMV_MAX_TOKENS * DS41_N_EXPERT_USED *
+                       ds41_tp_split::kRoutedRows);
+      buffers.push_back(
+          {&a.tp_own,
+           std::max({cap * ds41_tp_split::kOutputARows, shared + routed,
+                     (uint64_t)kLogitRows * ds41_tp_split::kVocabRows})});
+    }
+    return buffers;
+  };
+  const auto padded = [](uint64_t n) {
+    return (n + 63) / 64 * 64;
+  };  // 256-byte offsets in the region
+  /* Floats of the separate buffers and of the shared region. */
+  const auto counts = [&](uint64_t cap, uint64_t rows, uint64_t* region) {
+    uint64_t own = 0, phase[kPhases] = {};
+    for (const Buf& b : float_buffers(cap, rows))
+      if (b.phase == kOwn)
+        own += b.n;
+      else
+        phase[b.phase] += padded(b.n);
+    *region = std::max({phase[kAttention], phase[kFfn], phase[kEngram]});
+    return own;
+  };
+  const auto float_count = [&](uint64_t cap, uint64_t rows) {
+    uint64_t region = 0;
+    const uint64_t own = counts(cap, rows, &region);
+    return own + region;
+  };
+  /* Size the batch from the memory left after the KV state: per token, the
+   * float activations, the candidate mask, top-k and route ids, and the
+   * host embedding rows. */
+  const uint32_t rows = score_rows(score_stride);
+  const uint64_t per_token =
+      (float_count(1, rows) - float_count(0, rows)) * sizeof(float) +
+      (block_stride + 31) / 32 * sizeof(uint32_t) +
+      DS41_N_INDEXER_TOP_K * sizeof(uint32_t) +
+      DS41_N_EXPERT_USED * sizeof(int32_t) +
+      (routed_plan_ints(1) - routed_plan_ints(0)) * sizeof(int32_t) +
+      kDim * sizeof(float);
+  const uint64_t fixed = float_count(0, rows) * sizeof(float) +
+                         rows * DS41_CANDIDATE_TOPK_BLOCKS * sizeof(uint32_t);
+  size_t free_bytes = 0, total_bytes = 0;
+  bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+  const uint64_t budget = free_bytes > kDeviceReserve + fixed
+                              ? free_bytes - kDeviceReserve - fixed
+                              : 0;
+  /* A TP2 rank's pass width must not depend on its free memory: both ranks
+   * run passes of the widest batch, and a rank short of memory fails. Its
+   * resident experts leave room for the rows one host only maps for long
+   * prompts (wide prefill); wider passes cut the per-pass work and the
+   * exchanges' fixed costs, and leave each row's results unchanged. */
+  a.capacity = engine->tp ? DS41_TP_PREFILL_BATCH
+                          : (uint32_t)std::clamp<uint64_t>(
+                                budget / per_token / 16 * 16, kMinCapacity,
+                                engine->prefill_batch / 16 * 16);
+  a.score_rows = std::min(rows, a.capacity);
+  const uint64_t cap = a.capacity;
+  /* An engine at its full default batch can run a long prompt in wider
+   * passes (DS41_WIDE_PREFILL_BATCH rows when streamed, kMaxBatch otherwise)
+   * once the expert cache has made room (ds41_decoder_map_wide). A buffer
+   * whose wide rows take at least a page more than its cap rows then lives in
+   * an address range sized for the wide rows: the pages of its first cap rows
+   * are held for good, the rest mapped only while a long prompt runs wide.
+   * Phase buffers share pages in both pools, as they share the region. The
+   * batch's smaller buffers are allocated wide; the score groups stay narrow.
+   */
+  const uint64_t wide_cap =
+      engine->expert_store ? DS41_WIDE_PREFILL_BATCH : kMaxBatch;
+  const bool wide = ok && !engine->tp &&
+                    cap == engine->prefill_batch / 16 * 16 && cap < wide_cap;
+  const uint64_t wcap = wide ? wide_cap : cap;
+  struct Plan {
+    void** p;
+    uint64_t narrow, wide;
+    Phase phase;
+    bool alias = false;
+  };
+  std::vector<Plan> plans;
+  {
+    const std::vector<Buf> nb = float_buffers(cap, a.score_rows),
+                           wb = float_buffers(wcap, a.score_rows);
+    for (size_t i = 0; i < nb.size(); i++)
+      plans.push_back({reinterpret_cast<void**>(nb[i].p),
+                       nb[i].n * sizeof(float), wb[i].n * sizeof(float),
+                       nb[i].phase});
+    const uint64_t mask = (block_stride + 31) / 32 * sizeof(uint32_t);
+    plans.push_back({reinterpret_cast<void**>(&a.candidates), cap * mask,
+                     wcap * mask, kOwn});
+    plans.push_back({reinterpret_cast<void**>(&a.topk),
+                     cap * DS41_N_INDEXER_TOP_K * sizeof(uint32_t),
+                     wcap * DS41_N_INDEXER_TOP_K * sizeof(uint32_t), kOwn});
+    plans.push_back({reinterpret_cast<void**>(&a.route_ids),
+                     cap * DS41_N_EXPERT_USED * sizeof(int32_t),
+                     wcap * DS41_N_EXPERT_USED * sizeof(int32_t), kOwn});
+    plans.push_back({reinterpret_cast<void**>(&a.routed_plan),
+                     routed_plan_ints(cap) * sizeof(int32_t),
+                     routed_plan_ints(wcap) * sizeof(int32_t), kOwn});
+  }
+  const auto pages = [](uint64_t bytes) {
+    return (bytes + kAliasPage - 1) / kAliasPage * kAliasPage;
+  };
+  for (Plan& b : plans)
+    if (wide && pages(b.wide) >= pages(b.narrow) + kAliasPage) {
+      b.alias = true;
+      b.narrow = pages(b.narrow);
+      b.wide = pages(b.wide);
+    }
+  const auto padded_bytes = [](uint64_t bytes) {
+    return (bytes + 255) / 256 * 256;
+  };
+  uint64_t phase_bytes[kPhases] = {}, va_bytes = 0, own_narrow = 0,
+           own_tail = 0;
+  for (const Plan& b : plans)
+    if (b.alias) {
+      va_bytes += b.wide;
+      if (b.phase == kOwn)
+        own_narrow += b.narrow, own_tail += b.wide - b.narrow;
+    } else if (b.phase != kOwn) {
+      phase_bytes[b.phase] += padded_bytes(b.wide);
+    }
+  const uint64_t region_bytes = std::max(
+      {phase_bytes[kAttention], phase_bytes[kFfn], phase_bytes[kEngram]});
+  uint8_t* region =
+      ok && region_bytes ? alloc<uint8_t>(sh->device, region_bytes) : nullptr;
+  ok = ok && (region || !region_bytes);
+  if (ok && va_bytes) {
+    ok = hipMemAddressReserve(reinterpret_cast<void**>(&sh->wide_va), va_bytes,
+                              kAliasPage, nullptr, 0) == hipSuccess;
+    if (ok)
+      sh->wide_va_bytes = va_bytes;
+  }
+  uint64_t va_off = 0, region_off[kPhases] = {}, own_n = 0, own_t = 0,
+           phase_n[kPhases] = {}, phase_t[kPhases] = {};
+  for (const Plan& b : plans) {
+    if (!ok)
+      break;
+    if (b.alias) {
+      char* p = sh->wide_va + va_off;
+      va_off += b.wide;
+      *b.p = p;
+      uint64_t* n_off = b.phase == kOwn ? &own_n : &phase_n[b.phase];
+      uint64_t* t_off = b.phase == kOwn ? &own_t : &phase_t[b.phase];
+      const uint64_t n_base = b.phase == kOwn ? 0 : own_narrow,
+                     t_base = b.phase == kOwn ? 0 : own_tail;
+      sh->narrow_pages.Add(p, n_base + *n_off, b.narrow);
+      sh->tail_pages.Add(p + b.narrow, t_base + *t_off, b.wide - b.narrow);
+      sh->wide_rows.emplace_back(p + b.narrow, b.wide - b.narrow);
+      *n_off += b.narrow;
+      *t_off += b.wide - b.narrow;
+    } else if (b.phase == kOwn) {
+      *b.p = alloc<uint8_t>(sh->device, b.wide);
+      ok = *b.p != nullptr;
+    } else {
+      *b.p = region + region_off[b.phase];
+      region_off[b.phase] += padded_bytes(b.wide);
+    }
+  }
+  /* Cleared, as alloc clears the other scratch. */
+  if (ok && va_bytes) {
+    ok = sh->narrow_pages.Map();
+    for (const Plan& b : plans)
+      if (ok && b.alias)
+        ok = hipMemset(*b.p, 0, b.narrow) == hipSuccess;
+  }
+  if (ok) {
+    a.block_select = alloc<uint32_t>(
+        sh->device, (uint64_t)a.score_rows * DS41_CANDIDATE_TOPK_BLOCKS);
+    a.expert_plan = alloc<int32_t>(
+        sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
+    a.expert_plan_split[0] = alloc<int32_t>(
+        sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
+    a.expert_plan_split[1] = alloc<int32_t>(
+        sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
+    ok = a.block_select && a.expert_plan && a.expert_plan_split[0] &&
+         a.expert_plan_split[1];
+  }
+  for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER && ok; slot++)
+    ok = hipHostMalloc(&a.engram_pinned[slot],
+                       cap * kEngramIn * sizeof(float)) == hipSuccess &&
+         hipHostMalloc(&sh->engram_ahead[slot],
+                       cap * kEngramIn * sizeof(float)) == hipSuccess;
+  ok = ok && hipHostMalloc(&a.embd_pinned,
+                           cap * (kDim + kHc) * sizeof(float)) == hipSuccess;
+  sh->narrow = a;
+  if (!ok)
+    return nullptr;
+  if (wide) {
+    sh->wide = a;
+    sh->wide.capacity = (uint32_t)wcap;
+    sh->wide.embd_pinned = nullptr;  // allocated while mapped
+    fprintf(stderr,
+            "ds41: batch scratch %u rows, %u for long prompts (%llu MiB while "
+            "they run)\n",
+            a.capacity, sh->wide.capacity,
+            (unsigned long long)(wide_extra_bytes(*sh) >> 20));
+  }
+  return sh;
+}
+
+/* The scratch of a live decoder with this engine and context, or a new one. */
+std::shared_ptr<SharedActivations> shared_activations(ds41_engine* engine,
+                                                      uint32_t context,
+                                                      uint64_t score_stride,
+                                                      uint64_t block_stride) {
+  const std::lock_guard<std::mutex> lock(g_shared_mutex);
+  std::erase_if(g_shared, [](const std::weak_ptr<SharedActivations>& w) {
+    return w.expired();
+  });
+  for (const auto& w : g_shared) {
+    auto sh = w.lock();
+    if (sh && sh->engine == engine && sh->context == context)
+      return sh;
+  }
+  auto sh = make_activations(engine, context, score_stride, block_stride);
+  if (sh)
+    g_shared.push_back(sh);
+  return sh;
+}
+
+}  // namespace
+
+ds41_decoder* ds41_decoder_create(ds41_engine* engine, uint32_t context) {
+  if (!engine || !engine->rocm_ready || context == 0)
+    return nullptr;
+  auto* d = new ds41_decoder();
+  d->engine = engine;
+  d->context = context;
+  d->score_stride = (uint64_t)context + 1;
+  d->block_stride = (uint64_t)context / DS41_CANDIDATE_BLOCK_SIZE + 2;
+  d->mask_words = (d->block_stride + 31) / 32;
+  bool ok = true;
+  uint64_t pool_backup_floats = 0;
+  for (uint32_t il = 0; il < DS41_N_LAYER && ok; il++) {
+    LayerState& s = d->layer[il];
+    s.window = alloc<float>(d->allocations, (uint64_t)DS41_N_SWA * kHeadDim);
+    ok = s.window != nullptr;
+    const uint32_t ratio = ds41_layer_compress_ratio(il);
+    if (ok && ds41_layer_is_kv_source(il)) {
+      const uint64_t rows = context / ratio + 1;
+      s.comp = alloc<uint8_t>(d->allocations, rows * kCompCodeBytes);
+      s.comp_scale = alloc<uint8_t>(d->allocations, rows * kCompScaleBytes);
+      s.index_k = alloc<uint8_t>(d->allocations, rows * kIndexCodeBytes);
+      s.index_scale = alloc<uint8_t>(d->allocations, rows * kIndexScaleBytes);
+      s.pool_kv = alloc<float>(d->allocations, (uint64_t)ratio * kHeadDim);
+      s.pool_score = alloc<float>(d->allocations, (uint64_t)ratio * kHeadDim);
+      ok = s.comp && s.comp_scale && s.index_k && s.index_scale && s.pool_kv &&
+           s.pool_score;
+      if (ratio > 1)
+        pool_backup_floats += 2 * (uint64_t)ratio * kHeadDim;
+    }
+  }
+  const uint64_t spec_floats =
+      (uint64_t)DS41_N_LAYER * DS41_DECODER_MAX_SPECULATIVE * kHeadDim;
+  d->spec_window = ok ? alloc<float>(d->allocations, spec_floats) : nullptr;
+  d->spec_pool = ok ? alloc<float>(d->allocations, 2 * spec_floats) : nullptr;
+  d->lora_scratch =
+      ok ? alloc<float>(d->allocations,
+                        (uint64_t)kLoraRows * gufo::hip::kLowRankMaxRank)
+         : nullptr;
+  d->lora_status = ok ? alloc<uint32_t>(d->allocations, kLogitRows) : nullptr;
+  d->lora_pool_backup = ok && pool_backup_floats > 0
+                            ? alloc<float>(d->allocations, pool_backup_floats)
+                            : nullptr;
+  ok = ok && d->spec_window && d->spec_pool && d->lora_scratch &&
+       d->lora_status && (pool_backup_floats == 0 || d->lora_pool_backup);
+  const std::vector<float> plain = rope_inv_freq(DS41_ROPE_FREQ_BASE, 0);
+  const std::vector<float> compress =
+      rope_inv_freq(DS41_COMPRESS_ROPE_FREQ_BASE, DS41_ROPE_ORIG_CTX);
+  d->freq_plain = alloc<float>(d->allocations, plain.size());
+  d->freq_compress = alloc<float>(d->allocations, compress.size());
+  ok = ok && d->freq_plain && d->freq_compress &&
+       hipMemcpy(d->freq_plain, plain.data(), plain.size() * 4,
+                 hipMemcpyHostToDevice) == hipSuccess &&
+       hipMemcpy(d->freq_compress, compress.data(), compress.size() * 4,
+                 hipMemcpyHostToDevice) == hipSuccess;
+
+  if (ok) {
+    d->shared =
+        shared_activations(engine, context, d->score_stride, d->block_stride);
+    ok = d->shared != nullptr;
+  }
+  if (!ok) {
+    fprintf(stderr, "ds41: decoder allocation failed\n");
+    ds41_decoder_destroy(d);
+    return nullptr;
+  }
+  static_cast<Activations&>(*d) = d->shared->views;
+  d->views_gen = d->shared->gen;
+  if (engine->expert_store) {
+    const uint64_t rows =
+        std::max(d->shared->narrow.capacity, d->shared->wide.capacity);
+    d->pred_ids = alloc<int32_t>(d->allocations, rows * DS41_N_EXPERT_USED);
+    d->pred_w = alloc<float>(d->allocations, rows * DS41_N_EXPERT_USED);
+    ok = d->pred_ids && d->pred_w &&
+         hipHostMalloc(&d->pred_pinned, (size_t)DS41_N_LAYER * rows *
+                                            DS41_N_EXPERT_USED *
+                                            sizeof(int32_t)) == hipSuccess;
+    for (uint32_t l = 0; ok && l < DS41_N_LAYER; ++l)
+      ok = hipEventCreateWithFlags(&d->pred_events[l], hipEventDisableTiming) ==
+           hipSuccess;
+    // Without its buffers the decoder runs without route prediction.
+    d->pred_ok = ok;
+    if (hipEventCreateWithFlags(&d->routes_ready, hipEventDisableTiming) !=
+        hipSuccess)
+      d->routes_ready = nullptr;
+    if (ok && ds41_expert_store_tracing(engine->expert_store)) {
+      const uint64_t span = (uint64_t)kTraceLeads * kTraceRows * kTraceK;
+      d->trace_ids = alloc<int32_t>(d->allocations, span);
+      d->trace_w = alloc<float>(d->allocations, span);
+      d->tracing =
+          d->trace_ids && d->trace_w &&
+          hipHostMalloc(&d->trace_pinned, (size_t)DS41_N_LAYER * span *
+                                              sizeof(int32_t)) == hipSuccess;
+    }
+  }
+  if (hipEventCreateWithFlags(&d->mix_start, hipEventDisableTiming) !=
+          hipSuccess ||
+      hipEventCreateWithFlags(&d->mix_done, hipEventDisableTiming) !=
+          hipSuccess ||
+      hipStreamCreateWithFlags(&d->mix_stream, hipStreamNonBlocking) !=
+          hipSuccess)
+    d->mix_stream = nullptr;
+  if (hipEventCreateWithFlags(&d->router_start, hipEventDisableTiming) !=
+          hipSuccess ||
+      hipStreamCreateWithFlags(&d->router_stream, hipStreamNonBlocking) !=
+          hipSuccess)
+    d->router_stream = nullptr;
+  d->host_h.resize((uint64_t)kHc * kDim);
+  d->host_ids.resize(DS41_N_EXPERT_USED);
+  return d;
+}
+
+void ds41_decoder_destroy(ds41_decoder* d) {
+  if (!d)
+    return;
+  if (d->shared && d->shared->ahead.owner == d)
+    join_engram_ahead(*d->shared);
+  if (d->pred_pinned && d->engine && d->engine->expert_store)
+    ds41_expert_store_predict_flush(d->engine->expert_store);
+  for (hipEvent_t event : d->pred_events)
+    if (event)
+      (void)hipEventDestroy(event);
+  if (d->routes_ready)
+    (void)hipEventDestroy(d->routes_ready);
+  if (d->mix_stream) {
+    (void)hipStreamSynchronize(d->mix_stream);
+    (void)hipStreamDestroy(d->mix_stream);
+  }
+  if (d->router_stream) {
+    (void)hipStreamSynchronize(d->router_stream);
+    (void)hipStreamDestroy(d->router_stream);
+  }
+  for (hipEvent_t event : {d->mix_start, d->mix_done, d->router_start})
+    if (event)
+      (void)hipEventDestroy(event);
+  if (d->pred_pinned)
+    (void)hipHostFree(d->pred_pinned);
+  if (d->trace_pinned)
+    (void)hipHostFree(d->trace_pinned);
+  d->lora.reset();  // waits for the plans' last launches
+  d->lora_retired.reset();
+  for (void* p : d->allocations)
+    (void)hipFree(p);
+  delete d;
+}
+
+uint32_t ds41_decoder_batch_capacity(const ds41_decoder* d) {
+  return d && d->shared ? d->shared->views.capacity : 0;
+}
+
+uint64_t ds41_decoder_wide_bytes(const ds41_decoder* d, uint64_t rows) {
+  return d && d->shared ? wide_extra_bytes(*d->shared, rows) : 0;
+}
+
+bool ds41_decoder_streamed(const ds41_decoder* d) {
+  return d && d->engine && d->engine->expert_store;
+}
+
+uint32_t ds41_decoder_prefill_width(const ds41_decoder* d, uint64_t remaining) {
+  if (!d)
+    return 0;
+  /* A streamed prompt needing more than one default pass goes wide: each
+   * pass it saves skips a read of the uncached experts its rows route to. */
+  const uint64_t threshold = d->engine && !d->engine->expert_store
+                                 ? kMaxBatch
+                                 : (uint64_t)d->shared->narrow.capacity + 1;
+  return ds41_decoder_wide_bytes(d, 0) && remaining >= threshold
+             ? d->shared->wide.capacity
+             : ds41_decoder_batch_capacity(d);
+}
+
+namespace {
+void release_wide(SharedActivations& sh) {
+  if (!sh.wide_mapped)
+    return;
+  /* Nothing may still read the wide rows when they are unmapped. */
+  join_engram_ahead(sh);
+  (void)hipDeviceSynchronize();
+  sh.views = sh.narrow;
+  sh.gen++;
+  for (auto& set : sh.engram_wide)
+    for (float*& p : set) {
+      if (p)
+        (void)hipHostFree(p);
+      p = nullptr;
+    }
+  if (sh.wide.embd_pinned)
+    (void)hipHostFree(sh.wide.embd_pinned);
+  sh.wide.embd_pinned = nullptr;
+  sh.tail_pages.Unmap();
+  sh.wide_mapped = false;
+}
+
+/* Refreshes a decoder's copy of the shared views after a switch. */
+void sync_views(ds41_decoder* d) {
+  if (d->views_gen == d->shared->gen)
+    return;
+  static_cast<Activations&>(*d) = d->shared->views;
+  d->views_gen = d->shared->gen;
+}
+}  // namespace
+
+int ds41_decoder_map_wide(ds41_decoder* d, uint64_t rows) {
+  if (!d || !d->shared || !d->shared->wide_va)
+    return 1;
+  SharedActivations& sh = *d->shared;
+  if (sh.wide_mapped)
+    return 0;
+  /* A pending lookahead read writes the Engram host rows. */
+  join_engram_ahead(sh);
+  sh.wide_mapped = true;
+  const uint32_t mapped = wide_map_rows(sh, rows);
+  const double fraction = wide_fraction(sh, mapped);
+  const uint64_t extra = mapped - sh.narrow.capacity;
+  bool ok = sh.tail_pages.Map(fraction);
+  for (auto& set : sh.engram_wide)
+    for (float*& p : set)
+      ok = ok &&
+           hipHostMalloc(&p, extra * kEngramIn * sizeof(float)) == hipSuccess;
+  ok = ok && hipHostMalloc(&sh.wide.embd_pinned,
+                           mapped * (kDim + kHc) * sizeof(float)) == hipSuccess;
+  for (const auto& [p, bytes] : sh.wide_rows)
+    ok =
+        ok && hipMemset(p, 0, AliasPool::Prefix(bytes, fraction)) == hipSuccess;
+  ok = hipDeviceSynchronize() == hipSuccess && ok;
+  if (!ok) {
+    (void)hipGetLastError();
+    fprintf(stderr, "ds41: wide batch rows not mapped\n");
+    release_wide(sh);
+    return 1;
+  }
+  sh.views = sh.wide;
+  sh.views.capacity = mapped;
+  sh.gen++;
+  sync_views(d);
+  return 0;
+}
+
+void ds41_decoder_release_wide(ds41_decoder* d) {
+  if (d && d->shared)
+    release_wide(*d->shared);
+}
+
+void ds41_engine_release_wide(ds41_engine* engine) {
+  const std::lock_guard<std::mutex> lock(g_shared_mutex);
+  for (const auto& w : g_shared)
+    if (auto sh = w.lock(); sh && sh->engine == engine)
+      release_wide(*sh);
+}
+
+uint32_t ds41_decoder_pos(const ds41_decoder* d) {
+  return d ? d->pos : 0;
+}
+
+namespace {
+
+/* Every device range that carries state across steps, with its live bytes. */
+template<typename Fn>
+bool for_each_state(const ds41_decoder* d, uint32_t pos, Fn&& fn) {
+  for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
+    const LayerState& s = d->layer[il];
+    const uint32_t ratio = ds41_layer_compress_ratio(il);
+    if (!fn(s.window, (uint64_t)DS41_N_SWA * kHeadDim * sizeof(float)))
+      return false;
+    if (!s.comp)
+      continue;
+    const uint64_t rows = pos / ratio;
+    if (!fn(s.comp, rows * kCompCodeBytes) ||
+        !fn(s.comp_scale, rows * kCompScaleBytes) ||
+        !fn(s.index_k, rows * kIndexCodeBytes) ||
+        !fn(s.index_scale, rows * kIndexScaleBytes) ||
+        !fn(s.pool_kv, (uint64_t)ratio * kHeadDim * sizeof(float)) ||
+        !fn(s.pool_score, (uint64_t)ratio * kHeadDim * sizeof(float)))
+      return false;
+  }
+  return true;
+}
+
+constexpr uint64_t kStateMagic =
+    0x3376615453313453ull;  // "S4STav3": FP4 compressed rows
+
+}  // namespace
+
+uint64_t ds41_decoder_state_bytes(const ds41_decoder* d) {
+  if (!d)
+    return 0;
+  uint64_t bytes =
+      4 * sizeof(uint64_t) + d->engram_history.size() * sizeof(int64_t);
+  (void)for_each_state(d, d->pos, [&](void*, uint64_t n) {
+    bytes += n;
+    return true;
+  });
+  return bytes;
+}
+
+int ds41_decoder_save(const ds41_decoder* d, std::vector<uint8_t>* out) {
+  if (!d || !out || d->spec_n)
+    return 1;
+  const uint64_t header[4] = {kStateMagic, d->pos,
+                              (uint64_t)(int64_t)d->comp_layer,
+                              (uint64_t)d->engram_history.size()};
+  out->insert(out->end(), (const uint8_t*)header, (const uint8_t*)(header + 4));
+  out->insert(
+      out->end(), (const uint8_t*)d->engram_history.data(),
+      (const uint8_t*)(d->engram_history.data() + d->engram_history.size()));
+  return for_each_state(d, d->pos,
+                        [&](void* p, uint64_t bytes) {
+                          const size_t at = out->size();
+                          out->resize(at + bytes);
+                          return hipMemcpy(out->data() + at, p, bytes,
+                                           hipMemcpyDeviceToHost) == hipSuccess;
+                        })
+             ? 0
+             : 1;
+}
+
+int ds41_decoder_load(ds41_decoder* d, const uint8_t* data, uint64_t size,
+                      uint64_t* consumed) {
+  if (!d || !data || size < 32)
+    return 1;
+  uint64_t header[4];
+  memcpy(header, data, sizeof(header));
+  if (header[0] != kStateMagic || header[1] > d->context ||
+      header[3] != header[1])
+    return 1;
+  uint64_t at = sizeof(header);
+  if (size - at < header[3] * sizeof(int64_t))
+    return 1;
+  std::vector<int64_t> history(header[3]);
+  memcpy(history.data(), data + at, header[3] * sizeof(int64_t));
+  at += header[3] * sizeof(int64_t);
+  const bool ok =
+      for_each_state(d, (uint32_t)header[1], [&](void* p, uint64_t bytes) {
+        if (size - at < bytes)
+          return false;
+        const bool copied =
+            hipMemcpy(p, data + at, bytes, hipMemcpyHostToDevice) == hipSuccess;
+        at += bytes;
+        return copied;
+      });
+  if (!ok)
+    return 1;
+  d->pos = (uint32_t)header[1];
+  d->spec_n = 0;
+  d->feature_rows = 0;
+  d->comp_layer = (int)(int64_t)header[2];
+  d->engram_history = std::move(history);
+  if (consumed)
+    *consumed = at;
+  return 0;
+}
+
+uint32_t ds41_layer_state_ratio(uint32_t layer) {
+  return layer < DS41_N_LAYER && ds41_layer_is_kv_source(layer)
+             ? ds41_layer_compress_ratio(layer)
+             : 0;
+}
+
+void* ds41_decoder_state_part(ds41_decoder* d, uint32_t layer, int part,
+                              uint64_t* bytes) {
+  if (!d || layer >= DS41_N_LAYER || !bytes)
+    return nullptr;
+  LayerState& s = d->layer[layer];
+  const uint64_t frontier =
+      (uint64_t)ds41_layer_state_ratio(layer) * kHeadDim * sizeof(float);
+  switch (part) {
+    case DS41_STATE_WINDOW:
+      *bytes = (uint64_t)DS41_N_SWA * kHeadDim * sizeof(float);
+      return s.window;
+    case DS41_STATE_COMP:
+      *bytes = kCompCodeBytes;
+      return s.comp;
+    case DS41_STATE_COMP_SCALE:
+      *bytes = kCompScaleBytes;
+      return s.comp_scale;
+    case DS41_STATE_INDEX_K:
+      *bytes = kIndexCodeBytes;
+      return s.index_k;
+    case DS41_STATE_INDEX_SCALE:
+      *bytes = kIndexScaleBytes;
+      return s.index_scale;
+    case DS41_STATE_POOL_KV:
+      *bytes = frontier;
+      return s.pool_kv;
+    case DS41_STATE_POOL_SCORE:
+      *bytes = frontier;
+      return s.pool_score;
+    default:
+      return nullptr;
+  }
+}
+
+int ds41_decoder_adopt(ds41_decoder* d, const int* tokens, uint32_t n) {
+  if (!d || n > d->context || (n && !tokens))
+    return 1;
+  const int32_t* token_map = d->engine->weights->engram_token_map;
+  d->engram_history.resize(n);
+  for (uint32_t i = 0; i < n; i++) {
+    if (tokens[i] < 0 || tokens[i] >= DS41_N_VOCAB)
+      return 1;
+    d->engram_history[i] =
+        is_image(d, tokens[i]) ? kEngramDead : token_map[tokens[i]];
+  }
+  d->spec_n = 0;
+  /* Every evaluation leaves the last KV source layer here. */
+  d->comp_layer = -1;
+  for (uint32_t il = 0; n && il < DS41_N_LAYER; il++)
+    if (ds41_layer_is_kv_source(il))
+      d->comp_layer = (int)il;
+  d->pos = n;
+  d->feature_rows = 0;
+  return 0;
+}
+
+int ds41_decoder_set_lookahead(ds41_decoder* d, const int* tokens, uint32_t n) {
+  if (!d || (n && !tokens))
+    return 1;
+  d->lookahead.assign(tokens, tokens + n);
+  return 0;
+}
+
+int ds41_decoder_reset(ds41_decoder* d) {
+  if (!d)
+    return 1;
+  for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
+    const LayerState& s = d->layer[il];
+    const uint32_t ratio = ds41_layer_compress_ratio(il);
+    const size_t pool = (size_t)ratio * kHeadDim * sizeof(float);
+    if (hipMemsetAsync(s.window, 0,
+                       (size_t)DS41_N_SWA * kHeadDim * sizeof(float),
+                       nullptr) != hipSuccess)
+      return 1;
+    if (s.pool_kv &&
+        (hipMemsetAsync(s.pool_kv, 0, pool, nullptr) != hipSuccess ||
+         hipMemsetAsync(s.pool_score, 0, pool, nullptr) != hipSuccess))
+      return 1;
+  }
+  if (hipStreamSynchronize(nullptr) != hipSuccess)
+    return 1;
+  d->pos = 0;
+  d->spec_n = 0;
+  d->feature_rows = 0;
+  d->comp_layer = -1;
+  d->lora_nonfinite = false;
+  d->engram_history.clear();
+  return 0;
+}
+
+namespace {
+
+static_assert(DS41_FIRST_DECODER_LAYER == DS41_CANDIDATE_SOURCE_LAYER &&
+                  DS41_KV_SOURCE_LAYERS[DS41_N_KV_SOURCE - 1] ==
+                      DS41_FIRST_DECODER_LAYER,
+              "bounded replay compresses the first decoder layer's rows");
+static_assert(DS41_ENGRAM_LAYERS[DS41_N_ENGRAM_LAYER - 1] <
+                      DS41_FIRST_DECODER_LAYER &&
+                  DS41_DSPARK_TARGET_LAYER[0] >= DS41_FIRST_DECODER_LAYER,
+              "Engram runs every row, DSpark features the replayed ones");
+
+/* The first `skip` rows reach the first decoder layer but no decoder layer
+ * runs them: that layer only compresses them (global KV and index keys).
+ * The remaining rows move to the front of the batch. */
+bool replay_boundary(ds41_decoder* d, uint32_t il, int prev, uint32_t skip,
+                     uint32_t n) {
+  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  const uint64_t hd = (uint64_t)kHc * kDim;
+  const uint32_t kept = n - skip;
+  /* The attention input as block() derives it for this many rows. */
+  const bool collapsed =
+      skip >= kStatePassTokens
+          ? ds41_v41_hc_state_pass(nullptr, nullptr, 0, nullptr, nullptr, d->h,
+                                   nullptr, d->pre[prev], f32(d, l->attn_norm),
+                                   d->xn, f32(d, l->hc_attn_fn), d->mixes, kHc,
+                                   kDim, DS41_RMS_EPS, skip) == 0
+          : ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm),
+                                      d->xn, kHc, kDim, DS41_RMS_EPS,
+                                      skip) == 0;
+  if (!collapsed || !linear(d, l->attn_compressor_kv, d->xn, d->ckv, skip) ||
+      ds41_v41_rms_norm(d->ckv, f32(d, l->attn_compressor_norm), d->latent,
+                        skip, kHeadDim, DS41_RMS_EPS) ||
+      !store_compressed(d, il, d->pos, skip, 1))
+    return false;
+  /* h2 and the other pre-mix are free between blocks. */
+  if (!copy_dev(d->h2, d->h + skip * hd, kept * hd) ||
+      !copy_dev(d->h, d->h2, kept * hd) ||
+      !copy_dev(d->pre[prev ^ 1], d->pre[prev] + (uint64_t)skip * kHc,
+                (uint64_t)kept * kHc) ||
+      !copy_dev(d->pre[prev], d->pre[prev ^ 1], (uint64_t)kept * kHc))
+    return false;
+  d->pos += skip;
+  return true;
+}
+
+/* Evaluates n tokens; the decoder layers run the positions from keep_from
+ * on (bounded replay; 0 runs every row), whose windows start there. */
+int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
+              uint32_t keep_from, float* logits, uint32_t logit_rows,
+              ds41_decoder_layer_fn layer_fn, void* ctx) {
+  if (!d)
+    return 1;
+  d->lora_nonfinite = false;
+  if (!tokens || n == 0 || n > ds41_decoder_batch_capacity(d) ||
+      logit_rows > n || (logit_rows > kLogitRows && !logits) ||
+      d->pos + n > d->context || d->spec_n)
+    return 1;
+  sync_views(d);
+  d->resident_logits = 0;
+  const uint32_t pos0 = d->pos;
+  const uint32_t skip = std::clamp(keep_from, pos0, pos0 + n) - pos0;
+  const uint32_t kept = n - skip;
+  if (logit_rows > kept)
+    return 1;
+  for (uint32_t t = 0; t < n; t++)
+    if (tokens[t] < 0 || tokens[t] >= (int)DS41_N_VOCAB)
+      return 1;
+  const auto lora_use = lora_submission(d);
+  const ds41_weights* w = d->engine->weights;
+  const uint64_t hd = (uint64_t)kHc * kDim;
+  const size_t history = d->engram_history.size();
+
+  d->image_runs.clear();
+  for (uint32_t t = 0; t < n; t++) {
+    if (is_image(d, tokens[t])) {
+      if (!d->image_runs.empty() && d->image_runs.back().second == pos0 + t)
+        d->image_runs.back().second++;
+      else
+        d->image_runs.emplace_back(pos0 + t, pos0 + t + 1);
+    }
+  }
+
+  /* A lookahead read made during the previous batch serves this one when it
+   * covered at least these tokens after the same history; any other pending
+   * lookahead read finishes ahead of this batch in the FIFO pool. */
+  SharedActivations& sh = *d->shared;
+  EngramAhead& ahead = sh.ahead;
+  const bool from_ahead =
+      ahead.tickets[0] != 0 && ahead.owner == d && ahead.pos == pos0 &&
+      ahead.history == history &&
+      engram_tail_matches(ahead.tail, d->engram_history, history) &&
+      ahead.tokens.size() >= n &&
+      std::equal(tokens, tokens + n, ahead.tokens.begin()) &&
+      d->image_runs.empty();
+
+  /* Engram rows, [layer][token][column]; image positions read none. On a
+   * lookahead hit we only advance the n-gram history without re-hashing. */
+  std::vector<int64_t> engram_rows;
+  if (from_ahead) {
+    const int32_t* token_map = w->engram_token_map;
+    d->engram_history.reserve(history + n);
+    for (uint32_t t = 0; t < n; t++)
+      d->engram_history.push_back(token_map[tokens[t]]);
+  } else {
+    engram_rows.resize((uint64_t)DS41_N_ENGRAM_LAYER * n * DS41_ENGRAM_COLS);
+    for (uint32_t t = 0; t < n; t++) {
+      int64_t rows[DS41_N_ENGRAM_LAYER][DS41_ENGRAM_COLS];
+      engram_hash(d, tokens[t], rows);
+      if (is_image(d, tokens[t]))
+        std::fill_n(&rows[0][0], DS41_N_ENGRAM_LAYER * DS41_ENGRAM_COLS,
+                    int64_t{-1});
+      for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++)
+        memcpy(&engram_rows[((uint64_t)layer * n + t) * DS41_ENGRAM_COLS],
+               rows[layer], sizeof(rows[layer]));
+    }
+  }
+  const int set = from_ahead ? ahead.set : 0;
+  uint64_t pending_tickets[DS41_N_ENGRAM_LAYER] = {};
+  for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++) {
+    pending_tickets[slot] = ahead.tickets[slot];
+    ahead.tickets[slot] = 0;
+  }
+  const std::vector<int64_t> pending_rows = std::move(ahead.rows);
+  ahead.owner = nullptr;
+  HostRows engram_src[DS41_N_ENGRAM_LAYER];
+  for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++)
+    engram_src[slot] = engram_host_rows(sh, set, slot);
+
+  /* Every Engram layer's rows are read in layer order on the persistent pool
+   * while the GPU runs the layers before it. The guard waits before local
+   * engram_rows / pending_rows go out of scope. */
+  uint64_t engram_tickets[DS41_N_ENGRAM_LAYER] = {};
+  for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++)
+    engram_tickets[slot] =
+        from_ahead ? pending_tickets[slot]
+                   : sh.engram_pool.Submit(
+                         d->engine,
+                         &engram_rows[(uint64_t)slot * n * DS41_ENGRAM_COLS], n,
+                         engram_src[slot]);
+  struct EngramGuard {
+    EngramPool* pool;
+    uint64_t ticket;
+    ~EngramGuard() {
+      if (ticket)
+        (void)pool->Wait(ticket);
+    }
+  } engram_guard{&sh.engram_pool, engram_tickets[DS41_N_ENGRAM_LAYER - 1]};
+  /* The next prompt batch's rows are queued right behind this batch's in the
+   * FIFO pool into the other buffer set. */
+  if (!d->lookahead.empty() && d->images.empty() &&
+      d->lookahead.size() <= ds41_decoder_batch_capacity(d)) {
+    const uint32_t m = (uint32_t)d->lookahead.size();
+    const size_t tail_keep =
+        std::min<size_t>(d->engram_history.size(), DS41_ENGRAM_MAX_NGRAM - 1);
+    std::vector<int64_t> hist;
+    hist.reserve(tail_keep + m);
+    hist.insert(hist.end(), d->engram_history.end() - (std::ptrdiff_t)tail_keep,
+                d->engram_history.end());
+    ahead.rows.assign((uint64_t)DS41_N_ENGRAM_LAYER * m * DS41_ENGRAM_COLS, 0);
+    for (uint32_t t = 0; t < m; t++) {
+      int64_t rows[DS41_N_ENGRAM_LAYER][DS41_ENGRAM_COLS];
+      engram_hash_on(d, hist, d->lookahead[t], rows);
+      for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++)
+        memcpy(&ahead.rows[((uint64_t)layer * m + t) * DS41_ENGRAM_COLS],
+               rows[layer], sizeof(rows[layer]));
+    }
+    ahead.owner = d;
+    ahead.pos = pos0 + n;
+    ahead.history = d->engram_history.size();
+    engram_tail(d->engram_history, ahead.history, ahead.tail);
+    ahead.tokens = d->lookahead;
+    ahead.set = set ^ 1;
+    for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++)
+      ahead.tickets[slot] = sh.engram_pool.Submit(
+          d->engine, ahead.rows.data() + (uint64_t)slot * m * DS41_ENGRAM_COLS,
+          m, engram_host_rows(sh, ahead.set, slot));
+  }
+
+  /* Embedding, replicated over the hc residual streams; layer 0 pre-mix is
+   * one-hot. */
+  const ds41_tensor* embd = w->token_embd;
+  const uint64_t row_bytes = embd->bytes / DS41_N_VOCAB;
+  float* embd_rows = d->embd_pinned;
+  /* Long batches dequantize their rows on a few threads. */
+  auto dequant_rows = [&](uint32_t begin, uint32_t end) {
+    bool rows_ok = true;
+    for (uint32_t t = begin; t < end && rows_ok; t++)
+      rows_ok = dequant_row(embd->type,
+                            host(d, embd) + (uint64_t)tokens[t] * row_bytes,
+                            embd_rows + t * kDim, kDim);
+    return rows_ok;
+  };
+  constexpr uint32_t kDequantThreads = 4, kDequantMinRows = 256;
+  const uint32_t parts = n >= kDequantMinRows ? kDequantThreads : 1,
+                 step = (n + parts - 1) / parts;
+  std::future<bool> dequant_parts[kDequantThreads - 1];
+  for (uint32_t i = 1; i < parts; i++)
+    dequant_parts[i - 1] =
+        std::async(std::launch::async, dequant_rows, std::min(n, i * step),
+                   std::min(n, (i + 1) * step));
+  bool ok = dequant_rows(0, std::min(n, step));
+  for (uint32_t i = 1; i < parts; i++)
+    ok = dequant_parts[i - 1].get() && ok;
+  /* One upload into xn (free until the first block), then one kernel to
+   * replicate across the hc streams and initialize the one-hot pre-mix. */
+  ok =
+      ok && hipMemcpyAsync(d->xn, embd_rows, (uint64_t)n * kDim * sizeof(float),
+                           hipMemcpyHostToDevice, 0) == hipSuccess;
+  /* Image rows replace their placeholder embeddings (merge_image_embeddings).
+   */
+  for (const ds41_image_span& image : d->images) {
+    const uint32_t first = std::max(image.pos, pos0),
+                   end = std::min(image.pos + image.rows, pos0 + n);
+    if (first < end && ok)
+      ok = hipMemcpyAsync(d->xn + (uint64_t)(first - pos0) * kDim,
+                          image.data + (uint64_t)(first - image.pos) * kDim,
+                          (uint64_t)(end - first) * kDim * sizeof(float),
+                          hipMemcpyDeviceToDevice, 0) == hipSuccess;
+  }
+  ok = ok && ds41_v41_init_hc(d->xn, d->h, d->pre[0], kHc, kDim, n) == 0;
+  d->pass_end = kept ? DS41_N_LAYER : DS41_FIRST_DECODER_LAYER;
+  d->trace_tail = skip && kept <= kTraceRows ? kept : 0;
+  ok = ok && predict_first_layer(d, n);
+
+  const int prev = 0;
+  const uint32_t feature_rows = std::min(kept, DS41_DSPARK_FEATURE_ROWS);
+  d->feature_rows = 0;
+  d->window_floor = keep_from;
+  /* layer_fn reads the last row's routes. */
+  d->last_ffn_rows = layer_fn ? std::max(logit_rows, 1u) : logit_rows;
+  uint32_t rows = n;   // rows of the current layer
+  bool mixed = false;  // the previous block made this layer's attention mixes
+  for (uint32_t il = 0; il < DS41_N_LAYER && ok; il++) {
+    if (il == DS41_FIRST_DECODER_LAYER && skip) {
+      ok = replay_boundary(d, il, prev, skip, n);
+      rows = kept;
+      if (!ok || !kept)
+        break;
+    }
+    const int slot = ds41_layer_engram_slot(il);
+    if (slot >= 0)
+      ok = sh.engram_pool.Wait(engram_tickets[slot]) &&
+           engram(d, il, engram_src[slot], n);
+    if (d->features) {
+      for (uint32_t f = 0; f < DS41_DSPARK_TARGET_LAYERS && ok; f++)
+        if (il == DS41_DSPARK_TARGET_LAYER[f])
+          ok = ds41_v41_hc_mean(d->h + (uint64_t)(rows - feature_rows) * hd,
+                                d->features + (uint64_t)f * kDim,
+                                (uint64_t)DS41_DSPARK_TARGET_LAYERS * kDim, kHc,
+                                kDim, feature_rows) == 0;
+    }
+    /* block() leaves this layer's FFN pre-mix in pre[prev]. */
+    ok = ok && block(d, il, prev, prev ^ 1, rows, nullptr, &mixed,
+                     next_layer(d, il, skip != 0));
+    if (ok && layer_fn) {
+      ok = hipMemcpy(d->host_h.data(), d->h + (rows - 1) * hd,
+                     hd * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+           hipMemcpy(d->host_ids.data(),
+                     d->route_ids + (uint64_t)(rows - 1) * DS41_N_EXPERT_USED,
+                     d->host_ids.size() * sizeof(int32_t),
+                     hipMemcpyDeviceToHost) == hipSuccess;
+      if (ok)
+        layer_fn(ctx, il, d->host_h.data(), d->host_ids.data());
+    }
+  }
+  d->window_floor = 0;
+  d->pass_end = DS41_N_LAYER;
+  d->trace_tail = 0;
+  d->last_ffn_rows = UINT32_MAX;
+
+  /* Final mix and norm for the requested rows, then the vocabulary projection
+   * in passes. */
+  const uint32_t first = rows - logit_rows;
+  if (ok && logit_rows) {
+    ok = ds41_v41_hc_collapse_norm(d->h + first * hd,
+                                   d->pre[prev] + (uint64_t)first * kHc,
+                                   f32(d, w->output_norm), d->xn, kHc, kDim,
+                                   DS41_RMS_EPS, logit_rows) == 0;
+    for (uint32_t r = 0; r < logit_rows && ok; r += kLogitRows) {
+      const uint32_t rows = std::min(kLogitRows, logit_rows - r);
+      /* A TP2 rank projects its vocabulary rows and gathers the rest. */
+      float* own = d->engine->tp ? static_cast<float*>(tp_own(d)) : d->logits;
+      ok = linear(d, w->output, d->xn + (uint64_t)r * kDim, own, rows) &&
+           (!d->engine->tp ||
+            tp_gather(d, own, d->logits, rows, DS41_N_VOCAB,
+                      ds41_tp_split::kVocabRows, sizeof(float)));
+      if (ok && d->argmax_out) {
+        ok = ds41_v41_argmax_rows(d->logits, DS41_N_VOCAB, rows,
+                                  d->row_argmax + r) == 0 &&
+             lora_queue_check(d, rows,
+                              reinterpret_cast<uint32_t*>(d->row_argmax + r));
+      } else if (ok) {
+        ok = lora_queue_check(d, rows, nullptr);
+      }
+      ok = ok &&
+           (!logits || hipMemcpy(logits + (uint64_t)r * DS41_N_VOCAB, d->logits,
+                                 (uint64_t)rows * DS41_N_VOCAB * sizeof(float),
+                                 hipMemcpyDeviceToHost) == hipSuccess);
+      if (ok && !d->argmax_out)
+        ok = lora_read_status(d, rows);
+    }
+    if (ok && d->argmax_out) {
+      ok = hipMemcpy(d->argmax_out, d->row_argmax, logit_rows * sizeof(int32_t),
+                     hipMemcpyDeviceToHost) == hipSuccess;
+      if (ok && d->lora &&
+          std::any_of(d->argmax_out, d->argmax_out + logit_rows,
+                      [](int32_t id) { return id < 0; })) {
+        d->lora_nonfinite = true;
+        ok = false;
+      }
+    }
+  }
+  ok = ok && ((logit_rows && (logits || d->argmax_out || d->lora)) ||
+              hipDeviceSynchronize() == hipSuccess);
+  /* A TP2 rank's queued exchanges have all run once the stream drained. */
+  if (ds41_tp* tp = d->engine->tp) {
+    if (!ok)
+      (void)hipDeviceSynchronize();
+    const bool queued = tp->communicator->CheckQueued(&tp->error);
+    if ((!ok || !queued) && !tp->error.empty())
+      fprintf(stderr, "ds41: TP exchange failed: %s\n", tp->error.c_str());
+    ok = ok && queued;
+    tp->error.clear();
+  }
+  if (!ok) {
+    /* The device state is partial; callers reset or reload before reuse. */
+    d->engram_history.resize(history);
+    d->pos = pos0;
+    return 1;
+  }
+  d->resident_logits = logit_rows <= kLogitRows ? logit_rows : 0;
+  d->logits_row0 = 0;
+  d->logits_gen = ++d->shared->logits_gen;
+  if (d->features) {
+    d->feature_pos0 = pos0 + n - feature_rows;
+    d->feature_rows = feature_rows;
+  }
+  d->pos = pos0 + n;
+  return 0;
+}
+
+}  // namespace
+
+void ds41_decoder_set_images(ds41_decoder* d, const ds41_image_span* images,
+                             size_t n_images) {
+  if (d)
+    d->images.assign(images, images + (images ? n_images : 0));
+}
+
+int ds41_decoder_eval(ds41_decoder* d, const int* tokens, uint32_t n,
+                      float* logits, uint32_t logit_rows,
+                      ds41_decoder_layer_fn layer_fn, void* ctx) {
+  return eval_rows(d, tokens, n, 0, logits, logit_rows, layer_fn, ctx);
+}
+
+int ds41_decoder_eval_prompt(ds41_decoder* d, const int* tokens, uint32_t n,
+                             uint32_t prompt_end, float* logits,
+                             uint32_t logit_rows) {
+  if (!d || prompt_end < d->pos + n)
+    return 1;
+  const uint32_t keep_from = prompt_end > DS41_DECODER_REPLAY_ROWS
+                                 ? prompt_end - DS41_DECODER_REPLAY_ROWS
+                                 : 0;
+  d->decode_rows = kPromptDecodeRows;
+  const int rc =
+      eval_rows(d, tokens, n, keep_from, logits, logit_rows, nullptr, nullptr);
+  d->decode_rows = kDecodeRows;
+  return rc;
+}
+
+bool ds41_decoder_in_pass_captures(const ds41_decoder* d) {
+  return ds41_decoder_streamed(d) && !d->engine->exact_prefill;
+}
+
+int ds41_decoder_set_captures(ds41_decoder* d, const uint32_t* positions,
+                              uint32_t n) {
+  if (!d || n > DS41_DECODER_MAX_CAPTURES || (n && !positions))
+    return 1;
+  d->capture_n = 0;
+  if (n && !d->capture_rings)
+    d->capture_rings = alloc<float>(
+        d->allocations, (uint64_t)DS41_DECODER_MAX_CAPTURES *
+                            DS41_FIRST_DECODER_LAYER * DS41_N_SWA * kHeadDim);
+  if (n && !d->capture_rings)
+    return 1;
+  for (uint32_t i = 0; i < n; i++) {
+    d->capture_pos[i] = positions[i];
+    d->capture_held[i] = false;
+  }
+  d->capture_n = n;
+  return 0;
+}
+
+void* ds41_decoder_capture_window(const ds41_decoder* d, uint32_t index,
+                                  uint32_t layer) {
+  return d && index < d->capture_n && d->capture_held[index] &&
+                 layer < DS41_FIRST_DECODER_LAYER
+             ? capture_ring(d, index, layer)
+             : nullptr;
+}
+
+/* The device rows for row_argmax, allocated on first use. */
+static bool ensure_row_argmax(ds41_decoder* d) {
+  if (!d->row_argmax)
+    d->row_argmax = alloc<int32_t>(d->allocations, kLogitRows);
+  return d->row_argmax != nullptr;
+}
+
+int ds41_decoder_eval_argmax(ds41_decoder* d, const int* tokens, uint32_t n,
+                             float* logits, uint32_t logit_rows,
+                             int32_t* argmax) {
+  if (!d || (argmax && (logit_rows > kLogitRows || !ensure_row_argmax(d))))
+    return 1;
+  d->argmax_out = argmax;
+  const int rc =
+      eval_rows(d, tokens, n, 0, logits, logit_rows, nullptr, nullptr);
+  d->argmax_out = nullptr;
+  return rc;
+}
+
+int ds41_decoder_eval_speculative(ds41_decoder* d, const int* tokens,
+                                  uint32_t n, float* logits, int32_t* argmax) {
+  static_assert(DS41_DECODER_MAX_SPECULATIVE <= DS41_V41_GEMV_MAX_TOKENS &&
+                DS41_DECODER_MAX_SPECULATIVE <=
+                    DS41_V41_ATTN_SPLIT_MAX_TOKENS &&
+                DS41_DECODER_MAX_SPECULATIVE <= kLogitRows);
+  if (!d || d->spec_n || n == 0 || n > DS41_DECODER_MAX_SPECULATIVE ||
+      (argmax && !ensure_row_argmax(d)))
+    return 1;
+  d->spec_pos0 = d->pos;
+  d->spec_eval = true;
+  d->argmax_out = argmax;
+  /* Every row keeps single-token arithmetic, as serial decode would. */
+  d->decode_rows = DS41_DECODER_MAX_SPECULATIVE;
+  const int rc = ds41_decoder_eval(d, tokens, n, logits, n, nullptr, nullptr);
+  d->decode_rows = kDecodeRows;
+  d->spec_eval = false;
+  d->argmax_out = nullptr;
+  if (rc == 0)
+    d->spec_n = n;
+  return rc;
+}
+
+int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
+                            const uint32_t* ns, uint32_t count,
+                            float* const* logits, int32_t* const* argmax) {
+  static_assert(DS41_DECODER_MAX_JOINT <= DS41_V41_GEMV_MAX_TOKENS &&
+                DS41_DECODER_MAX_JOINT <= kMinCapacity &&
+                DS41_DECODER_MAX_JOINT <= kLogitRows &&
+                DS41_DECODER_MAX_JOINT <= DS41_V41_ATTN_SPLIT_MAX_TOKENS);
+  /* A TP2 rank evaluates one session at a time. */
+  if (!ds || !tokens || !ns || count == 0 || !ds[0] || ds[0]->engine->tp)
+    return 1;
+  ds41_decoder* lead = ds[0];
+  if (lead)
+    lead->lora_nonfinite = false;
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    ds41_decoder* d = ds[i];
+    if (!d || !tokens[i] || d->spec_n || ns[i] == 0 ||
+        ns[i] > DS41_DECODER_MAX_SPECULATIVE || d->pos + ns[i] > d->context)
+      return 1;
+    for (uint32_t j = 0; j < i; j++)
+      if (ds[j] == d)
+        return 1;
+    for (uint32_t t = 0; t < ns[i]; t++)
+      if (tokens[i][t] < 0 || tokens[i][t] >= (int)DS41_N_VOCAB)
+        return 1;
+    if (d->shared != lead->shared ||
+        !gufo::hip::DeviceLoraPlan::Compatible(d->lora.get(), lead->lora.get()))
+      return 2;
+    for (uint32_t t = 0; t < ns[i]; t++)
+      if (is_image(d, tokens[i][t]))
+        return 2;
+    total += ns[i];
+  }
+  if (total > DS41_DECODER_MAX_JOINT)
+    return 2;
+  sync_views(lead);
+  const auto lora_use = lora_submission(lead);
+  const ds41_weights* w = lead->engine->weights;
+  const uint64_t hd = (uint64_t)kHc * kDim;
+  const bool backup_pools = lead->lora != nullptr;
+  if (backup_pools && !lora_joint_pools(ds, count, false))
+    return 1;
+
+  /* Engram rows, [layer][row][column], from each session's history. */
+  std::vector<uint32_t> first(count);
+  std::vector<size_t> history(count);
+  std::vector<int64_t> engram_rows((uint64_t)DS41_N_ENGRAM_LAYER * total *
+                                   DS41_ENGRAM_COLS);
+  for (uint32_t i = 0, r = 0; i < count; r += ns[i++]) {
+    ds41_decoder* d = ds[i];
+    first[i] = r;
+    history[i] = d->engram_history.size();
+    for (uint32_t t = 0; t < ns[i]; t++) {
+      int64_t rows[DS41_N_ENGRAM_LAYER][DS41_ENGRAM_COLS];
+      engram_hash(d, tokens[i][t], rows);
+      for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++)
+        memcpy(
+            &engram_rows[((uint64_t)layer * total + r + t) * DS41_ENGRAM_COLS],
+            rows[layer], sizeof(rows[layer]));
+    }
+  }
+  /* A pending prompt lookahead read may write these buffers. */
+  join_engram_ahead(*lead->shared);
+  uint64_t engram_tickets[DS41_N_ENGRAM_LAYER] = {};
+  for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++)
+    engram_tickets[slot] = lead->shared->engram_pool.Submit(
+        lead->engine, &engram_rows[(uint64_t)slot * total * DS41_ENGRAM_COLS],
+        total, HostRows{lead->engram_pinned[slot]});
+  struct EngramGuard {
+    EngramPool* pool;
+    uint64_t ticket;
+    ~EngramGuard() {
+      if (ticket)
+        (void)pool->Wait(ticket);
+    }
+  } engram_guard{&lead->shared->engram_pool,
+                 engram_tickets[DS41_N_ENGRAM_LAYER - 1]};
+
+  /* Embedding, replicated over the hc residual streams; layer 0 pre-mix is
+   * one-hot. */
+  const ds41_tensor* embd = w->token_embd;
+  const uint64_t row_bytes = embd->bytes / DS41_N_VOCAB;
+  float* embd_rows = lead->embd_pinned;
+  bool ok = true;
+  for (uint32_t i = 0; i < count && ok; i++)
+    for (uint32_t t = 0; t < ns[i] && ok; t++) {
+      const uint64_t r = first[i] + t;
+      ok = dequant_row(embd->type,
+                       host(lead, embd) + (uint64_t)tokens[i][t] * row_bytes,
+                       embd_rows + r * kDim, kDim);
+    }
+  ok = ok &&
+       hipMemcpyAsync(lead->xn, embd_rows,
+                      (uint64_t)total * kDim * sizeof(float),
+                      hipMemcpyHostToDevice, 0) == hipSuccess &&
+       ds41_v41_init_hc(lead->xn, lead->h, lead->pre[0], kHc, kDim, total) == 0;
+
+  /* Each session's views start at its rows; every one takes the decode paths.
+   */
+  for (uint32_t i = 0; i < count; i++) {
+    ds41_decoder* d = ds[i];
+    static_cast<Activations&>(*d) =
+        rows_view(d->shared->views, d->mask_words, n_expert(d), first[i]);
+    d->decode_rows = DS41_DECODER_MAX_JOINT;
+    d->spec_pos0 = d->pos;
+    d->spec_eval = true;
+    d->resident_logits = 0;
+    d->feature_rows = 0;
+    d->image_runs.clear();
+  }
+  const Joint joint{ds, ns, count};
+  const int prev = 0;
+  bool mixed = false;  // the previous block made this layer's attention mixes
+  for (uint32_t il = 0; il < DS41_N_LAYER && ok; il++) {
+    const int slot = ds41_layer_engram_slot(il);
+    if (slot >= 0)
+      ok = lead->shared->engram_pool.Wait(engram_tickets[slot]) &&
+           engram(lead, il, HostRows{lead->engram_pinned[slot]}, total);
+    for (uint32_t i = 0; i < count && ok; i++) {
+      ds41_decoder* d = ds[i];
+      const uint32_t feature_rows = std::min(ns[i], DS41_DSPARK_FEATURE_ROWS);
+      for (uint32_t f = 0; d->features && f < DS41_DSPARK_TARGET_LAYERS && ok;
+           f++)
+        if (il == DS41_DSPARK_TARGET_LAYER[f])
+          ok = ds41_v41_hc_mean(d->h + (uint64_t)(ns[i] - feature_rows) * hd,
+                                d->features + (uint64_t)f * kDim,
+                                (uint64_t)DS41_DSPARK_TARGET_LAYERS * kDim, kHc,
+                                kDim, feature_rows) == 0;
+    }
+    ok = ok && block(lead, il, prev, prev ^ 1, total, &joint, &mixed,
+                     next_layer(lead, il, false));
+  }
+
+  /* Final mix and norm, the vocabulary projection, and each session's rows. */
+  if (ok)
+    ok = ds41_v41_hc_collapse_norm(lead->h, lead->pre[prev],
+                                   f32(lead, w->output_norm), lead->xn, kHc,
+                                   kDim, DS41_RMS_EPS, total) == 0 &&
+         linear(lead, w->output, lead->xn, lead->logits, total);
+  int32_t ids[DS41_DECODER_MAX_JOINT];
+  if (ok && argmax) {
+    ok = ensure_row_argmax(lead) &&
+         ds41_v41_argmax_rows(lead->logits, DS41_N_VOCAB, total,
+                              lead->row_argmax) == 0 &&
+         lora_queue_check(lead, total,
+                          reinterpret_cast<uint32_t*>(lead->row_argmax));
+  } else if (ok) {
+    ok = lora_queue_check(lead, total, nullptr);
+  }
+  bool copied_any = false;
+  for (uint32_t i = 0; i < count && ok; i++)
+    if (logits && logits[i]) {
+      ok =
+          hipMemcpy(logits[i], lead->logits + (uint64_t)first[i] * DS41_N_VOCAB,
+                    (uint64_t)ns[i] * DS41_N_VOCAB * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess;
+      copied_any = true;
+    }
+  if (ok && argmax) {
+    ok = hipMemcpy(ids, lead->row_argmax, total * sizeof(int32_t),
+                   hipMemcpyDeviceToHost) == hipSuccess;
+    if (ok && lead->lora &&
+        std::any_of(ids, ids + total, [](int32_t id) { return id < 0; })) {
+      lead->lora_nonfinite = true;
+      ok = false;
+    }
+  } else if (ok) {
+    ok = lora_read_status(lead, total);
+  }
+  for (uint32_t i = 0; i < count && ok && argmax; i++)
+    if (argmax[i])
+      memcpy(argmax[i], ids + first[i], ns[i] * sizeof(int32_t));
+  ok = ok && (copied_any || argmax || lead->lora ||
+              hipDeviceSynchronize() == hipSuccess);
+  const uint64_t gen = ok ? ++lead->shared->logits_gen : 0;
+  for (uint32_t i = 0; i < count; i++) {
+    ds41_decoder* d = ds[i];
+    static_cast<Activations&>(*d) = d->shared->views;
+    d->decode_rows = kDecodeRows;
+    d->spec_eval = false;
+    if (!ok) {
+      /* The device state is partial; callers reset or reload before reuse. */
+      d->engram_history.resize(history[i]);
+      continue;
+    }
+    d->resident_logits = ns[i];
+    d->logits_row0 = first[i];
+    d->logits_gen = gen;
+    if (d->features) {
+      const uint32_t feature_rows = std::min(ns[i], DS41_DSPARK_FEATURE_ROWS);
+      d->feature_pos0 = d->pos + ns[i] - feature_rows;
+      d->feature_rows = feature_rows;
+    }
+    d->pos += ns[i];
+    d->spec_n = ns[i];
+  }
+  if (!ok && lead->lora_nonfinite) {
+    lead->lora_nonfinite = false;
+    if (backup_pools && !lora_joint_pools(ds, count, true))
+      return 1;
+    return 3;
+  }
+  return ok ? 0 : 1;
+}
+
+bool ds41_decoder_install_lora(
+    ds41_decoder* d, const gufo::hip::DeviceLoraModel& model,
+    std::shared_ptr<const gufo::ext::TextLoraSelection> selection) {
+  const bool changed = gufo::hip::DeviceLoraPlan::Install(
+      d->lora, d->lora_retired, model, (size_t)DS41_N_LAYER * DS41_N_LORA_SITES,
+      std::move(selection),
+      {d->lora_scratch, (size_t)kLoraRows * gufo::hip::kLowRankMaxRank});
+  if (changed)
+    d->lora_nonfinite = false;
+  return changed;
+}
+
+gufo::hip::DeviceLoraPlan* ds41_decoder_lora(const ds41_decoder* d) {
+  return d ? d->lora.get() : nullptr;
+}
+
+bool ds41_decoder_lora_nonfinite(const ds41_decoder* d) {
+  return d && d->lora_nonfinite;
+}
+
+void ds41_decoder_clear_lora_nonfinite(ds41_decoder* d) {
+  if (d)
+    d->lora_nonfinite = false;
+}
+
+int ds41_decoder_commit(ds41_decoder* d, uint32_t keep) {
+  if (!d || !d->spec_n || keep == 0 || keep > d->spec_n)
+    return 1;
+  const uint32_t pos0 = d->spec_pos0;
+  const uint32_t end = pos0 + keep;
+  d->spec_n = 0;
+  CopyQueue q;
+  for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
+    LayerState& s = d->layer[il];
+    queue_window(q, s, spec_rows(d, d->spec_window, il, 0), pos0, keep);
+    const uint32_t ratio = ds41_layer_compress_ratio(il);
+    if (!s.pool_kv || ratio < 2)
+      continue;
+    /* The frontier holds the positions of the kept tokens' unfinished group,
+     * slot pos % ratio. Ratio 2 keeps at most the last kept token, which is
+     * in the batch; older pending positions would need the earlier frontier. */
+    for (uint32_t pos = end - end % ratio; pos < end; pos++) {
+      if (pos < pos0)
+        return 1;
+      const uint64_t row = (uint64_t)(pos - pos0) * kHeadDim;
+      const uint64_t slot = (uint64_t)(pos % ratio) * kHeadDim;
+      q.add(s.pool_kv + slot, spec_rows(d, d->spec_pool, il, 0) + row,
+            kHeadDim);
+      q.add(s.pool_score + slot, spec_rows(d, d->spec_pool, il, 1) + row,
+            kHeadDim);
+    }
+  }
+  /* The copies stay queued ahead of the next evaluation; a batch's sessions
+   * do their host work meanwhile. */
+  if (!q.flush())
+    return 1;
+  d->pos = end;
+  d->engram_history.resize(end);
+  return 0;
+}
+
+int ds41_decoder_step(ds41_decoder* d, int token, float* logits,
+                      ds41_decoder_layer_fn layer_fn, void* ctx) {
+  return ds41_decoder_eval(d, &token, 1, logits, logits ? 1 : 0, layer_fn, ctx);
+}
+
+bool ds41_decoder_sample(ds41_decoder* d, uint32_t row,
+                         const ds41_v41_proposal* q, const uint32_t* mask,
+                         uint32_t mask_words, float temperature, double u,
+                         double u2, ds41_v41_sample_result* out) {
+  if (!d || row >= d->resident_logits || d->logits_gen != d->shared->logits_gen)
+    return false;
+  if (!d->sample_scratch)
+    d->sample_scratch =
+        alloc<uint8_t>(d->allocations, DS41_V41_SAMPLE_SCRATCH_BYTES);
+  constexpr uint32_t kWords = (DS41_N_VOCAB + 31) / 32;
+  if (mask) {
+    if (mask_words != kWords)
+      return false;
+    if (!d->sample_mask)
+      d->sample_mask = alloc<uint32_t>(d->allocations, kWords);
+    if (!d->sample_mask)
+      return false;
+    if (d->sample_mask_words.size() != kWords ||
+        memcmp(d->sample_mask_words.data(), mask, kWords * sizeof(uint32_t)) !=
+            0) {
+      d->sample_mask_words.clear();
+      if (hipMemcpy(d->sample_mask, mask, kWords * sizeof(uint32_t),
+                    hipMemcpyHostToDevice) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+      }
+      d->sample_mask_words.assign(mask, mask + kWords);
+    }
+  }
+  const float* logits =
+      d->shared->views.logits + (uint64_t)(d->logits_row0 + row) * DS41_N_VOCAB;
+  return d->sample_scratch &&
+         ds41_v41_sample_row(logits, DS41_N_VOCAB, q,
+                             mask ? d->sample_mask : nullptr, temperature, u,
+                             u2, d->sample_scratch, out) == 0;
+}
+
+bool ds41_decoder_softmax_totals(ds41_decoder* d, uint32_t row,
+                                 float temperature, double* maximum,
+                                 double* sum) {
+  if (!d || row >= d->resident_logits || d->logits_gen != d->shared->logits_gen)
+    return false;
+  if (!d->sample_scratch)
+    d->sample_scratch =
+        alloc<uint8_t>(d->allocations, DS41_V41_SAMPLE_SCRATCH_BYTES);
+  const float* logits =
+      d->shared->views.logits + (uint64_t)(d->logits_row0 + row) * DS41_N_VOCAB;
+  return d->sample_scratch &&
+         ds41_v41_softmax_totals(logits, DS41_N_VOCAB, temperature,
+                                 d->sample_scratch, maximum, sum) == 0;
+}
+
+bool ds41_decoder_copy_logits(ds41_decoder* d, uint32_t row, float* out) {
+  if (!d || !out || row >= d->resident_logits ||
+      d->logits_gen != d->shared->logits_gen)
+    return false;
+  const float* logits =
+      d->shared->views.logits + (uint64_t)(d->logits_row0 + row) * DS41_N_VOCAB;
+  return hipMemcpy(out, logits, DS41_N_VOCAB * sizeof(float),
+                   hipMemcpyDeviceToHost) == hipSuccess;
+}
+
+bool ds41_decoder_enable_features(ds41_decoder* d) {
+  if (!d)
+    return false;
+  if (!d->features)
+    d->features =
+        alloc<float>(d->allocations, (uint64_t)DS41_DSPARK_FEATURE_ROWS *
+                                         DS41_DSPARK_TARGET_LAYERS * kDim);
+  d->feature_rows = 0;
+  return d->features != nullptr;
+}
+
+const float* ds41_decoder_features(const ds41_decoder* d, uint32_t* pos0,
+                                   uint32_t* rows) {
+  *pos0 = d->feature_pos0;
+  *rows = d->feature_rows;
+  return d->features;
+}
+
+bool ds41_v41_linear(uint32_t type, const void* w, uint32_t rows, uint32_t k,
+                     const float* x, float* out, uint32_t n) {
+  return linear_raw(type, w, rows, k, x, out, n);
+}
+
+bool ds41_decoder_output_head(const ds41_decoder* d, const float* x,
+                              float* logits, uint32_t n) {
+  return linear(d, d->engine->weights->output, x, logits, n);
+}
+
+bool ds41_engine_output_weight(const ds41_engine* engine, uint32_t* type,
+                               const void** dev_ptr, uint32_t* rows,
+                               uint32_t* k) {
+  if (!engine || !engine->model || !engine->weights || !engine->weights->output)
+    return false;
+  const ds41_tensor* w = engine->weights->output;
+  const void* p = ds41_gpu_model_ptr(engine->model, w->abs_offset, w->bytes);
+  if (!p || w->dim[0] == 0)
+    return false;
+  *type = w->type;
+  *dev_ptr = p;
+  *k = (uint32_t)w->dim[0];
+  *rows = (uint32_t)(w->elements / w->dim[0]);
+  return true;
+}
+
+bool ds41_decoder_embed(const ds41_decoder* d, const int* tokens, uint32_t n,
+                        float* host_rows) {
+  const ds41_tensor* embd = d->engine->weights->token_embd;
+  const uint64_t row_bytes = embd->bytes / DS41_N_VOCAB;
+  for (uint32_t t = 0; t < n; t++)
+    if (tokens[t] < 0 || tokens[t] >= (int)DS41_N_VOCAB ||
+        !dequant_row(embd->type,
+                     host(d, embd) + (uint64_t)tokens[t] * row_bytes,
+                     host_rows + (uint64_t)t * kDim, kDim))
+      return false;
+  return true;
+}
+
+const float* ds41_decoder_freq_plain(const ds41_decoder* d) {
+  return d->freq_plain;
+}

@@ -1,0 +1,119 @@
+# DeepSeek V4.1 Flash
+
+DeepSeek V4.1 Flash is a large mixture-of-experts model with text and image
+input. Gufo runs the 1214 release from
+[Unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF),
+streaming its routed experts from the SSD, optionally sped up with Lucebox's
+DSpark drafter
+([Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF](https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF),
+MIT). `UD-Q2_K_XL` is more accurate than `UD-IQ2_XXS` and decodes slower;
+`UD-Q4_K_XL` is the most accurate and needs about 192 GiB of memory to run
+well.
+
+- **Strix Halo (128 GiB):** run `UD-IQ2_XXS` (`deepseek41`), streamed, with
+  DSpark ([command](#run)).
+- **Gorgon Halo (192 GiB) or [two Strix Halo machines](../two-machines.md):**
+  run `UD-Q2_K_XL` (`deepseek41-q2`, [command](#run)).
+
+## Files
+
+| Model ID | Build | Download | Engram on SSD | Other weights |
+| --- | --- | ---: | --- | ---: |
+| `deepseek41` | 1214 `UD-IQ2_XXS` | 300.5 GB, 6 shards | `Q5_K`, 135.2 GB | 165.3 GB |
+| `deepseek41-q2` | 1214 `UD-Q2_K_XL` | 334.8 GB, 7 shards | `Q5_K`, 135.2 GB | 199.6 GB |
+| `deepseek41-q4` | 1214 `UD-Q4_K_XL` | 506.9 GB, 9 shards | `Q8_0`, 208.9 GB | 297.9 GB |
+| `deepseek41-1017` | 1017 `UD-IQ2_XXS` | 300.5 GB, 6 shards | `Q5_K`, 135.2 GB | 165.3 GB |
+| All | DSpark drafter | 4.9 GB | | |
+| All | Image projector | 1.0 GB | | |
+
+Sizes match
+[Unsloth's requirements](https://unsloth.ai/docs/models/deepseek-v4.1-flash#deepseek-v4.1-flash-1214-requirements-1).
+**Engram** is an n-gram memory the model reads from the SSD a few rows per
+token, so it takes no model memory; it is the last shard, or shard 8 in
+`UD-Q4_K_XL` ([ROCm notes](../internal/models/deepseek-v4.1-flash/ROCM.md#engram)).
+
+```sh
+gufo model install deepseek41-q2  # any model ID from the table
+```
+
+It installs the weights, DSpark drafter and image projector, and prints paths.
+
+The backbone is larger than a 128 GiB system's memory, so Gufo keeps its dense
+weights resident and reads routed experts from the SSD into a cache that fills
+the free memory. Put the files on a fast NVMe drive. `--expert-cache-bytes N`
+caps the cache to leave memory for other work.
+
+Downloads can leave a file scattered on the drive. Rewriting each file once
+with a sequential copy makes expert reads faster (as of December 2026, 3.40 to
+3.67 GiB/s on Strix Halo). Do it while nothing else writes to the drive:
+
+```sh
+DIR=~/.local/share/gufo/models/deepseek41
+find "$DIR" -name '*.gguf' | while read -r f; do
+  t=$(readlink -f "$f")
+  dd if="$t" of="$t.tmp" bs=16M iflag=direct oflag=direct conv=fsync &&
+    mv "$t.tmp" "$t"
+done
+gufo model verify deepseek41
+```
+
+## Run
+
+Pass the model ID, or the path of the first shard. Strix Halo streams `UD-IQ2_XXS`
+through a 92 GiB expert cache:
+
+```sh
+DIR=~/.local/share/gufo/models/deepseek41
+DSPARK="$DIR/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+gufo serve llm --model deepseek41 --stream-experts --sessions 1 \
+  --expert-cache-bytes 98784247808 --speculative dspark --dspark-model "$DSPARK"
+```
+
+Gorgon Halo (192 GiB) streams `UD-Q2_K_XL`, or `UD-Q4_K_XL` (268.9 GiB of
+routed experts, 17.9 MiB each):
+
+```sh
+M=deepseek41-q2  # or deepseek41-q4
+gufo serve llm --model $M --stream-experts --sessions 1 --speculative dspark \
+  --dspark-model ~/.local/share/gufo/models/$M/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
+```
+
+Add `--mmproj` with the installed `mmproj-BF16.gguf` for images, `--cache-disk ./cache`
+to keep prompt-cache checkpoints across restarts, and
+[`--lora`](../cli.md#text-models) for GGUF text adapters.
+
+With **DSpark** the drafter proposes tokens and the model keeps only the ones
+it agrees with; **AR**, the default, produces one token per step.
+
+## Thinking
+
+Thinking is on with `high` effort, as in the
+[DeepSeek API](https://api-docs.deepseek.com/guides/thinking_mode). `--think off`
+turns it off and `--reasoning-effort low` shortens it; the
+[reasoning controls](../server.md#reasoning-controls) set both per request.
+
+## Limits
+
+- Linux is tested; Windows builds but hasn't been run with this model.
+- A streaming server's first requests are slower while the expert cache warms up.
+- Prompts run the decoder layers only over their last 140 tokens, as DeepSeek's
+  own inference engine does; the
+  [quality report](../internal/models/deepseek-v4.1-flash/QUALITY.md) measures the difference.
+
+## Performance
+
+As of December 17, 2026, the 1214 release, one user, greedy, 2,048-token
+prompts and 128 generated tokens. Strix Halo streams through a 92 GiB cache;
+Gorgon Halo holds `UD-IQ2_XXS` in memory. **Warming** is a new server's first
+pass; **warm** is after its expert cache has filled.
+
+| Workload | `UD-IQ2_XXS`, Strix Halo, warming | Warm | `UD-IQ2_XXS`, Gorgon Halo | `UD-Q2_K_XL`, Gorgon Halo, warming | Warm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill (tokens/s) | 561.48 | 1,137.32 | 1,404.77 | 1,316.10 | 1,309.53 |
+| Prefill after 32,768 tokens | 994.87 | 1,167.73 | 1,302.35 | 1,263.57 | 1,273.88 |
+| Decode, AR | 15.75 | 20.67 | 20.84 | 19.84 | 20.22 |
+| Decode, AR, after 32,768 tokens | 19.20 | 20.43 | 20.33 | 19.57 | 19.68 |
+| Decode, DSpark | 15.1 | 18.11 | 30.26 | 26.1 | 29.20 |
+
+DSpark ran over HTTP on varied prompts, which miss the 92 GiB cache more than
+the benchmark prompt. Warm, at temperature 1, it decodes 20.07, 31.85 and 30.06.
