@@ -81,7 +81,8 @@ public:
                      std::size_t ram_bytes,
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
-                     bool ram_enabled = true);
+                     bool ram_enabled = true,
+                     ext::TextRunnerExpertCacheClaim experts = {});
   ~ComponentTextCache();
   [[nodiscard]] std::unique_ptr<Lease> Acquire(
       std::span<const ContinuationToken>, const std::function<bool()>&,

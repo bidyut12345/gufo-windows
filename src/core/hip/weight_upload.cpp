@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -23,6 +24,31 @@ namespace {
 constexpr std::size_t kAlignment = 4096;
 constexpr std::size_t kChunkBytes = 16ULL << 20;
 constexpr std::size_t kReaders = 16;
+constexpr std::size_t kMaxColumnRanges = 16;
+
+void PackColumnRanges(const void* payload, void* pack_buffer, std::size_t rows,
+                      std::size_t src_row_bytes, std::size_t dst_row_bytes,
+                      const WeightUpload::ColumnRange* ranges,
+                      std::uint32_t range_count) noexcept {
+  const auto* src = static_cast<const std::uint8_t*>(payload);
+  auto* dst = static_cast<std::uint8_t*>(pack_buffer);
+  if (range_count == 1) {
+    const std::size_t off = ranges[0].src_offset;
+    const std::size_t len = ranges[0].bytes;
+    for (std::size_t r = 0; r < rows; ++r) {
+      std::memcpy(dst + r * dst_row_bytes, src + r * src_row_bytes + off, len);
+    }
+    return;
+  }
+  for (std::size_t r = 0; r < rows; ++r) {
+    const std::uint8_t* row_src = src + r * src_row_bytes;
+    std::uint8_t* row_dst = dst + r * dst_row_bytes;
+    for (std::uint32_t j = 0; j < range_count; ++j) {
+      std::memcpy(row_dst, row_src + ranges[j].src_offset, ranges[j].bytes);
+      row_dst += ranges[j].bytes;
+    }
+  }
+}
 
 bool ReadFully(platform::PlatformFile fd, void* buffer, std::uint64_t offset,
                std::size_t length, std::size_t required, std::error_code& ec) {
@@ -55,6 +81,7 @@ struct WeightUpload::State {
   };
   struct Slot {
     void* buffer{nullptr};
+    void* pack_buffer{nullptr};
     hipStream_t stream{nullptr};
     // One unbuffered description per reader, reopened when the reader moves
     // to another shard: independent file objects keep concurrent readers off
@@ -63,10 +90,19 @@ struct WeightUpload::State {
     std::uint32_t direct_shard{0xffffffffu};
   };
   struct Task {
-    std::uint32_t shard;
-    std::uint64_t offset;
-    std::size_t size;
-    void* destination;
+    std::uint32_t shard{0};
+    std::uint64_t offset{0};
+    std::size_t size{0};
+    void* destination{nullptr};
+    void* peer_destination{nullptr};
+    std::size_t rows{0};
+    std::size_t src_row_bytes{0};
+    std::size_t dst_row_bytes{0};
+    std::size_t peer_row_bytes{0};
+    std::array<ColumnRange, kMaxColumnRanges> ranges{};
+    std::uint32_t range_count{0};
+    std::array<ColumnRange, kMaxColumnRanges> peer_ranges{};
+    std::uint32_t peer_range_count{0};
   };
 
   std::vector<Shard> shards;
@@ -93,8 +129,13 @@ struct WeightUpload::State {
     readers.clear();
     for (auto& slot : slots) {
       platform::CloseFile(slot.direct);
-      if (!use_pinned_staging && slot.buffer != nullptr) {
-        platform::ReleaseCommittedPages(slot.buffer, kChunkBytes + kAlignment);
+      if (!use_pinned_staging) {
+        if (slot.buffer != nullptr) {
+          platform::ReleaseCommittedPages(slot.buffer, kChunkBytes + kAlignment);
+        }
+        if (slot.pack_buffer != nullptr) {
+          platform::ReleaseCommittedPages(slot.pack_buffer, kChunkBytes);
+        }
       }
       if (slot.stream != nullptr) {
         (void)hipStreamDestroy(slot.stream);
@@ -120,6 +161,58 @@ struct WeightUpload::State {
     pending -= queue.size();
     queue.clear();
     changed.notify_all();
+  }
+
+  bool EnsurePackBuffer(Slot& slot) {
+    if (slot.pack_buffer != nullptr) {
+      return true;
+    }
+    if (!use_pinned_staging) {
+      slot.pack_buffer = platform::CommitZeroedPages(kChunkBytes);
+      return slot.pack_buffer != nullptr;
+    }
+    std::lock_guard lock(mutex);
+    if (slot.pack_buffer != nullptr) {
+      return true;
+    }
+    return host_allocations.Allocate(&slot.pack_buffer, kChunkBytes) ==
+           hipSuccess;
+  }
+
+  std::string CopyToDevice(const void* src, void* dst, std::size_t bytes,
+                           hipStream_t stream) {
+    hipError_t status = hipSuccess;
+    if (use_pinned_staging) {
+      std::lock_guard transfer_lock(transfer_mutex);
+      status = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
+      if (status == hipSuccess) {
+        status = hipStreamSynchronize(stream);
+      }
+    } else {
+      std::lock_guard transfer_lock(transfer_mutex);
+      status = hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+    }
+    if (status != hipSuccess) {
+      return "weight upload failed: " + std::string(hipGetErrorString(status));
+    }
+    return {};
+  }
+
+  std::string TransferPacked(const void* payload, Slot& slot, void* dst,
+                             std::size_t rows, std::size_t src_row_bytes,
+                             std::size_t dst_row_bytes,
+                             const ColumnRange* ranges,
+                             std::uint32_t range_count) {
+    if (range_count == 0 || rows == 0 || dst_row_bytes == 0) {
+      return {};
+    }
+    if (!EnsurePackBuffer(slot)) {
+      return "weight pack staging allocation failed";
+    }
+    PackColumnRanges(payload, slot.pack_buffer, rows, src_row_bytes,
+                     dst_row_bytes, ranges, range_count);
+    return CopyToDevice(slot.pack_buffer, dst, rows * dst_row_bytes,
+                        slot.stream);
   }
 
   std::string Transfer(const Task& task, Slot& slot) {
@@ -161,23 +254,35 @@ struct WeightUpload::State {
       platform::Advise(shard.fd, platform::AdviseHint::kDontNeed, task.offset,
                        task.size);
     }
-    hipError_t status = hipSuccess;
-    if (use_pinned_staging) {
-      std::lock_guard transfer_lock(transfer_mutex);
-      status = hipMemcpyAsync(task.destination, payload, task.size,
-                              hipMemcpyHostToDevice, slot.stream);
-      if (status == hipSuccess) {
-        status = hipStreamSynchronize(slot.stream);
+    if (task.range_count == 0 && task.peer_range_count == 0) {
+      if (task.destination != nullptr) {
+        if (auto err =
+                CopyToDevice(payload, task.destination, task.size, slot.stream);
+            !err.empty()) {
+          return err;
+        }
       }
-    } else {
-      // Serialize synchronous host-to-device copies across reader threads so
-      // disk I/O stays parallel without tripping WDDM paging faults.
-      std::lock_guard transfer_lock(transfer_mutex);
-      status = hipMemcpy(task.destination, payload, task.size,
-                         hipMemcpyHostToDevice);
+      if (task.peer_destination != nullptr) {
+        if (auto err = CopyToDevice(payload, task.peer_destination, task.size,
+                                    slot.stream);
+            !err.empty()) {
+          return err;
+        }
+      }
+      return {};
     }
-    if (status != hipSuccess) {
-      return "weight upload failed: " + std::string(hipGetErrorString(status));
+    if (auto err = TransferPacked(payload, slot, task.destination, task.rows,
+                                  task.src_row_bytes, task.dst_row_bytes,
+                                  task.ranges.data(), task.range_count);
+        !err.empty()) {
+      return err;
+    }
+    if (auto err =
+            TransferPacked(payload, slot, task.peer_destination, task.rows,
+                           task.src_row_bytes, task.peer_row_bytes,
+                           task.peer_ranges.data(), task.peer_range_count);
+        !err.empty()) {
+      return err;
     }
     return {};
   }
@@ -224,6 +329,31 @@ struct WeightUpload::State {
       changed.notify_all();
     }
   }
+  bool EnsureReaders(std::unique_lock<std::mutex>& lock, std::string* error) {
+    const std::size_t target_readers = std::min(kReaders, pending);
+    while (Status(error) && readers.size() < target_readers) {
+      const std::size_t idx = readers.size();
+      lock.unlock();
+      const bool ok = InitSlot(slots[idx]);
+      lock.lock();
+      if (!ok) {
+        if (readers.empty()) {
+          Fail("weight upload staging allocation failed");
+        }
+        break;
+      }
+      try {
+        readers.emplace_back([this, idx] { Run(slots[idx]); });
+      } catch (const std::system_error& e) {
+        if (readers.empty()) {
+          Fail("weight upload worker creation failed: " +
+               std::string(e.what()));
+        }
+        break;
+      }
+    }
+    return Status(error);
+  }
 };
 
 WeightUpload::WeightUpload() : state_(std::make_unique<State>()) {}
@@ -253,10 +383,17 @@ std::unique_ptr<WeightUpload> WeightUpload::Create(
 
 bool WeightUpload::Copy(std::uint32_t shard, std::uint64_t offset,
                         std::size_t size, void* device, std::string* error) {
+  return CopyDual(shard, offset, size, device, nullptr, error);
+}
+
+bool WeightUpload::CopyDual(std::uint32_t shard, std::uint64_t offset,
+                            std::size_t size, void* device, void* peer_device,
+                            std::string* error) {
   auto& s = *state_;
   std::unique_lock lock(s.mutex);
   if (shard >= s.shards.size() || offset > s.shards[shard].size ||
-      size > s.shards[shard].size - offset || (size != 0 && !device)) {
+      size > s.shards[shard].size - offset ||
+      (size != 0 && !device && !peer_device)) {
     s.Fail("weight upload range is outside its shard");
   }
   std::size_t done = 0;
@@ -268,32 +405,103 @@ bool WeightUpload::Copy(std::uint32_t shard, std::uint64_t offset,
       break;
     }
     const auto count = std::min(size - done, kChunkBytes);
-    s.queue.push_back(
-        {shard, offset + done, count, static_cast<char*>(device) + done});
+    State::Task task;
+    task.shard = shard;
+    task.offset = offset + done;
+    task.size = count;
+    task.destination = device ? static_cast<char*>(device) + done : nullptr;
+    task.peer_destination =
+        peer_device ? static_cast<char*>(peer_device) + done : nullptr;
+    s.queue.push_back(task);
     ++s.pending;
     done += count;
-    const std::size_t target_readers = std::min(kReaders, s.pending);
-    while (s.Status(error) && s.readers.size() < target_readers) {
-      const std::size_t idx = s.readers.size();
-      lock.unlock();
-      const bool ok = s.InitSlot(s.slots[idx]);
-      lock.lock();
-      if (!ok) {
-        if (s.readers.empty()) {
-          s.Fail("weight upload staging allocation failed");
-        }
+    (void)s.EnsureReaders(lock, error);
+    s.changed.notify_all();
+  }
+  return s.Status(error);
+}
+
+bool WeightUpload::CopyColumns(std::uint32_t shard, std::uint64_t offset,
+                               std::size_t rows, std::size_t src_row_bytes,
+                               std::span<const ColumnRange> ranges,
+                               void* device, std::string* error,
+                               std::span<const ColumnRange> peer_ranges,
+                               void* peer_device) {
+  auto& s = *state_;
+  std::unique_lock lock(s.mutex);
+  std::size_t dst_row_bytes = 0;
+  std::size_t peer_row_bytes = 0;
+  bool valid = shard < s.shards.size() && offset <= s.shards[shard].size &&
+               rows > 0 && src_row_bytes > 0 && src_row_bytes <= kChunkBytes &&
+               rows <= (s.shards[shard].size - offset) / src_row_bytes &&
+               ranges.size() <= kMaxColumnRanges &&
+               peer_ranges.size() <= kMaxColumnRanges &&
+               (!ranges.empty() || !peer_ranges.empty());
+  if (valid) {
+    for (const ColumnRange& r : ranges) {
+      if (r.bytes == 0 || r.src_offset > src_row_bytes ||
+          r.bytes > src_row_bytes - r.src_offset) {
+        valid = false;
         break;
       }
-      try {
-        s.readers.emplace_back([&s, idx] { s.Run(s.slots[idx]); });
-      } catch (const std::system_error& e) {
-        if (s.readers.empty()) {
-          s.Fail("weight upload worker creation failed: " +
-                 std::string(e.what()));
-        }
-        break;
-      }
+      dst_row_bytes += r.bytes;
     }
+    for (const ColumnRange& r : peer_ranges) {
+      if (r.bytes == 0 || r.src_offset > src_row_bytes ||
+          r.bytes > src_row_bytes - r.src_offset) {
+        valid = false;
+        break;
+      }
+      peer_row_bytes += r.bytes;
+    }
+    const std::size_t max_row =
+        std::max({src_row_bytes, dst_row_bytes, peer_row_bytes});
+    if (max_row > kChunkBytes || (dst_row_bytes > 0 && !device) ||
+        (peer_row_bytes > 0 && !peer_device)) {
+      valid = false;
+    }
+  }
+  if (!valid) {
+    s.Fail("column weight upload range is invalid");
+    return s.Status(error);
+  }
+  const std::size_t max_row =
+      std::max({src_row_bytes, dst_row_bytes, peer_row_bytes});
+  const std::size_t rows_per_chunk =
+      std::max<std::size_t>(1, kChunkBytes / max_row);
+  std::size_t done_rows = 0;
+  while (s.Status(error) && done_rows < rows) {
+    s.changed.wait(lock, [&] {
+      return !s.failure.empty() || s.queue.size() < 2 * kReaders;
+    });
+    if (!s.Status(error)) {
+      break;
+    }
+    const std::size_t batch_rows = std::min(rows - done_rows, rows_per_chunk);
+    State::Task task;
+    task.shard = shard;
+    task.offset =
+        offset + static_cast<std::uint64_t>(done_rows) * src_row_bytes;
+    task.size = batch_rows * src_row_bytes;
+    task.destination = dst_row_bytes > 0 ? static_cast<char*>(device) +
+                                               done_rows * dst_row_bytes
+                                         : nullptr;
+    task.peer_destination =
+        peer_row_bytes > 0
+            ? static_cast<char*>(peer_device) + done_rows * peer_row_bytes
+            : nullptr;
+    task.rows = batch_rows;
+    task.src_row_bytes = src_row_bytes;
+    task.dst_row_bytes = dst_row_bytes;
+    task.peer_row_bytes = peer_row_bytes;
+    task.range_count = static_cast<std::uint32_t>(ranges.size());
+    std::copy(ranges.begin(), ranges.end(), task.ranges.begin());
+    task.peer_range_count = static_cast<std::uint32_t>(peer_ranges.size());
+    std::copy(peer_ranges.begin(), peer_ranges.end(), task.peer_ranges.begin());
+    s.queue.push_back(task);
+    ++s.pending;
+    done_rows += batch_rows;
+    (void)s.EnsureReaders(lock, error);
     s.changed.notify_all();
   }
   return s.Status(error);

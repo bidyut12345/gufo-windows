@@ -18,7 +18,11 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/expert_stream/store.hpp"
+#endif
 #include "src/core/platform/os_info.hpp"
+#include "src/ext/host_budget.hpp"
 
 namespace gufo::server {
 namespace {
@@ -287,10 +291,39 @@ struct ComponentTextCache::Impl {
   bool ram_enabled{true};
   cache::ResourceCharge metadata;
 
+  void FitExpertCache(const ext::TextRunnerExpertCacheClaim& claim) const {
+    if (!claim.store)
+      return;
+#if defined(ENGINE_ENABLE_HIP)
+    const std::uint64_t cached = claim.store->GetStats().cache_bytes;
+    const std::uint64_t available = ext::HostAvailableBytes();
+    const std::uint64_t keep = claim.headroom_bytes;
+    const std::uint64_t grant =
+        available > keep ? cached + (available - keep)
+                         : cached - std::min(cached, keep - available);
+    Logger::Info("cache",
+                 "schema=component-cache-v1 event=expert_cache_grant "
+                 "cached_bytes=" +
+                     std::to_string(cached) +
+                     " available_bytes=" + std::to_string(available) +
+                     " headroom_bytes=" + std::to_string(keep) +
+                     " prompt_cache_budget_bytes=" + std::to_string(budget) +
+                     " grant_bytes=" + std::to_string(grant));
+    if (!claim.store->Fit(grant))
+      Logger::Warn("cache",
+                   "schema=component-cache-v1 event=expert_cache_fit_failed "
+                   "grant_bytes=" +
+                       std::to_string(grant));
+#else
+    (void)claim;
+#endif
+  }
+
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
        std::size_t ram, std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
-       bool automatic_ram, bool ram_on)
+       bool automatic_ram, bool ram_on,
+       ext::TextRunnerExpertCacheClaim experts)
       : runner(std::move(runner)),
         // Disk transfers lease one fixed pinned staging buffer. Its size does
         // not change restore or write speed (#562), and a larger one only
@@ -369,7 +402,7 @@ struct ComponentTextCache::Impl {
       // converted overhead estimates establish materialized storage.
       pinned = resources->pinned_bytes ? resources->pinned_bytes() : 0;
       owned_manifest_bytes = disk ? disk->OwnedManifestBytes() : 0;
-      const auto measured = claim.retained_snapshot_capacity_bytes.value_or(0);
+      const auto measured = ext::AutomaticRetainedBytes(claim, count);
       const auto owned = SaturatingAdd(pinned, owned_manifest_bytes);
       const auto automatic = SaturatingAdd(measured, owned / 2);
       const auto host_ceiling =
@@ -453,6 +486,7 @@ struct ComponentTextCache::Impl {
       ledger.ConstrainLimits({ram + staging, ram, staging, ram});
     }
     budget = ram_enabled ? ram : 0;
+    FitExpertCache(experts);
     if (options) {
       catalog = std::make_unique<cache::DiskCatalog>(ledger, *disk, index,
                                                      options->capacity_bytes);
@@ -1202,10 +1236,11 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
 ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling, bool ram_enabled)
+    std::size_t ceiling, bool ram_enabled,
+    ext::TextRunnerExpertCacheClaim experts)
     : impl_(std::make_unique<Impl>(std::move(runner), count, ram,
                                    std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled)) {}
+                                   ram_enabled, std::move(experts))) {}
 ComponentTextCache::~ComponentTextCache() = default;
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();

@@ -16,7 +16,6 @@
 #include <cstdio>
 #include <cstring>
 #include <future>
-#include <gufo/ext/experimental/device_lora.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -873,16 +872,6 @@ struct ds41_decoder : Activations {
    * half's state pass; 0 without one. */
   gufo::distributed::StartedGather sd_started[2];
   uint32_t sd_split = 0;
-  /* The installed request LoRA (null: none) and the plan before it, whose
-   * last launches may still run. lora_scratch holds the rank vectors of a
-   * decode batch's rows, lora_status a word per checked logit row, and
-   * lora_pool_backup the compressor frontiers saved across an adapted joint
-   * evaluation so a nonfinite fallback leaves every decoder intact. */
-  std::unique_ptr<gufo::hip::DeviceLoraPlan> lora, lora_retired;
-  float* lora_scratch = nullptr;
-  uint32_t* lora_status = nullptr;
-  float* lora_pool_backup = nullptr;
-  bool lora_nonfinite = false;
 };
 
 namespace {
@@ -1092,95 +1081,6 @@ const float* f32(const ds41_decoder* d, const ds41_tensor* t) {
   return (const float*)dev(d, t);
 }
 
-/* Rows whose LoRA rank vectors the decoder's scratch holds: every batch that
- * takes the decode paths. */
-constexpr uint32_t kLoraRows =
-    std::max<uint32_t>(DS41_DECODER_MAX_SPECULATIVE, DS41_DECODER_MAX_JOINT);
-static_assert(kDecodeRows <= kLoraRows && kPromptDecodeRows <= kLoraRows);
-
-size_t lora_site(uint32_t il, ds41_lora_site site) {
-  return (size_t)il * DS41_N_LORA_SITES + site;
-}
-
-/* Decode and verification rows must not depend on their batch, as with the
- * base projections. */
-gufo::hip::LowRankRegime lora_regime(const ds41_decoder* d, uint32_t n) {
-  return n <= d->decode_rows ? gufo::hip::LowRankRegime::SmallRows
-                             : gufo::hip::LowRankRegime::Matrix;
-}
-
-/* Runs the plan's launches. Evaluations report errors by return value: an
- * exception would skip the state their callers restore. */
-template<typename Launch>
-bool lora_launch(const ds41_decoder* d, Launch&& launch) {
-  if (!d->lora)
-    return true;
-  try {
-    launch(*d->lora);
-    return true;
-  } catch (const std::exception& e) {
-    fprintf(stderr, "ds41: LoRA update failed: %s\n", e.what());
-    return false;
-  }
-}
-
-/* Adds the request's updates of layer il's dense projection `site` to its n
- * output rows y, from the projection's input rows x (FP16 with x_half). */
-bool lora_add(const ds41_decoder* d, uint32_t il, ds41_lora_site site,
-              const float* x, bool x_half, float* y, uint32_t n) {
-  return lora_launch(d, [&](const gufo::hip::DeviceLoraPlan& plan) {
-    const size_t at = lora_site(il, site);
-    if (x_half)
-      plan.AddFp16(at, x, y, n, lora_regime(d, n), nullptr);
-    else
-      plan.Add(at, x, y, n, lora_regime(d, n), nullptr);
-  });
-}
-
-/* Records the plan's last use, also when an evaluation fails part way. */
-std::optional<gufo::hip::DeviceLoraPlan::Submission> lora_submission(
-    const ds41_decoder* d) {
-  std::optional<gufo::hip::DeviceLoraPlan::Submission> submission;
-  if (d->lora)
-    submission.emplace(*d->lora, nullptr);
-  return submission;
-}
-
-/* Queues the nonfinite-logit check for the n rows of d->logits (adapted
- * targets only). When `target` is non-null (row_argmax already populated by
- * ds41_v41_argmax_rows), nonfinite rows overwrite their token with
- * UINT32_MAX (-1) in place so the caller's single argmax copy detects them
- * without an extra sync; otherwise d->lora_status is zeroed and written. */
-bool lora_queue_check(const ds41_decoder* d, uint32_t n, uint32_t* target) {
-  if (!d->lora)
-    return true;
-  if (n > kLogitRows)
-    return false;
-  if (target == nullptr) {
-    if (hipMemsetAsync(d->lora_status, 0, n * sizeof(uint32_t), nullptr) !=
-        hipSuccess)
-      return false;
-    target = d->lora_status;
-  }
-  d->lora->check_logits(d->logits, target, n, DS41_N_VOCAB, nullptr);
-  return true;
-}
-
-/* Reads back d->lora_status after lora_queue_check(..., nullptr). */
-bool lora_read_status(ds41_decoder* d, uint32_t n) {
-  if (!d->lora)
-    return true;
-  if (n > kLogitRows)
-    return false;
-  uint32_t status[kLogitRows] = {};
-  if (hipMemcpy(status, d->lora_status, n * sizeof(uint32_t),
-                hipMemcpyDeviceToHost) != hipSuccess)
-    return false;
-  d->lora_nonfinite =
-      std::any_of(status, status + n, [](uint32_t s) { return s != 0; });
-  return !d->lora_nonfinite;
-}
-
 const float* layer_freq(const ds41_decoder* d, uint32_t il) {
   return ds41_layer_compress_ratio(il) ? d->freq_compress : d->freq_plain;
 }
@@ -1255,9 +1155,7 @@ bool engram(ds41_decoder* d, uint32_t il, HostRows rows, uint32_t n) {
                                 (n - lo) * row_bytes, hipMemcpyHostToDevice,
                                 0) != hipSuccess))
     return false;
-  if (!linear(d, l->engram_kv, d->engram_in, d->engram_kv, n) ||
-      !lora_add(d, il, DS41_LORA_ENGRAM_KV, d->engram_in, false, d->engram_kv,
-                n))
+  if (!linear(d, l->engram_kv, d->engram_in, d->engram_kv, n))
     return false;
   return ds41_v41_engram_gate(d->h, d->engram_kv, f32(d, l->engram_gate), kHc,
                               kDim, DS41_RMS_EPS, n) == 0;
@@ -1331,39 +1229,6 @@ bool store_window(LayerState& s, const float* rows, uint32_t pos0, uint32_t n) {
   CopyQueue q;
   queue_window(q, s, rows, pos0, n);
   return q.flush();
-}
-
-/* Saves (restore == false) or restores (restore == true) the unfinished
- * compressor frontiers (pos % ratio slots) of every decoder in `ds`. Only
- * needed for adapted joint evaluations, which may return 3 without committing
- * and fall back to per-session evaluations. */
-bool lora_joint_pools(ds41_decoder* const* ds, uint32_t count, bool restore) {
-  CopyQueue q;
-  for (uint32_t i = 0; i < count; i++) {
-    ds41_decoder* d = ds[i];
-    uint64_t offset = 0;
-    for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
-      LayerState& s = d->layer[il];
-      const uint32_t ratio = ds41_layer_compress_ratio(il);
-      if (!s.pool_kv || ratio < 2)
-        continue;
-      const uint32_t pending = d->pos % ratio;
-      if (pending > 0) {
-        const uint64_t floats = (uint64_t)pending * kHeadDim;
-        float* bak_kv = d->lora_pool_backup + offset;
-        float* bak_score = bak_kv + (uint64_t)ratio * kHeadDim;
-        if (restore) {
-          q.add(s.pool_kv, bak_kv, floats);
-          q.add(s.pool_score, bak_score, floats);
-        } else {
-          q.add(bak_kv, s.pool_kv, floats);
-          q.add(bak_score, s.pool_score, floats);
-        }
-      }
-      offset += 2 * (uint64_t)ratio * kHeadDim;
-    }
-  }
-  return q.list.count == 0 ? q.ok : q.flush();
 }
 
 /* Layer il's pending rows of a speculative buffer; `part` selects kv or score
@@ -1907,16 +1772,6 @@ bool attention(ds41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
   return gather_oa(false) && output_b(false);
 }
 
-/* attention() with the request's update of its output projection. */
-bool adapted_attention(ds41_decoder* d, uint32_t il, uint32_t n,
-                       const Joint* joint) {
-  return attention(d, il, n, joint) &&
-         lora_add(
-             d, il, DS41_LORA_ATTN_OUTPUT_B, d->oa,
-             attention_oa_half(d, &d->engine->weights->layer[il], n, joint),
-             d->attn_out, n);
-}
-
 /* Batched routed projections on the FP16 matrix cores (ds41_v41_routed_f16). */
 bool routed_f16_type(int type) {
   return type == (int)DS41_TENSOR_IQ1_S || type == (int)DS41_TENSOR_IQ1_M ||
@@ -2028,9 +1883,7 @@ bool shared_moe(ds41_decoder* d, const ds41_layer_weights* l, uint32_t n,
   if (tp && !tp_gather(d, sm, d->sm, n, DS41_N_FF_EXP,
                        ds41_tp_split::kSharedRows, sizeof(float)))
     return false;
-  return linear(d, l->ffn_down_shexp, d->sm, d->sd, n) &&
-         lora_add(d, (uint32_t)(l - d->engine->weights->layer),
-                  DS41_LORA_FFN_DOWN_SHEXP, d->sm, false, d->sd, n);
+  return linear(d, l->ffn_down_shexp, d->sm, d->sd, n);
 }
 
 /* Enqueues the next layer's router on this layer's FFN input (one layer
@@ -2735,22 +2588,7 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
   /* A streamed layer ran the shared expert beside its reads. */
   if (!d->engine->expert_store && !shared_moe(d, l, n, shared_x16))
     return false;
-  /* Each routed row takes its own expert's factors, from the down projection's
-   * input rows (weighted by the router). A batch adds a token's
-   * DS41_N_EXPERT_USED updates to the shared output, written once, instead of
-   * to each routed row; few rows finish sooner with a block per routed row. */
-  return lora_launch(d, [&](const gufo::hip::DeviceLoraPlan& plan) {
-    const size_t site = lora_site(il, DS41_LORA_FFN_DOWN_EXPS);
-    if (small)
-      plan.AddIndexed(site, d->mid6, d->down6, (uint32_t)rows,
-                      {.experts = d->route_ids,
-                       .weights = nullptr,
-                       .compact_to_pair = nullptr},
-                      nullptr);
-    else
-      plan.AddSum(site, f16_down ? static_cast<const void*>(mid16) : d->mid6,
-                  f16_down, d->sd, n, (uint32_t)used, d->route_ids, nullptr);
-  });
+  return true;
 }
 
 /* The routed rows block()'s FFN close adds to sd: none on a TP2 rank, whose
@@ -2791,7 +2629,7 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
                                  kDim, eps, n) == 0) ||
         !sinkhorn(l->hc_attn_scale, l->hc_attn_base, d->pre[next], d->post,
                   d->comb) ||
-        !adapted_attention(d, il, n, joint) ||
+        !attention(d, il, n, joint) ||
         ds41_v41_hc_state_pass(d->attn_out, nullptr, 0, d->post, d->comb, d->h,
                                d->h2, d->pre[next], f32(d, l->ffn_norm), d->xn,
                                f32(d, l->hc_ffn_fn), d->mixes, kHc, kDim, eps,
@@ -2853,7 +2691,7 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
       (!entered &&
        ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm),
                                  d->xn, kHc, kDim, eps, n)) ||
-      !adapted_attention(d, il, n, joint) || !join_mix(d, n) ||
+      !attention(d, il, n, joint) || !join_mix(d, n) ||
       ds41_v41_hc_expand_collapse_norm(d->attn_out, d->h, d->post, d->comb,
                                        d->h2, d->pre[next], f32(d, l->ffn_norm),
                                        d->xn, kHc, kDim, eps, n))
@@ -3224,16 +3062,8 @@ ds41_decoder* ds41_decoder_create(ds41_engine* engine, uint32_t context) {
       (uint64_t)DS41_N_LAYER * DS41_DECODER_MAX_SPECULATIVE * kHeadDim;
   d->spec_window = ok ? alloc<float>(d->allocations, spec_floats) : nullptr;
   d->spec_pool = ok ? alloc<float>(d->allocations, 2 * spec_floats) : nullptr;
-  d->lora_scratch =
-      ok ? alloc<float>(d->allocations,
-                        (uint64_t)kLoraRows * gufo::hip::kLowRankMaxRank)
-         : nullptr;
-  d->lora_status = ok ? alloc<uint32_t>(d->allocations, kLogitRows) : nullptr;
-  d->lora_pool_backup = ok && pool_backup_floats > 0
-                            ? alloc<float>(d->allocations, pool_backup_floats)
-                            : nullptr;
-  ok = ok && d->spec_window && d->spec_pool && d->lora_scratch &&
-       d->lora_status && (pool_backup_floats == 0 || d->lora_pool_backup);
+  (void)pool_backup_floats;
+  ok = ok && d->spec_window && d->spec_pool;
   const std::vector<float> plain = rope_inv_freq(DS41_ROPE_FREQ_BASE, 0);
   const std::vector<float> compress =
       rope_inv_freq(DS41_COMPRESS_ROPE_FREQ_BASE, DS41_ROPE_ORIG_CTX);
@@ -3328,8 +3158,6 @@ void ds41_decoder_destroy(ds41_decoder* d) {
     (void)hipHostFree(d->pred_pinned);
   if (d->trace_pinned)
     (void)hipHostFree(d->trace_pinned);
-  d->lora.reset();  // waits for the plans' last launches
-  d->lora_retired.reset();
   for (void* p : d->allocations)
     (void)hipFree(p);
   delete d;
@@ -3632,7 +3460,6 @@ int ds41_decoder_reset(ds41_decoder* d) {
   d->spec_n = 0;
   d->feature_rows = 0;
   d->comp_layer = -1;
-  d->lora_nonfinite = false;
   d->engram_history.clear();
   return 0;
 }
@@ -3689,7 +3516,6 @@ int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
               ds41_decoder_layer_fn layer_fn, void* ctx) {
   if (!d)
     return 1;
-  d->lora_nonfinite = false;
   if (!tokens || n == 0 || n > ds41_decoder_batch_capacity(d) ||
       logit_rows > n || (logit_rows > kLogitRows && !logits) ||
       d->pos + n > d->context || d->spec_n)
@@ -3704,7 +3530,6 @@ int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
   for (uint32_t t = 0; t < n; t++)
     if (tokens[t] < 0 || tokens[t] >= (int)DS41_N_VOCAB)
       return 1;
-  const auto lora_use = lora_submission(d);
   const ds41_weights* w = d->engine->weights;
   const uint64_t hd = (uint64_t)kHc * kDim;
   const size_t history = d->engram_history.size();
@@ -3925,31 +3750,19 @@ int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
                       ds41_tp_split::kVocabRows, sizeof(float)));
       if (ok && d->argmax_out) {
         ok = ds41_v41_argmax_rows(d->logits, DS41_N_VOCAB, rows,
-                                  d->row_argmax + r) == 0 &&
-             lora_queue_check(d, rows,
-                              reinterpret_cast<uint32_t*>(d->row_argmax + r));
-      } else if (ok) {
-        ok = lora_queue_check(d, rows, nullptr);
+                                  d->row_argmax + r) == 0;
       }
       ok = ok &&
            (!logits || hipMemcpy(logits + (uint64_t)r * DS41_N_VOCAB, d->logits,
                                  (uint64_t)rows * DS41_N_VOCAB * sizeof(float),
                                  hipMemcpyDeviceToHost) == hipSuccess);
-      if (ok && !d->argmax_out)
-        ok = lora_read_status(d, rows);
     }
     if (ok && d->argmax_out) {
       ok = hipMemcpy(d->argmax_out, d->row_argmax, logit_rows * sizeof(int32_t),
                      hipMemcpyDeviceToHost) == hipSuccess;
-      if (ok && d->lora &&
-          std::any_of(d->argmax_out, d->argmax_out + logit_rows,
-                      [](int32_t id) { return id < 0; })) {
-        d->lora_nonfinite = true;
-        ok = false;
-      }
     }
   }
-  ok = ok && ((logit_rows && (logits || d->argmax_out || d->lora)) ||
+  ok = ok && ((logit_rows && (logits || d->argmax_out)) ||
               hipDeviceSynchronize() == hipSuccess);
   /* A TP2 rank's queued exchanges have all run once the stream drained. */
   if (ds41_tp* tp = d->engine->tp) {
@@ -4091,8 +3904,6 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
   if (!ds || !tokens || !ns || count == 0 || !ds[0] || ds[0]->engine->tp)
     return 1;
   ds41_decoder* lead = ds[0];
-  if (lead)
-    lead->lora_nonfinite = false;
   uint32_t total = 0;
   for (uint32_t i = 0; i < count; i++) {
     ds41_decoder* d = ds[i];
@@ -4105,8 +3916,7 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
     for (uint32_t t = 0; t < ns[i]; t++)
       if (tokens[i][t] < 0 || tokens[i][t] >= (int)DS41_N_VOCAB)
         return 1;
-    if (d->shared != lead->shared ||
-        !gufo::hip::DeviceLoraPlan::Compatible(d->lora.get(), lead->lora.get()))
+    if (d->shared != lead->shared)
       return 2;
     for (uint32_t t = 0; t < ns[i]; t++)
       if (is_image(d, tokens[i][t]))
@@ -4116,12 +3926,8 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
   if (total > DS41_DECODER_MAX_JOINT)
     return 2;
   sync_views(lead);
-  const auto lora_use = lora_submission(lead);
   const ds41_weights* w = lead->engine->weights;
   const uint64_t hd = (uint64_t)kHc * kDim;
-  const bool backup_pools = lead->lora != nullptr;
-  if (backup_pools && !lora_joint_pools(ds, count, false))
-    return 1;
 
   /* Engram rows, [layer][row][column], from each session's history. */
   std::vector<uint32_t> first(count);
@@ -4223,11 +4029,7 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
   if (ok && argmax) {
     ok = ensure_row_argmax(lead) &&
          ds41_v41_argmax_rows(lead->logits, DS41_N_VOCAB, total,
-                              lead->row_argmax) == 0 &&
-         lora_queue_check(lead, total,
-                          reinterpret_cast<uint32_t*>(lead->row_argmax));
-  } else if (ok) {
-    ok = lora_queue_check(lead, total, nullptr);
+                              lead->row_argmax) == 0;
   }
   bool copied_any = false;
   for (uint32_t i = 0; i < count && ok; i++)
@@ -4241,19 +4043,11 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
   if (ok && argmax) {
     ok = hipMemcpy(ids, lead->row_argmax, total * sizeof(int32_t),
                    hipMemcpyDeviceToHost) == hipSuccess;
-    if (ok && lead->lora &&
-        std::any_of(ids, ids + total, [](int32_t id) { return id < 0; })) {
-      lead->lora_nonfinite = true;
-      ok = false;
-    }
-  } else if (ok) {
-    ok = lora_read_status(lead, total);
   }
   for (uint32_t i = 0; i < count && ok && argmax; i++)
     if (argmax[i])
       memcpy(argmax[i], ids + first[i], ns[i] * sizeof(int32_t));
-  ok = ok && (copied_any || argmax || lead->lora ||
-              hipDeviceSynchronize() == hipSuccess);
+  ok = ok && (copied_any || argmax || hipDeviceSynchronize() == hipSuccess);
   const uint64_t gen = ok ? ++lead->shared->logits_gen : 0;
   for (uint32_t i = 0; i < count; i++) {
     ds41_decoder* d = ds[i];
@@ -4276,38 +4070,7 @@ int ds41_decoder_eval_joint(ds41_decoder* const* ds, const int* const* tokens,
     d->pos += ns[i];
     d->spec_n = ns[i];
   }
-  if (!ok && lead->lora_nonfinite) {
-    lead->lora_nonfinite = false;
-    if (backup_pools && !lora_joint_pools(ds, count, true))
-      return 1;
-    return 3;
-  }
   return ok ? 0 : 1;
-}
-
-bool ds41_decoder_install_lora(
-    ds41_decoder* d, const gufo::hip::DeviceLoraModel& model,
-    std::shared_ptr<const gufo::ext::TextLoraSelection> selection) {
-  const bool changed = gufo::hip::DeviceLoraPlan::Install(
-      d->lora, d->lora_retired, model, (size_t)DS41_N_LAYER * DS41_N_LORA_SITES,
-      std::move(selection),
-      {d->lora_scratch, (size_t)kLoraRows * gufo::hip::kLowRankMaxRank});
-  if (changed)
-    d->lora_nonfinite = false;
-  return changed;
-}
-
-gufo::hip::DeviceLoraPlan* ds41_decoder_lora(const ds41_decoder* d) {
-  return d ? d->lora.get() : nullptr;
-}
-
-bool ds41_decoder_lora_nonfinite(const ds41_decoder* d) {
-  return d && d->lora_nonfinite;
-}
-
-void ds41_decoder_clear_lora_nonfinite(ds41_decoder* d) {
-  if (d)
-    d->lora_nonfinite = false;
 }
 
 int ds41_decoder_commit(ds41_decoder* d, uint32_t keep) {

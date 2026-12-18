@@ -101,10 +101,10 @@ if(TARGET gufo_deepseek41flash_hip)
       kernels/rocm/ds41_routed_f16.hip.cpp
   )
   target_compile_definitions(gufo_deepseek41flash_hip PRIVATE
-    _GNU_SOURCE
+    $<$<NOT:$<BOOL:${WIN32}>>:_GNU_SOURCE>
     DS41_ROCM_BUILD=1)
   target_compile_options(gufo_deepseek41flash_hip PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only>
+    $<$<COMPILE_LANGUAGE:CXX>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only>
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_deepseek41flash_hip PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
@@ -125,11 +125,12 @@ gufo_extension_target(
     gufo_deepseek41flash_hip
     gufo_deepseek41flash
     gufo_ext_runtime
+    gufo_ext_core
     gufo_ext_hip
 )
 if(TARGET gufo_deepseek41flash_text)
   target_compile_options(gufo_deepseek41flash_text PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CXX>:${GUFO_CLANG_OPTION}-O3>
   )
 endif()
 
@@ -174,7 +175,7 @@ function(_deepseek41flash_test name labels)
 endfunction()
 
 _deepseek41flash_test(chat_template "cpu;tokenization"
-  LINK_LIBRARIES gufo_deepseek41flash gufo_test_source_path)
+  LINK_LIBRARIES gufo_deepseek41flash)
 _deepseek41flash_test(text_contract "cpu;tools"
   LINK_LIBRARIES gufo_deepseek41flash)
 _deepseek41flash_test(tp_plan "cpu;tp"
@@ -202,12 +203,6 @@ foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
   _deepseek41flash_test(${name} "hip;gpu;rdna35;quality"
     LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 endforeach()
-# Needs a model: GUFO_DS41_MODEL, or the first argument.
-_deepseek41flash_test(text_lora "hip;gpu;rdna35;external-model"
-  LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
-if(TEST deepseek41flash.text_lora)
-  set_tests_properties(deepseek41flash.text_lora PROPERTIES RUN_SERIAL TRUE)
-endif()
 if(TARGET deepseek41flash_mmq_typed_test)
   target_link_libraries(deepseek41flash_mmq_typed_test PRIVATE
     gufo_deepseek41flash_mmq)

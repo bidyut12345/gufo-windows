@@ -415,7 +415,7 @@ bool PagePool::SettleRemaps() {
     aliases = scratch_used_;
   }
   if (RemapBarrier::Pending() || !work.empty())
-    RemapBarrier::Settle();
+    (void)RemapBarrier::Settle();
   bool ok = true;
   // The copies read aliases this thread unmaps right after: other threads'
   // device work stays held back until both are done.

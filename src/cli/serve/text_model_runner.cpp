@@ -282,7 +282,7 @@ struct TextRunnerPool::Impl {
     {
       const auto resources = validated.runner->ResourceClaim();
       const auto automatic =
-          resources.retained_snapshot_capacity_bytes.value_or(0);
+          ext::AutomaticRetainedBytes(resources, state_count);
       const auto ceiling =
           resources.retained_snapshot_ceiling_bytes.value_or(automatic);
       const auto requested =
@@ -305,7 +305,7 @@ struct TextRunnerPool::Impl {
             validated.runner, state_count, std::min(requested, ceiling),
             disk_cache_options, !ram_cache_options.capacity_bytes,
             std::max(ceiling, ComponentTextCache::kOffMetadataBytes),
-            ram_cache_options.enabled);
+            ram_cache_options.enabled, resources.expert_cache);
       } catch (const cache::ResourceExhausted&) {
         throw std::runtime_error(
             "the RAM cache budget was exhausted while preparing " +

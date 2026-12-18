@@ -96,7 +96,7 @@ std::shared_ptr<Region> Region::Create(
       region->unmapped_at_.resize(reserved / kPageBytes);
       // Sessions are created at load and between requests, never mid-pass.
       if (!RemapBarrier::Clean(freed_at.load(std::memory_order_acquire)))
-        RemapBarrier::Settle();
+        (void)RemapBarrier::Settle();
       // Pages belong to one segment each when segments start on a page.
       region->shareable_ =
           shape.segments == 1 || region->stride_ % kPageBytes == 0;

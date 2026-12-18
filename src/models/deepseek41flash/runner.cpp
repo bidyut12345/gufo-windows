@@ -9,10 +9,7 @@
 #include <cstdint>
 #include <exception>
 #include <gufo/ext/component_cache_resources.hpp>
-#include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/experimental/expert_stream.hpp>
-#include <gufo/ext/experimental/text_tp.hpp>
-#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
@@ -401,29 +398,6 @@ public:
     };
   }
 
-  /// Installs the request's adapter selection. A changed one resets a
-  /// populated continuation, which belongs to the previous selection.
-  void InstallLora(std::shared_ptr<const TextLoraSelection> selection) {
-    const bool changed = session_->InstallLora(selection);
-    auto previous = std::exchange(selection_, std::move(selection));
-    if (!changed || (session_->Position() == 0 && position_ == 0))
-      return;
-    if (!adapter_->Invalidate(*slot_)) {
-      // The evaluated state still belongs to the previous selection: keep
-      // its plan, so a later request with this selection resets it.
-      try {
-        (void)session_->InstallLora(previous);
-        selection_ = std::move(previous);
-      } catch (...) {
-        // Without the old plan, drop the state the new one cannot use.
-        session_->Invalidate();
-        position_ = 0;
-      }
-      throw std::runtime_error("DeepSeek cannot reset a changed selection");
-    }
-    position_ = 0;
-  }
-
   [[nodiscard]] Session& session() const { return *session_; }
   [[nodiscard]] ContinuationAdapter& adapter() const { return *adapter_; }
   [[nodiscard]] cache::Slot& slot() const { return *slot_; }
@@ -455,8 +429,6 @@ private:
   cache::Slot* slot_{};
   std::shared_ptr<WidePrefill> wide_;
   std::size_t position_{0};
-  // The selection the session's plan was installed from.
-  std::shared_ptr<const TextLoraSelection> selection_;
   std::shared_ptr<const vision::Prompt> images_;
   std::map<std::size_t, std::shared_ptr<const vision::Encoder::Embedding>>
       embeddings_;
@@ -507,30 +479,15 @@ std::vector<int> DeepSeekEngineTokens(std::span<const TextRunnerToken> tokens) {
   return converted;
 }
 
-// Throws a failed evaluation's error; an adapted target's nonfinite logits
-// have their own type.
-[[noreturn]] void ThrowEvaluationError(const Session& session,
-                                       std::string_view what,
+// Throws a failed evaluation's error.
+[[noreturn]] void ThrowEvaluationError(const Session&, std::string_view what,
                                        const std::string& error) {
-  if (session.NonfiniteLogits())
-    hip::ReportNonfiniteLora(nullptr);
   throw std::runtime_error("DeepSeek " + std::string(what) +
                            " failed: " + error);
 }
 
-class DeepSeekTextRunner final : public HipTextModelRunner,
-                                 public ext::experimental::TpTextRunner,
-                                 public TextLoraCapability {
+class DeepSeekTextRunner final : public HipTextModelRunner {
 public:
-  TextLoraCapability* TextLora() override { return this; }
-  TextLoraRegistration Register(const std::string& path) override {
-    return lora_factors_.Track([&] { return model_->RegisterLora(path); });
-  }
-  void Install(
-      TextRunnerState& state,
-      std::shared_ptr<const TextLoraSelection> selection) const override {
-    RequireDeepSeekState(state).InstallLora(std::move(selection));
-  }
   [[nodiscard]] std::string ToolDialectId() const override {
     return std::string(kToolDialectId);
   }
@@ -739,16 +696,8 @@ public:
       return std::nullopt;
     }
     TextPreparedPrompt prepared{DeepSeekRunnerTokens(tokens), nullptr, stable};
-    // A streamed pass keeps a checkpoint it covers at no cost (in-pass
-    // checkpoints): offer one kEditTail tokens before the end, which a prompt
-    // with an edited last message continues. One nearer the end would hold
-    // decoder rows, or miss a prompt the edit made shorter.
-    if (model_->ExpertStore() != nullptr && tokens.size() > kEditTail)
-      prepared.shared_prefix_tokens = (tokens.size() - kEditTail) / 2 * 2;
     return prepared;
   }
-
-  static constexpr std::size_t kEditTail = 256;
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
@@ -1166,8 +1115,7 @@ public:
     std::vector<TextDecodeStep> steps(decodes.size());
     for (std::size_t index = 0; index < decodes.size(); ++index) {
       if (nonfinite[index]) {
-        hip::ReportNonfiniteLora(&steps[index].failure);
-        continue;
+        throw std::runtime_error("DeepSeek DSpark batch failed with nonfinite logits");
       }
       if (emitted[index].empty()) {
         throw std::runtime_error("DeepSeek DSpark batch produced no tokens");
@@ -1224,14 +1172,6 @@ public:
       throw std::invalid_argument(
           "DeepSeek batched decode requires two to eight sessions");
     }
-    // Sessions advance one at a time either way; the base reports an adapted
-    // session's failure to its own request.
-    if (std::ranges::any_of(advances, [](const auto& advance) {
-          return RequireDeepSeekState(advance.state.get()).session().Adapted();
-        })) {
-      TextModelRunner::AdvanceBatch(advances);
-      return;
-    }
 
     std::array<SessionBatchItem, 8> items{};
     std::array<DeepSeekTextRunnerState*, 8> states{};
@@ -1272,49 +1212,6 @@ public:
   }
 
   void Idle() const override { wide_->Idle(); }
-
-  // A TP2 step is one DSpark cycle: the rank holding the drafter chooses
-  // its width and shares the block (ds41_sessions_dspark_step_batch), so the
-  // plan only marks the step as a cycle.
-  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
-      TextRunnerState&, std::size_t max_tokens, const sampling::SamplerState&,
-      std::size_t) const override {
-    if (!use_dspark_ || max_tokens < 2)
-      return std::nullopt;
-    return 1u;
-  }
-  [[nodiscard]] TextDecodeStep DecodeStepPlanned(
-      TextRunnerState& state, std::size_t max_tokens,
-      sampling::SamplerState& sampler, std::uint32_t) const override {
-    return DecodeStep(state, max_tokens, sampler);
-  }
-
-  [[nodiscard]] std::string TpModelIdentity() const override {
-    return tp_identity_;
-  }
-  void SetTpModelIdentity(std::string identity) {
-    tp_identity_ = std::move(identity);
-  }
-  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
-                                      std::string* error) const override {
-    const auto& communicator = model_->TpCommunicator();
-    return !communicator || communicator->BeginOperation(index, error);
-  }
-  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
-                                    std::string* error) const override {
-    const auto& communicator = model_->TpCommunicator();
-    return !communicator || communicator->EndOperation(index, error);
-  }
-  void AbortTpOperation(std::string_view reason) const noexcept override {
-    const auto& communicator = model_->TpCommunicator();
-    if (!communicator)
-      return;
-    try {
-      communicator->Abort(std::string(reason));
-    } catch (...) {
-      communicator->Abort({});
-    }
-  }
 
 private:
   [[nodiscard]] bool tp() const noexcept {
@@ -1473,9 +1370,7 @@ private:
   std::size_t ram_share_bytes_;
   std::size_t sessions_;
   TemplateRelease release_;
-  std::string tp_identity_;  // TpModelIdentity: empty off a TP2 pair
   cache::Identity component_identity_;
-  hip::ResidentLoraFactors lora_factors_;
 };
 
 // Hashes and uploads the sidecar at load, so the first image request pays
@@ -1670,7 +1565,6 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
         options.speculative.max_draft_tokens, std::move(model_fingerprint),
         std::move(support_fingerprint), std::move(vision), ram_share,
         options.session_count, release);
-    runner->SetTpModelIdentity(std::move(tp_identity));
     return runner;
   } catch (const std::exception& e) {
     set_error(std::string("DeepSeek V4.1 load failed: ") + e.what());
@@ -1683,29 +1577,6 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
 std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTextRunner(
     const ext::TextRunnerOptions& options, std::string* error) {
   return CreateRunner(options, nullptr, error);
-}
-
-std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTpTextRunner(
-    const ext::TextRunnerOptions& options,
-    const ext::experimental::TpPair& pair, std::string* error) {
-  const auto fail = [&](std::string message) {
-    if (error != nullptr)
-      *error = std::move(message);
-    return nullptr;
-  };
-  if (pair.world_size != 2 || pair.rank > 1 || pair.bootstrap == nullptr)
-    return fail(
-        "DeepSeek V4.1 runs TP with two ranks over an RDMA "
-        "communicator");
-  if (!options.vision_model_path.empty())
-    return fail("DeepSeek V4.1 TP=2 does not take image input yet");
-  auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
-  if (communicator == nullptr)
-    return nullptr;
-  server::Logger::Info(
-      "tp", "event=tp_communicator rank=" + std::to_string(pair.rank) + " " +
-                communicator->Describe());
-  return CreateRunner(options, std::move(communicator), error);
 }
 
 }  // namespace gufo::models::deepseek_v41_flash

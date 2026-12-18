@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/core/hip/transfer_pool.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -127,6 +128,11 @@ hipError_t CopySnapshotToHost(void* destination, const void* source,
 hipError_t CopySnapshotToDevice(void* destination, const void* source,
                                 std::size_t bytes, hipStream_t stream) {
   return CopySnapshot(destination, source, bytes, stream, false);
+}
+
+hipError_t CopySnapshotToDevice(void* destination, const void* source,
+                                std::size_t bytes, TransferStream& transfer) {
+  return CopySnapshotToDevice(destination, source, bytes, transfer.Native());
 }
 
 }  // namespace gufo::hip

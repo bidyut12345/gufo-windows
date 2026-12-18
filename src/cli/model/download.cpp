@@ -109,6 +109,9 @@ struct Job {
   bool hashing = false;
   bool finished = false;
   bool verified_once = false;
+  bool needs_allocate = false;
+  std::uint64_t url_generation = 0;
+  int url_refresh_attempts = 0;
 };
 
 class Downloader;
@@ -119,6 +122,7 @@ struct Transfer {
                                                            curl_easy_cleanup};
   Job* job = nullptr;
   Chunk* chunk = nullptr;  // null while resolving
+  std::uint64_t url_generation = 0;
   std::vector<char> buffer;
   bool rejected = false;    // wrong status or more bytes than requested
   std::uint64_t total = 0;  // Content-Range total, while resolving
@@ -148,6 +152,7 @@ public:
     fs::create_directories(store_ / "blobs");
     fs::create_directories(store_ / "downloads");
     std::uint64_t needed = 0;
+    std::uint64_t disk_needed = 0;
     for (const auto& item : items) {
       if (Present(item))
         continue;
@@ -159,9 +164,11 @@ public:
                         item.revision + "/" + Escape(Scratch(), item.path);
       if (Reuse(job))
         continue;
-      Prepare(job);
+      Plan(job);
       for (const auto& chunk : job.chunks)
         needed += chunk.end - chunk.cursor;
+      if (job.needs_allocate)
+        disk_needed += job.item.size;
     }
     if (jobs_.empty())
       return;
@@ -170,10 +177,14 @@ public:
                 << Bytes(reused_bytes_) << ") from " << HubCache().string()
                 << "\n";
     const auto space = fs::space(store_);
-    if (space.available < needed)
-      throw std::runtime_error("downloading needs " + Bytes(needed) + ", but " +
-                               store_.string() + " has " +
+    if (space.available < disk_needed)
+      throw std::runtime_error("downloading needs " + Bytes(disk_needed) +
+                               ", but " + store_.string() + " has " +
                                Bytes(space.available) + " free");
+    for (auto& job : jobs_) {
+      if (!job.hashing && !job.finished)
+        Allocate(job);
+    }
     total_ = needed;
     started_ = Clock::now();
     reported_ = started_;
@@ -224,10 +235,14 @@ private:
     return true;
   }
 
-  // Splits the file into ranges and recovers the ones a previous run wrote.
-  void Prepare(Job& job) {
+  // Splits the file into ranges and recovers the ones a previous run wrote,
+  // deferring preallocation until after the disk-space check.
+  void Plan(Job& job) {
     const auto size = job.item.size;
     const auto chunk = options_.chunk_bytes;
+    job.chunks.clear();
+    job.done = 0;
+    job.needs_allocate = false;
     job.ranged = size > chunk;
     for (std::uint64_t begin = 0; begin < size; begin += chunk)
       job.chunks.push_back({begin, std::min(size, begin + chunk), begin});
@@ -268,12 +283,19 @@ private:
       // A new file: the old one may be a hard link into the Hugging Face
       // cache, which must not be truncated.
       fs::remove(job.part, ec);
+      job.needs_allocate = true;
+    } else if (job.done > 0) {
+      std::cerr << "Resuming " << job.item.path << "\n";
+    }
+  }
+
+  void Allocate(Job& job) {
+    if (job.needs_allocate) {
       {
         std::ofstream create(job.part, std::ios::binary | std::ios::trunc);
       }
-      fs::resize_file(job.part, size);
-    } else if (job.done > 0) {
-      std::cerr << "Resuming " << job.item.path << "\n";
+      fs::resize_file(job.part, job.item.size);
+      job.needs_allocate = false;
     }
     if (job.chunks.empty() || job.done == job.chunks.size())
       StartHash(job);
@@ -325,7 +347,8 @@ private:
     job.verified_once = true;
     fs::remove(job.part, ec);
     total_ += job.item.size;
-    Prepare(job);
+    Plan(job);
+    Allocate(job);
   }
 
   CURL* Scratch() {
@@ -406,6 +429,7 @@ private:
       throw std::runtime_error("cannot write " + transfer.job->part.string());
     transfer.chunk->cursor += transfer.buffer.size();
     done_bytes_ += transfer.buffer.size();
+    transfer.job->url_refresh_attempts = 0;
     transfer.buffer.clear();
   }
 
@@ -461,6 +485,7 @@ private:
     auto transfer = std::make_unique<Transfer>();
     transfer->job = &job;
     transfer->chunk = &chunk;
+    transfer->url_generation = job.url_generation;
     // A ranged file goes straight to its CDN location, without the token.
     transfer->easy = job.ranged ? Easy(*transfer, job.url, false)
                                 : Easy(*transfer, job.resolve_url, true);
@@ -543,6 +568,7 @@ private:
         curl_easy_getinfo(transfer.easy.get(), CURLINFO_EFFECTIVE_URL,
                           &effective);
         job.url = effective != nullptr ? effective : job.resolve_url;
+        job.resolve_attempts = 0;
         return;
       }
       if (status == 401 || status == 403 || status == 404 ||
@@ -569,10 +595,17 @@ private:
       // A short body without an error: retry the remainder.
     } else if (job.ranged &&
                (status == 401 || status == 403 || status == 410)) {
-      // The signed CDN location expired: resolve the file again.
-      if (job.url.empty() || ++job.resolve_attempts > kMaximumAttempts)
+      if (transfer.url_generation != job.url_generation)
+        return;
+      if (++job.url_refresh_attempts > kMaximumAttempts)
         throw std::runtime_error(Describe(transfer, code, status));
+      // The signed CDN location expired: resolve the file again.
+      ++job.url_generation;
       job.url.clear();
+      job.resolve_not_before = job.url_refresh_attempts > 1
+                                   ? Backoff(job.url_refresh_attempts - 1)
+                                   : Clock::time_point{};
+      return;
     } else if (status == 401 || status == 403 || status == 404 ||
                status == 416) {
       throw std::runtime_error(Describe(transfer, code, status));

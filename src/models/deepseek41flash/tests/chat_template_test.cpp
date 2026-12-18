@@ -17,8 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include "tests/support/source_path.hpp"
-
 namespace {
 
 using gufo::ReasoningEffort;
@@ -100,7 +98,7 @@ std::unique_ptr<gufo::core::GgufReader> MetadataGguf(
 }
 
 std::string ReadFile(const char* compiled) {
-  std::ifstream file(gufo::testing::SourcePath(compiled), std::ios::binary);
+  std::ifstream file(compiled, std::ios::binary);
   return {std::istreambuf_iterator<char>(file), {}};
 }
 
@@ -421,7 +419,7 @@ int CheckFixture(const char* compiled,
                  gufo::models::deepseek_v41_flash::TemplateRelease release,
                  std::size_t* cases) {
   namespace ds41 = gufo::models::deepseek_v41_flash;
-  std::ifstream file(gufo::testing::SourcePath(compiled), std::ios::binary);
+  std::ifstream file(compiled, std::ios::binary);
   if (!file) {
     std::cerr << "cannot open " << compiled << "\n";
     return 1;

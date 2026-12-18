@@ -21,6 +21,9 @@ namespace gufo::ext {
 [[nodiscard]] std::uint64_t CgroupAvailableBytes(
     const std::filesystem::path& root, std::string_view membership_text,
     std::uint64_t host_available);
+/// Host RAM still available, after cgroup limits. Unified-memory device
+/// allocations draw from the same RAM, so HIP's device capacity is not used.
+[[nodiscard]] std::uint64_t HostAvailableBytes();
 /// Automatic snapshot budget: half the host RAM available after loading
 /// (excluding free CMA pages), after cgroup limits.
 [[nodiscard]] std::size_t HostSnapshotBudgetBytes();

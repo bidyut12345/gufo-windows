@@ -167,7 +167,7 @@ bool ScratchArena::MapTransient(std::string* error) {
   // has been idle (RemapBarrier): wait for that before the pass uses the
   // rows. About 0.5 ms, once per wide pass.
   if (!transient_runs_.empty() && !RemapBarrier::Clean(released_at_))
-    RemapBarrier::Settle();
+    (void)RemapBarrier::Settle();
   return true;
 }
 

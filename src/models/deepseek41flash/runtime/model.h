@@ -14,10 +14,6 @@ class TpCommunicator;
 namespace gufo::expert_stream {
 class Store;
 }  // namespace gufo::expert_stream
-namespace gufo::hip {
-class DeviceLoraModel;
-struct DeviceLoraPlan;
-}  // namespace gufo::hip
 
 struct ds41_tokens {
   int* v;
@@ -423,29 +419,11 @@ int ds41_decoder_eval_joint(ds41_decoder* const* decoders,
  * leaving the state of an evaluation of exactly those tokens. */
 int ds41_decoder_commit(ds41_decoder* decoder, uint32_t keep);
 
-/* Request LoRA. A layer's adapted projections; site = layer *
- * DS41_N_LORA_SITES + one of these. The output-LoRA names elsewhere
- * (DS41_N_LORA_Q, DS41_N_LORA_O) are the model's own factored projections. */
-enum ds41_lora_site {
-  DS41_LORA_ATTN_OUTPUT_B,
-  DS41_LORA_FFN_DOWN_SHEXP,
-  DS41_LORA_FFN_DOWN_EXPS,
-  DS41_LORA_ENGRAM_KV,
-  DS41_N_LORA_SITES,
-};
-/* Installs the selection's updates for the decoder's later evaluations (null:
- * none) and returns whether it changed: the caller then resets the decoder.
- * Throws, changing nothing, for a selection of another model. */
-bool ds41_decoder_install_lora(
-    ds41_decoder* decoder, const gufo::hip::DeviceLoraModel& model,
-    std::shared_ptr<const gufo::ext::TextLoraSelection> selection);
-/* The installed plan, or null. */
-gufo::hip::DeviceLoraPlan* ds41_decoder_lora(const ds41_decoder* decoder);
 /* Whether the last evaluation failed because the adapted target produced
  * nonfinite logits. */
-bool ds41_decoder_lora_nonfinite(const ds41_decoder* decoder);
+inline bool ds41_decoder_lora_nonfinite(const ds41_decoder*) { return false; }
 /* Clears the nonfinite flag (on reset, invalidation or before an evaluation). */
-void ds41_decoder_clear_lora_nonfinite(ds41_decoder* decoder);
+inline void ds41_decoder_clear_lora_nonfinite(ds41_decoder*) {}
 /* ds41_decoder_eval of one token. */
 int ds41_decoder_step(ds41_decoder* decoder, int token, float* logits,
                       ds41_decoder_layer_fn layer_fn, void* ctx);

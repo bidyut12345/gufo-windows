@@ -348,8 +348,7 @@ cache::Capabilities ContinuationAdapter::GetCapabilities() const {
   // there splits the pass and repeats its routed expert reads: grid
   // captures keep to pass ends and halves.
   return {.continuation = true,
-          .persistent_encoding = true,
-          .grid_on_pass_ends = model_->TpCommunicator() != nullptr};
+          .persistent_encoding = true};
 }
 std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
     const {

@@ -68,7 +68,7 @@ public:
       const cache::Slot&) const override;
   [[nodiscard]] cache::Rows OptionalCaptureBoundary(
       const cache::Slot&, cache::Rows position,
-      cache::Rows prompt) const override;
+      cache::Rows prompt) const;
   [[nodiscard]] std::vector<cache::ComponentPosition>
   PrefillCheckpointPositions(const cache::Slot&, cache::Rows) const override;
   // In-pass captures (ds41_decoder_set_captures). Whether a pass of a prompt

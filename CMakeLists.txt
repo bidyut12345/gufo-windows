@@ -322,6 +322,7 @@ add_subdirectory(src/mem)
 
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_mem_hip STATIC src/core/hip/state_page_pool.cpp
+    src/core/hip/address_space.cpp src/core/hip/remap_barrier_device.cpp
     src/core/hip/state_lendable_range.cpp src/core/hip/state_region.cpp
     src/core/hip/state_shared_page.cpp src/core/hip/scratch_arena.cpp
     src/core/hip/session_state.cpp)
@@ -451,6 +452,7 @@ endif()
 
 if (ENGINE_ENABLE_HIP)
   target_sources(gufo_core PRIVATE
+    src/core/hip/expert_stream/store.cpp
     src/core/hip/weight_upload.cpp
     src/core/speculative/speculative_verifier.cpp
   )

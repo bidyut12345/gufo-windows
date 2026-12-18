@@ -280,10 +280,14 @@ private:
     self.working_.Accept(static_cast<sampling::TokenId>(token));
   }
 
+  struct ConstraintRuntimeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
   static int Failure(void*) {
     try {
       throw;
-    } catch (const sampling::ConstraintRuntimeError&) {
+    } catch (const ConstraintRuntimeError&) {
       return 2;
     } catch (...) {
       return 1;
@@ -291,7 +295,7 @@ private:
   }
 
   [[noreturn]] static void Raise(void*, const char* message) {
-    throw sampling::ConstraintRuntimeError(message);
+    throw ConstraintRuntimeError(message);
   }
 
   static bool TryAcceptArgmax(void* ctx, int token) {

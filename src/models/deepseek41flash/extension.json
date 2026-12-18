@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "deepseek41flash",
   "version": "0.7.0",
-  "api_version": ">= 0.3.43",
+  "api_version": ">= 0.3.27",
   "entry": "deepseek41flash_register",
   "registration_target": "gufo_deepseek41flash",
   "depends": [],
@@ -368,13 +368,6 @@
       "role": "test"
     },
     "deepseek41flash_mmq_typed_test": {
-      "requires": [
-        "testing",
-        "hip"
-      ],
-      "role": "test"
-    },
-    "deepseek41flash_text_lora_test": {
       "requires": [
         "testing",
         "hip"
