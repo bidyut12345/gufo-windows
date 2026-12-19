@@ -828,7 +828,7 @@ void TpAdoption() {
   const auto* h = bridge.hook();
   int kind = 0;
   try {
-    throw gufo::sampling::ConstraintRuntimeError("grammar");
+    throw DsparkSamplerBridge::ConstraintRuntimeError("grammar");
   } catch (...) {
     kind = h->failure(h->ctx);
   }
@@ -842,7 +842,7 @@ void TpAdoption() {
   bool raised = false;
   try {
     h->raise(h->ctx, "peer grammar");
-  } catch (const gufo::sampling::ConstraintRuntimeError& error) {
+  } catch (const DsparkSamplerBridge::ConstraintRuntimeError& error) {
     raised = std::string(error.what()) == "peer grammar";
   }
   Check(raised, "raise throws the peer's constraint failure");

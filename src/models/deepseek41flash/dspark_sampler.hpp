@@ -28,6 +28,10 @@ namespace gufo::models::deepseek_v41_flash {
 /// tokens and copies RNG state back after each cycle with `rng_state()`.
 class DsparkSamplerBridge {
 public:
+  struct ConstraintRuntimeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
   explicit DsparkSamplerBridge(const sampling::SamplerState& sampler)
       : working_(sampler),
         hook_{
@@ -279,10 +283,6 @@ private:
     self.Observe(logits, vocabulary_size, token);
     self.working_.Accept(static_cast<sampling::TokenId>(token));
   }
-
-  struct ConstraintRuntimeError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-  };
 
   static int Failure(void*) {
     try {
