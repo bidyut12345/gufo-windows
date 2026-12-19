@@ -2492,7 +2492,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
     bool required, bool parallel, const ToolSyntax& syntax) {
-  if (syntax.open.empty() || syntax.close.empty())
+  if (syntax.open.empty() || (syntax.tagged && syntax.close.empty()))
     Invalid("a tool syntax needs open and close literals");
   return BuildTools(std::move(answer), std::move(tools), required, parallel,
                     &syntax);
@@ -2550,10 +2550,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
   // Tagged calls in one shared block (DeepSeek's) or one block each (Qwen's).
   const bool block = syntax && !syntax->block_close.empty();
   const std::string separator = syntax ? syntax->call_separator : "";
+  const bool has_close = !syntax || !syntax->close.empty();
   const std::string_view marker =
       syntax ? std::string_view(syntax->open) : "<tool_call>";
   const auto end =
-      literal(syntax ? std::string_view(syntax->close) : "}</tool_call>");
+      has_close ? literal(syntax ? std::string_view(syntax->close)
+                                 : "}</tool_call>")
+                : UINT32_MAX;
   // llama.cpp SPACE_RULE: empty, one space, or 1–2 newlines followed by up to
   // 20 spaces/tabs (common/json-schema-to-grammar.cpp).
   auto space_rule = [&] {
@@ -2620,14 +2623,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
   // output: parallel calls share one DeepSeek block, Qwen calls may follow
   // each other, and no text may follow them. Text after a call is where
   // echoed framing used to leak into content (#383, #438).
-  const bool qwen = tagged && !block;
-  const bool ends_output = tagged || block || !plain_answer;
+  const bool space_terminated = (tagged || !has_close) && !block;
+  const bool ends_output = tagged || block || !has_close || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
   if (ends_output) {
     grammar->rules_.push_back({{}});
-    if (qwen) {
+    if (space_terminated) {
       const auto space = space_rule();
       grammar->rules_[after] = {{space}};
       if (parallel)
@@ -2660,6 +2663,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     grammar->reasoning_tool_root_ = grammar->rules_.size();
     grammar->rules_.push_back({});
   }
+  const auto call_sequence = [&](std::uint32_t head,
+                                 std::uint32_t args_root) -> Sequence {
+    if (has_close)
+      return {head, args_root, end, after};
+    return {head, args_root, after};
+  };
   for (const auto& [name, arguments] : tools) {
     if (syntax &&
         name.find_first_of(syntax->name_delimiters) != std::string::npos)
@@ -2676,11 +2685,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
         syntax ? name + syntax->name_suffix + repeated : name;
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
-      grammar->rules_[calls].push_back({begin, found->second, end, after});
+      grammar->rules_[calls].push_back(call_sequence(begin, found->second));
       if (reasoning_header) {
         const auto named = literal(header_tail);
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
-            {named, found->second, end, after});
+            call_sequence(named, found->second));
       }
       continue;
     }
@@ -2716,11 +2725,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     }
     const auto root = static_cast<std::uint32_t>(arguments->root_ + rules);
     imported.emplace(arguments.get(), root);
-    grammar->rules_[calls].push_back({begin, root, end, after});
+    grammar->rules_[calls].push_back(call_sequence(begin, root));
     if (reasoning_header) {
       const auto named = literal(header_tail);
       grammar->rules_[grammar->reasoning_tool_root_].push_back(
-          {named, root, end, after});
+          call_sequence(named, root));
     }
   }
   if (plain_answer && !required)

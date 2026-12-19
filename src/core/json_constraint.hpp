@@ -78,9 +78,13 @@ public:
   // ARGUMENTS is either `tagged` parameters or, without them, the tool's
   // parameter object spelled by `values`.
   //
-  // JSON-shaped arguments: each parallel call repeats `open`, ordinary text may
-  // precede a call and, without a response format, follow it, and a required
-  // call may only be preceded by llama.cpp's bounded SPACE_RULE.
+  // JSON-shaped arguments: with a non-empty `close`, each parallel call
+  // repeats `open`, ordinary text may precede a call and, without a response
+  // format, follow it, and a required call may only be preceded by llama.cpp's
+  // bounded SPACE_RULE. With an empty `close` (closing-tag-free JSON calls),
+  // no closing literal follows ARGUMENTS and calls end the output like
+  // `block_close`-free tagged calls (optional SPACE_RULE whitespace after each
+  // call, plus another `open` when parallel).
   //
   // Tagged arguments follow llama.cpp's native parsers: calls end the output
   // and a required call may be preceded by whitespace. With an empty

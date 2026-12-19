@@ -31,6 +31,8 @@ that resend long conversations, and extensions let you bring your own model.
 | [Ornith-1.5-35B](docs/models/ornith-1.5-35b/README.md) | Text and images (`qwen35moe`, Qwen3.6-35B-A3B, optional vision sidecar) | MIT |
 | Inkling 2 Mini | Text and images (`inkling2`, with DSpark speculative decoding) | Apache 2.0 |
 | [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | Text | MIT |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Text and images (`deepseek41`, streamed experts + Engram, DSpark speculative decoding) | MIT |
+| NemoChonk-Nano-95B-A7B (Mistral 5) | Text and images (`nemochonk`, `UD-Q4_K_XL` / `Q4_K_M`, MTP speculative decoding, `--mmproj` Pixtral vision, native tool calling) | Mistral 5 Ecosystem Open Weight License |
 | [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video (GPU & XDNA NPU `--npu`) | Apache 2.0 |
 | [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text (GPU & XDNA NPU `--npu`) | Apache 2.0 |
 | [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning (GPU & XDNA NPU `--npu`) | Apache 2.0 |
@@ -43,6 +45,28 @@ that resend long conversations, and extensions let you bring your own model.
 
 Each model page lists the files to download, the modes and the measured speed.
 Gufo's own code is MIT; the weights keep their publishers' terms.
+
+### Measured Benchmarks (Windows 11, ROCm 10.1.0, Strix Halo `gfx1151`)
+
+Hardware: AMD Ryzen AI MAX+ 395 (`gfx1151`), 128 GiB unified memory, Windows 11 x64, `build/windows-release/gufo.exe`.
+
+**NemoChonk-Nano-95B-A7B Preview (`UD-Q4_K_XL` + `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0` + `mmproj-BF16`, December 19, 2026):**
+
+| Workload | Mode | Prompt (`pp`) | Decode (`tg`) | Notes |
+| --- | --- | ---: | ---: | --- |
+| `gufo bench` (`p=512, n=128, d=0`) | MTP (greedy) | `1,344.96 t/s` | **`67.39 t/s`** | `temp=0.0` |
+| `gufo bench` (`p=2048, n=128, d=0`) | MTP (greedy) | **`1,575.55 t/s`** | `58.92 t/s` | `temp=0.0` |
+| `gufo bench` (`p=4096, n=128, d=0`) | MTP (greedy) | `1,533.97 t/s` | `63.61 t/s` | `temp=0.0` |
+| `gufo bench` (`p=2048, n=128, d=0`) | MTP (sampled) | `1,561.49 t/s` | `59.65 t/s` | `temp=0.7, top_p=0.95, min_p=0.01` |
+| `gufo bench` (`p=4096, n=128, d=0`) | MTP (sampled) | `1,527.83 t/s` | `60.57 t/s` | `temp=0.7, top_p=0.95, min_p=0.01` |
+| `gufo bench` (`p=2048, n=128, d=0`) | AR (sampled) | **`1,620.15 t/s`** | `32.38 t/s` | `temp=0.7, top_p=0.95, min_p=0.01` |
+| `gufo bench` (`p=4096, n=128, d=0`) | AR (sampled) | `1,576.96 t/s` | `32.28 t/s` | `temp=0.7, top_p=0.95, min_p=0.01` |
+| HTTP 52,130 tok needle recall | MTP (sampled) | `1,426.2 t/s` | `38.49 t/s` | `36.6 s` TTFT, `temp=0.7, top_k=20`, exact recall |
+| HTTP 63,423 tok varied prompt | MTP (sampled) | `1,394.4 t/s` | `32.82 t/s` | `64.7 ms/round`, `37.6%` draft acc (`temp=0.7, top_k=20`) |
+| HTTP 63,423 tok varied prompt | AR (`-NoMtp`) | `1,426.9 t/s` | `31.37 t/s` | `31.88 ms/tok`, `temp=0.7, top_k=20` |
+| HTTP `1540×1540` vision (`12,100` patches) | Vision + MTP | `357.5 t/s` | `46.77 t/s` | **`6.55 s` ViT encode**, `10.25 s` total |
+
+**Qwen3.8 Flash-Next (`UD-Q4_K_XL` + `mtp-Qwen3.8-Flash-Next-shared-Q8_0`, v0.38.0 reference):** `pp2048 = 1,634.12 t/s`, `tg128 = 61.57 t/s` (load `17.47 s`).
 
 Extensions add more models without changing Gufo. With `gufo` set up as in the
 [quickstart](#quickstart), install a reviewed one from the

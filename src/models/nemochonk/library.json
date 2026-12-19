@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "target": "gufo_nemochonk",
+  "kind": "static",
+  "purpose": "Mistral NemoChonk Nano host tier (configuration, probe, weight table, tekken-num3 tokenizer, and chat template) under its ROCm runtime gufo_nemochonk_hip.",
+  "consumers": []
+}

@@ -2991,6 +2991,73 @@ void TestObjectMemberOrders() {
   }
 }
 
+void TestCloseFreeJsonToolSyntax() {
+  const JsonConstraint::ToolSyntax syntax{
+      .open = "<[TOOL_CALLS]>",
+      .name_prefix = "",
+      .name_suffix = "[ARGS]",
+      .close = "",
+      .name_delimiters = "[<\"",
+      .reasoning_header = true,
+  };
+  const auto lookup_schema = parse(R"({"type":"object","properties":{
+    "q":{"type":"string"}},"required":["q"],"additionalProperties":false})");
+  const auto empty_schema = parse(R"({"type":"object","properties":{},
+    "additionalProperties":false})");
+  const std::vector<JsonConstraint::Tool> tools{
+      {"lookup", JsonConstraint::ToolParameters(lookup_schema, true, syntax)},
+      {"ping", JsonConstraint::ToolParameters(empty_schema, true, syntax)}};
+  const std::string call1 = R"(<[TOOL_CALLS]>lookup[ARGS]{"q":"a"})";
+  const std::string call2 = R"(<[TOOL_CALLS]>ping[ARGS]{})";
+
+  const auto required =
+      JsonConstraint::WithTools(nullptr, tools, true, false, syntax);
+  assert(Accepts(*required, call1));
+  assert(Accepts(*required, call1 + "\n"));
+  assert(Accepts(*required, call2));
+  assert(!Accepts(*required, "plain answer"));
+  assert(!Accepts(*required, call1 + " extra"));
+  assert(!Accepts(*required, call1 + call2));
+  assert(!Accepts(*required, R"(<[TOOL_CALLS]>unknown[ARGS]{"q":"a"})"));
+  assert(!Accepts(*required, R"(<[TOOL_CALLS]>lookup[ARGS]{"q":1})"));
+
+  const auto parallel =
+      JsonConstraint::WithTools(nullptr, tools, true, true, syntax);
+  assert(Accepts(*parallel, call1 + call2));
+  assert(Accepts(*parallel, call1 + "\n" + call2));
+  assert(!Accepts(*parallel, call1 + " then " + call2));
+
+  const auto automatic =
+      JsonConstraint::WithTools(nullptr, tools, false, true, syntax);
+  assert(Accepts(*automatic, "plain answer"));
+  assert(Accepts(*automatic, "Checking. " + call1 + "\n" + call2));
+  assert(!Accepts(*automatic, "Checking. " + call1 + " trailing"));
+
+  const auto thinking =
+      JsonConstraint::WithReasoning(required, "[/THINK]", "[THINK]");
+  assert(Accepts(*thinking, "[THINK]plan[/THINK]" + call1));
+  assert(Accepts(*thinking, "[THINK]plan" + call1));
+  assert(!Accepts(*thinking, "[THINK]plan[/THINK]no call"));
+
+  const auto optional_thinking =
+      JsonConstraint::WithReasoning(automatic, "[/THINK]", "[THINK]");
+  assert(Accepts(*optional_thinking, "plain answer"));
+  assert(Accepts(*optional_thinking, "[THINK]plan[/THINK]plain answer"));
+  assert(Accepts(*optional_thinking, "[THINK]plan" + call1));
+
+  // Tagged syntax still requires a non-empty close delimiter.
+  bool rejected = false;
+  JsonConstraint::ToolSyntax bad_tagged =
+      JsonConstraint::Syntax(JsonConstraint::ToolFormat::kQwen);
+  bad_tagged.close.clear();
+  try {
+    (void)JsonConstraint::WithTools(nullptr, tools, true, false, bad_tagged);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  assert(rejected);
+}
+
 int main(int argc, char** argv) {
   // Batch probes for the independent Python JSON Schema validator. This
   // exercises the production byte matcher without requiring model weights.
@@ -3056,6 +3123,7 @@ int main(int argc, char** argv) {
   TestProviderToolSyntax();
   TestProviderReasoningMarkup();
   TestProviderTaggedSyntax();
+  TestCloseFreeJsonToolSyntax();
   std::cout << "JSON constraints: language, schema, Unicode and sampler checks "
                "passed\n";
 }
