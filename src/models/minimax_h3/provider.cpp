@@ -75,6 +75,7 @@ public:
         .last_frame_path = request.last_frame_path,
         .reference_images = request.reference_images,
         .reference_videos = request.reference_videos,
+        .reference_audios = request.reference_audios,
         .lock_canvas_to_preset = request.lock_canvas_to_preset,
         .checkpoint_directory = request.checkpoint_directory,
         .resume_from_checkpoint = request.resume_from_checkpoint,

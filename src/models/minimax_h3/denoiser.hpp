@@ -32,6 +32,9 @@ struct DenoiserOptions {
   // FL2VA keyframe anchors ride as extra leading video rows; zero keeps the
   // text-only packed sequence [text | audio | video].
   std::size_t condition_video_rows{0};
+  // Ref2VA standalone audio references ride as extra leading audio rows;
+  // zero keeps the layout free of audio-condition rows.
+  std::size_t condition_audio_rows{0};
   float cfg_scale{1.0F};
   std::size_t uncond_text_rows{0};
   bool disable_teacache{false};
@@ -41,6 +44,7 @@ struct DenoiserOptions {
   std::optional<SigmaSchedule> custom_schedule;
   std::size_t max_rows_capacity{0};
   std::size_t max_condition_rows_capacity{0};
+  std::size_t max_audio_condition_rows_capacity{0};
   std::shared_ptr<const DitLoras> loras;
   std::filesystem::path s3_corrector_path;
 };
@@ -53,6 +57,9 @@ struct DenoiserConditioning {
   // Patchified anchor rows in packed order (first, then last),
   // condition_video_rows * kH3VideoPatchWidth F32, frozen for the loop.
   std::span<const float> condition_rows;
+  // Channel-major reference audio rows in packed order,
+  // condition_audio_rows * kH3AudioLatentChannels F32, frozen at t = 1.0.
+  std::span<const float> audio_condition_rows;
   // fp64 rotary time per anchor, same packed order; empty for text-only.
   std::span<const double> anchor_temporal;
   std::span<const double> uncond_anchor_temporal;
@@ -60,6 +67,8 @@ struct DenoiserConditioning {
   // Mutually exclusive with anchor_temporal.
   std::span<const ConditionBlock> condition_blocks;
   std::span<const ConditionBlock> uncond_condition_blocks;
+  std::span<const AudioConditionBlock> audio_condition_blocks;
+  std::span<const AudioConditionBlock> uncond_audio_condition_blocks;
   double target_temporal_origin{0.0};
   double uncond_target_temporal_origin{0.0};
 };

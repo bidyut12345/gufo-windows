@@ -61,7 +61,9 @@ public:
                        const DitCondition& cond, std::uint64_t seed, int steps,
                        std::vector<float>* latents_out,
                        std::string* error = nullptr,
-                       const std::function<bool()>& is_cancelled = {});
+                       const std::function<bool()>& is_cancelled = {},
+                       const float* prefix_latents = nullptr,
+                       int prefix_frames = 0, bool redo_boundary = false);
 
   bool IsLoaded() const noexcept { return loaded_; }
 

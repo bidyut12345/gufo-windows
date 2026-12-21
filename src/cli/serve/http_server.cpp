@@ -263,6 +263,9 @@ std::string BuildResponseHead(const HttpResponse& resp,
   // Authorization is accepted (and ignored) so browser SDKs that always send
   // it still pass their CORS preflight.
   out += "Access-Control-Allow-Headers: Content-Type, Authorization, Range\r\n";
+  out +=
+      "Access-Control-Expose-Headers: X-Gufo-Session-Id, X-Gufo-Music-Meta, "
+      "X-Gufo-Codec-Steps, X-Gufo-TTS-Backend, X-Gufo-Schema\r\n";
   for (const auto& [name, value] : resp.headers) {
     out += name;
     out += ": ";

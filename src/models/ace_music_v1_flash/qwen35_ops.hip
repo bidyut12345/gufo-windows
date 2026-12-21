@@ -269,6 +269,9 @@ __global__ void FullAttentionGatedBf16Kernel(
     __syncthreads();
     acc_d = acc_d * sh_scalar[0] + sh_scalar[1] * BfToF32(v[kv_off]);
   }
+  // Ensure every wave reads the final iteration's sh_scalar[0] before d==0
+  // writes final_l.
+  __syncthreads();
 
   const float final_l = (d == 0) ? (l_sum > 0.0f ? l_sum : 1.0f) : 1.0f;
   if (d == 0)
@@ -382,6 +385,8 @@ __global__ void GatedDeltaNetRecurrenceKernel(
       __syncthreads();
     }
     sh_q[k] = qv * rsqrtf(sh_red[0] + 1e-6f) * q_scale;
+    // Wait until all waves read sh_red[0] before reusing sh_red for k_norm.
+    __syncthreads();
 
     sh_red[k] = kv * kv;
     __syncthreads();
@@ -420,9 +425,17 @@ __global__ void GatedDeltaNetRecurrenceKernel(
       __syncthreads();
     }
 
+    float mat_sum[8];
+#pragma unroll
+    for (int vj = 0; vj < 8; ++vj)
+      mat_sum[vj] = sh_mat[vj][0];
+    // Barrier before thread 0 overwrites sh_mat[vj][0] in the update loop
+    // below.
+    __syncthreads();
+
 #pragma unroll
     for (int vj = 0; vj < 8; ++vj) {
-      const float delta = (sh_v[vj] - sh_mat[vj][0]) * beta;
+      const float delta = (sh_v[vj] - mat_sum[vj]) * beta;
       s_row[vj] += k_norm * delta;
       sh_mat[vj][k] = s_row[vj] * q_norm;
     }

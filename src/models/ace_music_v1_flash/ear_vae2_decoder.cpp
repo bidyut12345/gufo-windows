@@ -3,7 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "decoder_ops.hpp"
@@ -555,18 +557,35 @@ bool EarVae2Decoder::Decode(const float* latent_frames_by_128, int total_frames,
 
   stereo_interleaved_out->reserve(static_cast<std::size_t>(total_frames) * spl *
                                   2);
+  std::fprintf(stderr,
+               "[ace-music-v1-flash] decoder start frames=%d (%.2fs) "
+               "chunks=%zu\n",
+               total_frames, static_cast<double>(total_frames) / 25.0,
+               starts.size());
+  std::fflush(stderr);
   int position = 0;
   std::vector<float> chunk_pcm;
-  for (int start : starts) {
+  for (std::size_t ci = 0; ci < starts.size(); ++ci) {
+    const int start = starts[ci];
     const int end = std::min(total_frames, start + chunk);
     const int stable_end = (start == last) ? end : (end - overlap / 2);
     if (stable_end * spl <= position)
       continue;
+    const auto tc0 = std::chrono::steady_clock::now();
     if (!DecodeChunk(latent_frames_by_128 +
                          static_cast<std::size_t>(start) * cfg_.latent_channels,
                      end - start, &chunk_pcm, error)) {
       return false;
     }
+    const auto tc1 = std::chrono::steady_clock::now();
+    std::fprintf(
+        stderr,
+        "[ace-music-v1-flash] decoder chunk %zu/%zu frames=[%d..%d) "
+        "chunk_ms=%lld\n",
+        ci + 1, starts.size(), start, end,
+        std::chrono::duration_cast<std::chrono::milliseconds>(tc1 - tc0)
+            .count());
+    std::fflush(stderr);
     const int local_beg = position - start * spl;
     const int local_end = (stable_end - start) * spl;
     if (local_end > local_beg) {

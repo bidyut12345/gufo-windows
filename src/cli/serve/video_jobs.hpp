@@ -55,6 +55,7 @@ struct VideoJobRequest {
   std::vector<std::uint8_t> last_frame_bytes;
   std::vector<std::vector<std::uint8_t>> reference_image_bytes;
   std::vector<std::vector<std::uint8_t>> reference_video_bytes;
+  std::vector<std::vector<std::uint8_t>> reference_audio_bytes;
   bool lock_canvas_to_preset{false};
   std::vector<ext::VideoLora> loras;
   bool save_latents{false};

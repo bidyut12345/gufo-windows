@@ -74,6 +74,36 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+class AudioVaeEncoder {
+public:
+  ~AudioVaeEncoder();
+
+  AudioVaeEncoder(const AudioVaeEncoder&) = delete;
+  AudioVaeEncoder& operator=(const AudioVaeEncoder&) = delete;
+  AudioVaeEncoder(AudioVaeEncoder&&) noexcept;
+  AudioVaeEncoder& operator=(AudioVaeEncoder&&) noexcept;
+
+  [[nodiscard]] static std::unique_ptr<AudioVaeEncoder> Create(
+      const ModelInventory& inventory, const CancellationToken* cancellation,
+      AudioVaeTelemetry* telemetry, std::string* error = nullptr);
+
+  // Encodes a 32 kHz mono or stereo channel-major F32 waveform (right-padded
+  // to a multiple of kH3AudioVaeHopLength) using the deterministic posterior
+  // mode (mean_proj only; logs_proj is never evaluated). Outputs normalized
+  // channel-major rows [2 * latent_frames, 32] matching PackAudio order.
+  [[nodiscard]] bool Encode(const AudioWaveform& waveform,
+                            const CancellationToken* cancellation,
+                            std::vector<float>* normalized_rows,
+                            int* out_latent_frames,
+                            AudioVaeTelemetry* telemetry,
+                            std::string* error = nullptr);
+
+private:
+  struct Impl;
+  explicit AudioVaeEncoder(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace gufo::minimax_h3
 
 #endif  // GUFO_MODELS_MINIMAX_H3_AUDIO_VAE_HPP_

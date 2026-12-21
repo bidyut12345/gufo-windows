@@ -42,6 +42,8 @@ struct TtsConditioningCapabilities {
   bool reference_presets{false};
   /// `instructions` field (optional style hint vs required VoiceDesign prompt).
   TtsConditioningMode instructions{TtsConditioningMode::kOptional};
+  /// Extending or regenerating from a previously synthesized session.
+  bool continuation{false};
 };
 
 inline TtsConditioningCapabilities DefaultTtsConditioningCapabilities(
@@ -55,6 +57,7 @@ inline TtsConditioningCapabilities DefaultTtsConditioningCapabilities(
           .reference_audio = TtsConditioningMode::kRequired,
           .reference_presets = true,
           .instructions = TtsConditioningMode::kOptional,
+          .continuation = false,
       };
     case TtsVariant::kVoiceDesign:
       return {
@@ -64,6 +67,7 @@ inline TtsConditioningCapabilities DefaultTtsConditioningCapabilities(
           .reference_audio = TtsConditioningMode::kUnsupported,
           .reference_presets = false,
           .instructions = TtsConditioningMode::kRequired,
+          .continuation = false,
       };
     case TtsVariant::kCustomVoice:
       return {
@@ -73,6 +77,7 @@ inline TtsConditioningCapabilities DefaultTtsConditioningCapabilities(
           .reference_audio = TtsConditioningMode::kUnsupported,
           .reference_presets = false,
           .instructions = TtsConditioningMode::kOptional,
+          .continuation = false,
       };
     case TtsVariant::kUnsupported:
       break;
@@ -84,6 +89,7 @@ inline TtsConditioningCapabilities DefaultTtsConditioningCapabilities(
       .reference_audio = TtsConditioningMode::kUnsupported,
       .reference_presets = false,
       .instructions = TtsConditioningMode::kUnsupported,
+      .continuation = false,
   };
 }
 
@@ -120,6 +126,11 @@ struct SynthesisRequest {
   /// `SampleRate()`. Returning false cancels generation. Streaming results
   /// retain codes but do not buffer the waveform.
   std::function<bool(std::span<const float>)> on_audio{};
+  /// Optional ID of a prior generated session to extend or cut-and-regenerate.
+  std::string continuation_source_id;
+  /// Cut point in seconds when `continuation_source_id` is set; `< 0`
+  /// continues seamlessly from the end of the source session.
+  double cut_seconds{-1.0};
 };
 
 struct SynthesisResult {
@@ -130,6 +141,10 @@ struct SynthesisResult {
   // Frame-major [frames, code_groups].
   std::vector<std::int32_t> codes;
   std::size_t sample_count{0};
+  /// Optional opaque session identifier for subsequent continuations.
+  std::string session_id;
+  /// Optional compact single-line JSON metadata describing the synthesis.
+  std::string metadata_json;
 };
 
 using CancellationCheck = std::function<bool()>;

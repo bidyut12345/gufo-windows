@@ -1,11 +1,13 @@
 #include "src/models/minimax_h3/media.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <gufo/ext/platform/os_info.hpp>
 #include <gufo/ext/platform/process.hpp>
 #include <string_view>
 #include <vector>
@@ -319,6 +321,125 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
     }
   }
   std::filesystem::remove(raw_path, fs_err);
+  return true;
+}
+
+bool DecodeReferenceAudio(const std::filesystem::path& path, double max_seconds,
+                          DecodedReferenceAudio* out, std::string* error) {
+  static std::atomic_uint64_t temp_nonce{0};
+  if (path.empty() || out == nullptr ||
+      !std::isfinite(max_seconds) || max_seconds <= 0.0) {
+    return SetError(error,
+                    "invalid MiniMax H3 reference audio decode arguments");
+  }
+  *out = {};
+  const std::string path_text = path.string();
+  std::string probe_output;
+  std::vector<std::string> probe_args = {
+      "ffprobe",
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "stream=channels,sample_rate",
+      "-of",
+      "default=noprint_wrappers=1",
+      path_text,
+  };
+  if (!gufo::platform::RunCapture(gufo::platform::FfprobeProgram(), probe_args,
+                                  &probe_output, error)) {
+    return false;
+  }
+  const KeyValues kv = ParseKeyValues(probe_output);
+  const std::string* ch_str = FindValue(kv, "channels");
+  int src_channels = 0;
+  if (ch_str == nullptr || !ParseInteger(*ch_str, &src_channels) ||
+      src_channels <= 0) {
+    return SetError(error,
+                    "FFprobe could not find an audio stream in reference "
+                    "audio file");
+  }
+
+  constexpr int kTargetSampleRate = 32000;
+  constexpr int kStereoChannels = 2;
+  std::error_code fs_err;
+  const std::uint64_t nonce =
+      temp_nonce.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path raw_path =
+      std::filesystem::temp_directory_path(fs_err) /
+      ("gufo-ref-aud-" + std::to_string(gufo::platform::ProcessId()) + "-" +
+       std::to_string(nonce) + ".f32");
+  if (fs_err) {
+    return SetError(error,
+                    "cannot determine temporary directory for reference audio");
+  }
+  std::string ffmpeg_out;
+  std::vector<std::string> ffmpeg_args = {
+      "ffmpeg", "-y", "-v", "error", "-i", path_text, "-vn",
+  };
+  if (max_seconds > 0.0) {
+    ffmpeg_args.emplace_back("-t");
+    ffmpeg_args.push_back(std::to_string(max_seconds));
+  }
+  ffmpeg_args.emplace_back("-ar");
+  ffmpeg_args.push_back(std::to_string(kTargetSampleRate));
+  if (src_channels == 1) {
+    // Duplicate mono identically into L/R to match diffusers' mono upmix
+    // without ffmpeg's default -3 dB pan law attenuation.
+    ffmpeg_args.emplace_back("-af");
+    ffmpeg_args.emplace_back("pan=stereo|c0=c0|c1=c0");
+  } else {
+    ffmpeg_args.emplace_back("-ac");
+    ffmpeg_args.push_back(std::to_string(kStereoChannels));
+  }
+  ffmpeg_args.emplace_back("-f");
+  ffmpeg_args.emplace_back("f32le");
+  ffmpeg_args.emplace_back("-acodec");
+  ffmpeg_args.emplace_back("pcm_f32le");
+  ffmpeg_args.push_back(raw_path.string());
+
+  const bool ran = gufo::platform::RunCapture(gufo::platform::FfmpegProgram(),
+                                              ffmpeg_args, &ffmpeg_out, error);
+  if (!ran) {
+    std::filesystem::remove(raw_path, fs_err);
+    return false;
+  }
+  const std::uintmax_t raw_size = std::filesystem::file_size(raw_path, fs_err);
+  constexpr std::size_t kFrameBytes = kStereoChannels * sizeof(float);
+  if (fs_err || raw_size == 0 || raw_size % kFrameBytes != 0) {
+    std::filesystem::remove(raw_path, fs_err);
+    return SetError(error,
+                    "FFmpeg reference audio decode returned empty or truncated "
+                    "PCM");
+  }
+  const std::size_t sample_count = static_cast<std::size_t>(raw_size / kFrameBytes);
+  std::vector<float> interleaved(sample_count * kStereoChannels);
+  {
+    std::ifstream in(raw_path, std::ios::binary);
+    in.read(reinterpret_cast<char*>(interleaved.data()),
+            static_cast<std::streamsize>(raw_size));
+    if (!in) {
+      std::filesystem::remove(raw_path, fs_err);
+      return SetError(error, "cannot read decoded reference audio PCM");
+    }
+  }
+  std::filesystem::remove(raw_path, fs_err);
+  out->sample_rate = kTargetSampleRate;
+  out->channels = kStereoChannels;
+  out->samples = static_cast<int>(sample_count);
+  out->pcm.resize(sample_count * kStereoChannels);
+  for (std::size_t s = 0; s < sample_count; ++s) {
+    const float left = interleaved[s * 2U];
+    const float right = interleaved[s * 2U + 1U];
+    if (!std::isfinite(left) || !std::isfinite(right)) {
+      *out = {};
+      return SetError(error,
+                      "reference audio contains non-finite PCM samples");
+    }
+    out->pcm[s] = left;
+    out->pcm[sample_count + s] = right;
+  }
   return true;
 }
 

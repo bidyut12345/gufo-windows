@@ -3,7 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 
@@ -363,7 +365,21 @@ bool FlashDit::EncodeCondition(const DitCondition& cond,
 
   *prompt_len = static_cast<int>(p_ids.size());
   *lyric_len = static_cast<int>(l_ids.size());
-  return EncodeConditionIds(p_ids, l_ids, prompt_h_out, lyric_h_out, error);
+  const auto tc0 = std::chrono::steady_clock::now();
+  const bool ok =
+      EncodeConditionIds(p_ids, l_ids, prompt_h_out, lyric_h_out, error);
+  if (ok) {
+    const auto tc1 = std::chrono::steady_clock::now();
+    std::fprintf(
+        stderr,
+        "[ace-music-v1-flash] dit condition encoded (%lld ms) "
+        "prompt_tok=%d lyric_tok=%d\n",
+        std::chrono::duration_cast<std::chrono::milliseconds>(tc1 - tc0)
+            .count(),
+        *prompt_len, *lyric_len);
+    std::fflush(stderr);
+  }
+  return ok;
 }
 
 bool FlashDit::PrepareWindow(const std::int32_t* codes, int valid_frames,
@@ -628,10 +644,20 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
                                const DitCondition& cond, std::uint64_t seed,
                                int steps, std::vector<float>* latents_out,
                                std::string* error,
-                               const std::function<bool()>& is_cancelled) {
+                               const std::function<bool()>& is_cancelled,
+                               const float* prefix_latents, int prefix_frames,
+                               bool redo_boundary) {
   if (!loaded_ || music_tokens.empty()) {
     if (error != nullptr)
       *error = "FlashDit invalid state or empty music_tokens";
+    return false;
+  }
+
+  const int total_frames = static_cast<int>(music_tokens.size());
+  if (prefix_frames < 0 || prefix_frames >= total_frames ||
+      (prefix_frames > 0 && prefix_latents == nullptr)) {
+    if (error != nullptr)
+      *error = "FlashDit invalid continuation prefix frames";
     return false;
   }
 
@@ -644,9 +670,13 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
     return false;
   }
 
-  const int total_frames = static_cast<int>(music_tokens.size());
   latents_out->assign(static_cast<std::size_t>(total_frames) * kLatentDim,
                       0.0f);
+  if (prefix_frames > 0) {
+    std::memcpy(
+        latents_out->data(), prefix_latents,
+        static_cast<std::size_t>(prefix_frames) * kLatentDim * sizeof(float));
+  }
 
   // Compute Euler node schedule over `steps` midpoint intervals from t=1 to
   // t=0.
@@ -661,6 +691,18 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
 
   auto& hip = HipContext::Instance();
   int start = 0;
+  int first_overlap = 0;
+  int first_redo = 0;
+  if (prefix_frames > 0) {
+    first_overlap = std::min(prefix_frames, kContextFrames);
+    start = prefix_frames - first_overlap;
+    first_redo = redo_boundary ? std::min(first_overlap, kRedoFrames) : 0;
+  }
+  const int rem_span = total_frames - start;
+  const int total_wins =
+      1 + (rem_span > kWindowFrames
+               ? (rem_span - kWindowFrames + kHopFrames - 1) / kHopFrames
+               : 0);
   int win_idx = 0;
   while (start < total_frames) {
     if (is_cancelled && is_cancelled()) {
@@ -669,12 +711,20 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
       return false;
     }
 
-    const int overlap = (start == 0) ? 0 : kContextFrames;
-    const int redo = (start == 0) ? 0 : std::min(overlap, kRedoFrames);
+    const int overlap = (win_idx == 0) ? first_overlap : kContextFrames;
+    const int redo =
+        (win_idx == 0) ? first_redo : std::min(overlap, kRedoFrames);
     const int locked = overlap - redo;
     const int end = std::min(total_frames, start + kWindowFrames);
     const int w_frames = end - start;
     const std::size_t n_lat = static_cast<std::size_t>(w_frames) * kLatentDim;
+
+    const auto tw0 = std::chrono::steady_clock::now();
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] dit window %d/%d frames=[%d..%d) "
+                 "locked=%d redo=%d steps=%d\n",
+                 win_idx + 1, total_wins, start, end, locked, redo, intervals);
+    std::fflush(stderr);
 
     PreparedWindow win;
     if (!PrepareWindow(music_tokens.data() + start, w_frames, w_frames,
@@ -695,7 +745,7 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
         !ws_v2_.EnsureCapacity(n_lat, error)) {
       return false;
     }
-    if (locked > 0) {
+    if (overlap > 0) {
       if (!ws_ref_.Upload(latents_out->data() +
                               static_cast<std::size_t>(start) * kLatentDim,
                           static_cast<std::size_t>(overlap) * kLatentDim,
@@ -705,12 +755,14 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
     }
 
     // Midpoint integration over [grid[i], grid[i+1]].
+    const int log_stride = (intervals <= 24) ? 1 : std::max(1, intervals / 16);
     for (int step_i = 0; step_i < intervals; ++step_i) {
       if (is_cancelled && is_cancelled()) {
         if (error != nullptr)
           *error = "cancelled";
         return false;
       }
+      const auto ts0 = std::chrono::steady_clock::now();
       const float t_start = grid[static_cast<std::size_t>(step_i)];
       const float t_end = grid[static_cast<std::size_t>(step_i + 1)];
       const float t_mid = 0.5f * (t_start + t_end);
@@ -738,6 +790,18 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
       LaunchOdeStepUpdateF32(ws_state_.data(), ws_v2_.data(), t_start,
                              ws_x0_.data(), ws_eps_.data(), n_lat,
                              hip.stream());
+      if (((step_i + 1) % log_stride == 0) || step_i + 1 == intervals) {
+        const auto ts1 = std::chrono::steady_clock::now();
+        std::fprintf(
+            stderr,
+            "[ace-music-v1-flash] dit window %d/%d step %d/%d "
+            "(t=%.3f->%.3f) step_ms=%lld elapsed=%.1fs\n",
+            win_idx + 1, total_wins, step_i + 1, intervals, t_start, t_end,
+            std::chrono::duration_cast<std::chrono::milliseconds>(ts1 - ts0)
+                .count(),
+            std::chrono::duration<double>(ts1 - tw0).count());
+        std::fflush(stderr);
+      }
     }
 
     if (hipStreamSynchronize(hip.stream()) != hipSuccess) {
@@ -745,6 +809,13 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
         *error = "GenerateLatents hipStreamSynchronize failed";
       return false;
     }
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] dit window %d/%d done (%lld ms)\n",
+                 win_idx + 1, total_wins,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - tw0)
+                     .count());
+    std::fflush(stderr);
     std::vector<float> win_result(n_lat);
     if (!ws_x0_.Download(win_result.data(), n_lat, error))
       return false;

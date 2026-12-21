@@ -1,12 +1,15 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/tts.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +26,98 @@ bool ResolveAceMusicV1FlashArtifacts(std::string_view model_root,
                                      std::string* error);
 
 namespace {
+
+constexpr int kSampleRateFramesPerSec = 25;
+constexpr int kRedoFrames = 16;
+constexpr int kDecodeMarginFrames = 48;
+constexpr int kCutFadeFrames = 5;  // 0.2s linear blend before exact cut point
+constexpr std::size_t kMaxStoredSessions = 16;
+constexpr std::size_t kMaxSessionStoreBytes = 512ULL << 20U;
+
+struct MusicSessionRecord {
+  std::string id;
+  std::string user_instruct;
+  std::string caption;
+  std::string lyrics;
+  std::string resolved_plan;
+  LmPlanMetadata metadata;
+  bool use_abc = true;
+  std::string abc_score;
+  std::uint64_t seed = 42;
+  std::vector<std::int32_t> music_tokens;
+  std::vector<float> latents;   // [frames, 128]
+  std::vector<float> raw_mono;  // [frames * samples_per_latent], un-normalized
+
+  std::size_t ApproxBytes() const noexcept {
+    return music_tokens.size() * sizeof(std::int32_t) +
+           latents.size() * sizeof(float) + raw_mono.size() * sizeof(float) +
+           resolved_plan.size() + abc_score.size() + user_instruct.size() +
+           caption.size() + lyrics.size();
+  }
+};
+
+std::string JsonEscape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20U) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::string BuildMetadataJson(const std::string& session_id,
+                              const std::string& parent_id,
+                              const LmPlanMetadata& meta,
+                              const std::string& effective_caption, int frames,
+                              int cut_frame, bool extended) {
+  std::ostringstream oss;
+  const double dur = static_cast<double>(frames) /
+                     static_cast<double>(kSampleRateFramesPerSec);
+  oss << "{\"session_id\":\"" << JsonEscape(session_id) << "\"";
+  if (!parent_id.empty()) {
+    oss << ",\"parent_session_id\":\"" << JsonEscape(parent_id) << "\"";
+  }
+  oss << ",\"frames\":" << frames << ",\"cut_frame\":" << cut_frame
+      << ",\"extended\":" << (extended ? "true" : "false")
+      << ",\"duration_seconds\":" << dur
+      << ",\"bpm\":" << (meta.has_bpm ? meta.bpm : 0) << ",\"keyscale\":\""
+      << JsonEscape(meta.keyscale) << "\",\"timesignature\":\""
+      << JsonEscape(meta.timesignature) << "\",\"language\":\""
+      << JsonEscape(meta.language) << "\",\"caption\":\""
+      << JsonEscape(effective_caption) << "\"}";
+  return oss.str();
+}
 
 class AceMusicFlashRunner final : public gufo::ext::TtsRunner {
 public:
@@ -42,6 +137,7 @@ public:
         .reference_audio = gufo::ext::TtsConditioningMode::kUnsupported,
         .reference_presets = false,
         .instructions = gufo::ext::TtsConditioningMode::kOptional,
+        .continuation = true,
     };
   }
 
@@ -55,6 +151,40 @@ public:
       return false;
     }
 
+    std::shared_ptr<const MusicSessionRecord> src;
+    int cut_frame = 0;
+    bool is_extend = false;
+    const bool has_continuation = !request.continuation_source_id.empty();
+    if (has_continuation) {
+      src = FindSession(request.continuation_source_id);
+      if (!src) {
+        if (error != nullptr) {
+          *error = "unknown or expired continuation_id: " +
+                   request.continuation_source_id;
+        }
+        return false;
+      }
+      const int src_frames = static_cast<int>(src->music_tokens.size());
+      const int max_even = (src_frames / 2) * 2;
+      const double src_sec =
+          static_cast<double>(src_frames) / kSampleRateFramesPerSec;
+      is_extend = (request.cut_seconds < 0.0);
+      if (is_extend) {
+        cut_frame = max_even;
+      } else {
+        if (request.cut_seconds > src_sec + 0.5) {
+          if (error != nullptr) {
+            *error = "cut_seconds exceeds source song duration";
+          }
+          return false;
+        }
+        const int raw_f = static_cast<int>(std::floor(
+            std::min(request.cut_seconds, src_sec) * kSampleRateFramesPerSec +
+            1e-6));
+        cut_frame = std::clamp((raw_f / 2) * 2, 0, max_even);
+      }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     if (!EnsureLoaded(error))
       return false;
@@ -66,28 +196,93 @@ public:
     }
 
     LmRequest lm_req;
-    lm_req.caption = request.instruct.empty() ? "melodic expressive music"
-                                              : request.instruct;
+    if (has_continuation) {
+      const bool instruct_unchanged = request.instruct.empty() ||
+                                      request.instruct == src->user_instruct ||
+                                      request.instruct == src->caption;
+      lm_req.caption = instruct_unchanged ? src->caption : request.instruct;
+    } else {
+      lm_req.caption = request.instruct.empty() ? "melodic expressive music"
+                                                : request.instruct;
+    }
     lm_req.lyrics = request.text;
-    // audio_tts_api defaults max_new_tokens to 32768 (HTTP) and gufo speak to
-    // 3000. Values in [125, 15000] excluding sentinel 3000 specify 25 Hz target
-    // duration.
-    if (request.max_new_tokens >= 125 && request.max_new_tokens <= 15000 &&
-        request.max_new_tokens != 3000) {
-      lm_req.duration_seconds =
-          static_cast<float>(request.max_new_tokens) / 25.0f;
-    } else if (IsInstrumentalLyric(request.text)) {
-      lm_req.duration_seconds = 30.0f;
+
+    const bool has_explicit_dur = request.max_new_tokens >= 125 &&
+                                  request.max_new_tokens <= 15000 &&
+                                  request.max_new_tokens != 3000;
+    if (has_continuation) {
+      const double cut_sec =
+          static_cast<double>(cut_frame) / kSampleRateFramesPerSec;
+      const double src_sec = static_cast<double>(src->music_tokens.size()) /
+                             kSampleRateFramesPerSec;
+      if (has_explicit_dur) {
+        const float req_sec = static_cast<float>(request.max_new_tokens) /
+                              static_cast<float>(kSampleRateFramesPerSec);
+        if (req_sec <= cut_sec + 1.0) {
+          if (error != nullptr) {
+            *error = "requested total duration must exceed cut point";
+          }
+          return false;
+        }
+        lm_req.duration_seconds = std::min(600.0f, req_sec);
+      } else if (is_extend) {
+        lm_req.duration_seconds =
+            std::min(600.0f, static_cast<float>(cut_sec + 30.0));
+      } else {
+        lm_req.duration_seconds =
+            std::clamp(static_cast<float>(std::max(src_sec, cut_sec + 15.0)),
+                       5.0f, 600.0f);
+      }
+      if (!request.language.empty() && request.language != "auto" &&
+          request.language != "english") {
+        lm_req.language = request.language;
+      } else if (!src->metadata.language.empty()) {
+        lm_req.language = src->metadata.language;
+      }
+      lm_req.use_abc = src->use_abc;
+      lm_req.seed = request.sampling.seed;
+
+      LmContinuationInput cont;
+      cont.resolved_plan = src->resolved_plan;
+      cont.metadata = src->metadata;
+      cont.use_abc = src->use_abc;
+      cont.abc_score = src->abc_score;
+      cont.prefix_music_tokens.assign(src->music_tokens.begin(),
+                                      src->music_tokens.begin() + cut_frame);
+      const int target_frames = static_cast<int>(
+          std::floor(*lm_req.duration_seconds * kSampleRateFramesPerSec));
+      const int added_frames = std::max(25, target_frames - cut_frame);
+      cont.min_new_tokens = std::max(25, (added_frames * 3) / 4);
+      lm_req.continuation = std::move(cont);
+    } else {
+      // audio_tts_api defaults max_new_tokens to 32768 (HTTP) and gufo speak
+      // to 3000. Values in [125, 15000] excluding sentinel 3000 specify 25 Hz
+      // target duration.
+      if (has_explicit_dur) {
+        lm_req.duration_seconds = static_cast<float>(request.max_new_tokens) /
+                                  static_cast<float>(kSampleRateFramesPerSec);
+      } else if (IsInstrumentalLyric(request.text)) {
+        lm_req.duration_seconds = 30.0f;
+      }
+      // audio_tts_api defaults omitted language to "english"; let LM/script
+      // detect non-English lyrics (e.g. Bengali/Hindi/Japanese) unless explicit
+      // ISO code given.
+      if (!request.language.empty() && request.language != "auto" &&
+          request.language != "english") {
+        lm_req.language = request.language;
+      }
+      lm_req.use_abc = true;
+      lm_req.seed = request.sampling.seed;
     }
-    // audio_tts_api defaults omitted language to "english"; let LM/script
-    // detect non-English lyrics (e.g. Bengali/Hindi/Japanese) unless explicit
-    // ISO code given.
-    if (!request.language.empty() && request.language != "auto" &&
-        request.language != "english") {
-      lm_req.language = request.language;
-    }
-    lm_req.use_abc = true;
-    lm_req.seed = request.sampling.seed;
+
+    std::fprintf(
+        stderr,
+        "[ace-music-v1-flash] synth start mode=%s cut_frame=%d "
+        "target_dur=%.1fs seed=%u\n",
+        has_continuation ? (is_extend ? "extend" : "cut_regen") : "generate",
+        cut_frame, lm_req.duration_seconds.value_or(0.0f),
+        static_cast<unsigned>(lm_req.seed));
+    std::fflush(stderr);
 
     LmResult lm_res;
     if (!lm_.Generate(lm_req, &lm_res, error, is_cancelled))
@@ -100,22 +295,34 @@ public:
       return false;
     }
 
+    const int frames = static_cast<int>(lm_res.music_tokens.size());
+    if (has_continuation && frames <= cut_frame) {
+      if (error != nullptr) {
+        *error =
+            "continuation produced no frames beyond cut point (reached "
+            "maximum context length)";
+      }
+      return false;
+    }
+
     DitCondition cond;
     cond.caption = lm_res.metadata.caption.empty() ? lm_req.caption
                                                    : lm_res.metadata.caption;
     cond.lyrics =
         IsInstrumentalLyric(request.text) ? "[Instrumental]" : request.text;
-    cond.duration_seconds =
-        static_cast<float>(lm_res.music_tokens.size()) / 25.0f;
+    cond.duration_seconds = static_cast<float>(frames) /
+                            static_cast<float>(kSampleRateFramesPerSec);
     cond.bpm = lm_res.metadata.has_bpm ? lm_res.metadata.bpm : 0;
     cond.keyscale = lm_res.metadata.keyscale;
     cond.timesignature = lm_res.metadata.timesignature;
     cond.vocal_language = lm_res.metadata.language;
 
     std::vector<float> latents;
-    if (!dit_.GenerateLatents(lm_res.music_tokens, cond, lm_req.seed,
-                              cfg_.dit.default_steps, &latents, error,
-                              is_cancelled)) {
+    if (!dit_.GenerateLatents(
+            lm_res.music_tokens, cond, lm_req.seed, cfg_.dit.default_steps,
+            &latents, error, is_cancelled,
+            (has_continuation && cut_frame > 0) ? src->latents.data() : nullptr,
+            has_continuation ? cut_frame : 0, has_continuation && is_extend)) {
       return false;
     }
     const auto t3 = std::chrono::steady_clock::now();
@@ -126,10 +333,75 @@ public:
       return false;
     }
 
-    std::vector<float> stereo;
-    const int frames = static_cast<int>(lm_res.music_tokens.size());
-    if (!decoder_.Decode(latents.data(), frames, &stereo, error))
-      return false;
+    const int spl = cfg_.decoder.samples_per_latent;
+    const std::size_t out_samples = static_cast<std::size_t>(frames) * spl;
+    std::vector<float> raw_mono;
+    if (has_continuation && cut_frame > 0) {
+      const int redo = is_extend ? std::min(cut_frame, kRedoFrames) : 0;
+      const int blend_start_frame = cut_frame - redo;
+      const int decode_start =
+          std::max(0, blend_start_frame - kDecodeMarginFrames);
+      std::fprintf(stderr,
+                   "[ace-music-v1-flash] decoding continuation slice "
+                   "frames=[%d..%d) (cut=%d redo=%d)\n",
+                   decode_start, frames, cut_frame, redo);
+      std::fflush(stderr);
+      std::vector<float> tail_stereo;
+      if (!decoder_.Decode(
+              latents.data() + static_cast<std::size_t>(decode_start) *
+                                   cfg_.decoder.latent_channels,
+              frames - decode_start, &tail_stereo, error)) {
+        return false;
+      }
+      const std::size_t tail_samples = tail_stereo.size() / 2;
+      std::vector<float> tail_raw(tail_samples);
+      for (std::size_t i = 0; i < tail_samples; ++i) {
+        tail_raw[i] = 0.5f * (tail_stereo[i * 2] + tail_stereo[i * 2 + 1]);
+      }
+
+      std::size_t fade_beg = 0;
+      std::size_t fade_end = 0;
+      if (is_extend && redo > 0) {
+        fade_beg = static_cast<std::size_t>(blend_start_frame) * spl;
+        fade_end = static_cast<std::size_t>(cut_frame) * spl;
+      } else {
+        const std::size_t cut_sample =
+            static_cast<std::size_t>(cut_frame) * spl;
+        const std::size_t fade_len = std::min<std::size_t>(
+            cut_sample, static_cast<std::size_t>(kCutFadeFrames) * spl);
+        fade_beg = cut_sample - fade_len;
+        fade_end = cut_sample;
+      }
+
+      raw_mono.resize(out_samples);
+      std::memcpy(raw_mono.data(), src->raw_mono.data(),
+                  fade_beg * sizeof(float));
+      const std::size_t decode_sample_off =
+          static_cast<std::size_t>(decode_start) * spl;
+      const std::size_t fade_span = fade_end - fade_beg;
+      for (std::size_t s = fade_beg; s < fade_end; ++s) {
+        const float alpha = (fade_span > 1)
+                                ? static_cast<float>(s - fade_beg) /
+                                      static_cast<float>(fade_span - 1)
+                                : 1.0f;
+        const float old_s = src->raw_mono[s];
+        const float new_s = tail_raw[s - decode_sample_off];
+        raw_mono[s] = old_s + alpha * (new_s - old_s);
+      }
+      if (out_samples > fade_end) {
+        std::memcpy(raw_mono.data() + fade_end,
+                    tail_raw.data() + (fade_end - decode_sample_off),
+                    (out_samples - fade_end) * sizeof(float));
+      }
+    } else {
+      std::vector<float> stereo;
+      if (!decoder_.Decode(latents.data(), frames, &stereo, error))
+        return false;
+      raw_mono.resize(out_samples);
+      for (std::size_t i = 0; i < out_samples; ++i) {
+        raw_mono[i] = 0.5f * (stereo[i * 2] + stereo[i * 2 + 1]);
+      }
+    }
     const auto t4 = std::chrono::steady_clock::now();
 
     auto ms = [](auto a, auto b) {
@@ -137,29 +409,52 @@ public:
           .count();
     };
     std::fprintf(stderr,
-                 "[ace-music-v1-flash] frames=%d bpm=%d key=\"%s\" lang=\"%s\" "
-                 "timing_ms load=%lld lm=%lld dit=%lld decoder=%lld\n",
-                 frames, lm_res.metadata.bpm, lm_res.metadata.keyscale.c_str(),
+                 "[ace-music-v1-flash] frames=%d cut=%d bpm=%d key=\"%s\" "
+                 "lang=\"%s\" timing_ms load=%lld lm=%lld dit=%lld "
+                 "decoder=%lld\n",
+                 frames, cut_frame, lm_res.metadata.bpm,
+                 lm_res.metadata.keyscale.c_str(),
                  lm_res.metadata.language.c_str(), ms(t0, t1), ms(t1, t2),
                  ms(t2, t3), ms(t3, t4));
+    std::fflush(stderr);
 
-    const std::size_t out_samples = stereo.size() / 2;
+    auto rec = std::make_shared<MusicSessionRecord>();
+    rec->id = NextSessionId();
+    rec->user_instruct =
+        request.instruct.empty()
+            ? (has_continuation ? src->user_instruct : std::string{})
+            : request.instruct;
+    rec->caption = cond.caption;
+    rec->lyrics = lm_req.lyrics;
+    rec->resolved_plan = std::move(lm_res.resolved_plan);
+    rec->metadata = lm_res.metadata;
+    rec->use_abc = !lm_res.abc_score.empty();
+    rec->abc_score = std::move(lm_res.abc_score);
+    rec->seed = lm_req.seed;
+    rec->music_tokens = std::move(lm_res.music_tokens);
+    rec->latents = std::move(latents);
+    rec->raw_mono = raw_mono;
+
     result->sample_rate = SampleRate();
-    result->code_groups = 0;
+    result->code_groups = 1;
+    result->codes = rec->music_tokens;
     result->sample_count = out_samples;
-    result->samples.resize(out_samples);
+    result->samples = std::move(raw_mono);
+    result->session_id = rec->id;
+    result->metadata_json = BuildMetadataJson(
+        rec->id, has_continuation ? src->id : std::string{}, rec->metadata,
+        rec->caption, frames, cut_frame, has_continuation && is_extend);
 
     float peak = 0.0f;
-    for (std::size_t i = 0; i < out_samples; ++i) {
-      const float mono = 0.5f * (stereo[i * 2] + stereo[i * 2 + 1]);
-      result->samples[i] = mono;
-      peak = std::max(peak, std::abs(mono));
-    }
+    for (float s : result->samples)
+      peak = std::max(peak, std::abs(s));
     if (peak > 1.0f) {
       const float inv = 1.0f / peak;
       for (float& s : result->samples)
         s *= inv;
     }
+
+    SaveSession(std::move(rec));
     return true;
   }
 
@@ -168,14 +463,78 @@ private:
     std::lock_guard<std::mutex> lock(mu_);
     if (loaded_)
       return true;
+    auto log_load = [](const char* what, const std::string& path,
+                       long long ms) {
+      if (ms < 0) {
+        std::fprintf(stderr, "[ace-music-v1-flash] loading %s (%s)...\n", what,
+                     path.c_str());
+      } else {
+        std::fprintf(stderr, "[ace-music-v1-flash] loaded %s in %lld ms\n",
+                     what, ms);
+      }
+      std::fflush(stderr);
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    log_load("decoder", cfg_.decoder_dir, -1);
     if (!decoder_.Load(cfg_.decoder_dir, cfg_.decoder, error))
       return false;
+    const auto t1 = std::chrono::steady_clock::now();
+    log_load(
+        "decoder", cfg_.decoder_dir,
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    log_load("lm", cfg_.lm_dir, -1);
     if (!lm_.Load(cfg_.lm_dir, cfg_.lm, cfg_.loop, error))
       return false;
+    const auto t2 = std::chrono::steady_clock::now();
+    log_load(
+        "lm", cfg_.lm_dir,
+        std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count());
+    log_load("dit", cfg_.dit_dir, -1);
     if (!dit_.Load(cfg_.dit_dir, cfg_.dit, error))
       return false;
+    const auto t3 = std::chrono::steady_clock::now();
+    log_load(
+        "dit", cfg_.dit_dir,
+        std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count());
     loaded_ = true;
     return true;
+  }
+
+  std::string NextSessionId() {
+    const std::uint64_t seq = next_id_.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t now = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "m%llu_%08llx",
+                  static_cast<unsigned long long>(seq),
+                  static_cast<unsigned long long>(now & 0xFFFFFFFFULL));
+    return std::string(buf);
+  }
+
+  std::shared_ptr<const MusicSessionRecord> FindSession(const std::string& id) {
+    std::lock_guard<std::mutex> lock(session_mu_);
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+      if ((*it)->id == id) {
+        auto hit = *it;
+        sessions_.erase(it);
+        sessions_.push_back(hit);
+        return hit;
+      }
+    }
+    return nullptr;
+  }
+
+  void SaveSession(std::shared_ptr<const MusicSessionRecord> rec) {
+    std::lock_guard<std::mutex> lock(session_mu_);
+    sessions_.push_back(std::move(rec));
+    std::size_t total_bytes = 0;
+    for (const auto& s : sessions_)
+      total_bytes += s->ApproxBytes();
+    while (sessions_.size() > kMaxStoredSessions ||
+           (sessions_.size() > 1 && total_bytes > kMaxSessionStoreBytes)) {
+      total_bytes -= sessions_.front()->ApproxBytes();
+      sessions_.erase(sessions_.begin());
+    }
   }
 
   ModelConfig cfg_;
@@ -184,6 +543,10 @@ private:
   EarVae2Decoder decoder_;
   Qwen35LoopLm lm_;
   FlashDit dit_;
+
+  std::mutex session_mu_;
+  std::vector<std::shared_ptr<const MusicSessionRecord>> sessions_;
+  std::atomic<std::uint64_t> next_id_{1};
 };
 
 }  // namespace

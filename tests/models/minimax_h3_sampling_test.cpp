@@ -773,6 +773,82 @@ void TestRef2vaScheduleAndSeparation() {
               ref_layout->positions[cond_begin].temporal ==
           1.0);
   }
+
+  // Audio-only and mixed visual + audio Ref2VA reference layouts.
+  const std::vector<gufo::minimax_h3::AudioConditionBlock> audio_blocks{
+      {40, 30.0},
+  };
+  auto audio_only_layout =
+      BuildReferenceLayout(30, base_geom, {}, audio_blocks, 70.0, &error);
+  CHECK(audio_only_layout.has_value());
+  if (audio_only_layout.has_value()) {
+    CHECK(audio_only_layout->segments.size() == 4U);
+    CHECK(audio_only_layout->segments[0].kind == SegmentKind::kText);
+    CHECK(audio_only_layout->segments[1].kind == SegmentKind::kAudioCondition);
+    CHECK(audio_only_layout->segments[2].kind == SegmentKind::kAudioTarget);
+    CHECK(audio_only_layout->segments[3].kind == SegmentKind::kVideoTarget);
+    CHECK(audio_only_layout->audio_condition_rows == 80U);
+    CHECK(audio_only_layout->video_condition_rows == 0U);
+    const std::size_t ab = audio_only_layout->segments[1].begin;
+    const std::size_t target_audio_begin = audio_only_layout->segments[2].begin;
+    // Channel-major stereo rows share the target canvas width extremes and
+    // advance temporal by 1.0 per latent frame.
+    CHECK(audio_only_layout->positions[ab].temporal == 30.0);
+    CHECK(audio_only_layout->positions[ab + 39U].temporal == 69.0);
+    CHECK(audio_only_layout->positions[ab + 40U].temporal == 30.0);
+    CHECK(audio_only_layout->positions[ab].height == 0.0);
+    CHECK(audio_only_layout->positions[ab].width ==
+          audio_only_layout->positions[target_audio_begin].width);
+    CHECK(audio_only_layout->positions[ab + 40U].width ==
+          audio_only_layout->positions[target_audio_begin +
+                                       base_geom.temporal.audio_latent_frames]
+              .width);
+    CHECK(audio_only_layout->positions[target_audio_begin].temporal == 70.0);
+    auto audio_only_rows = BuildConditionedTimeRowSchedule(
+        *base_sched, false, true, &error);
+    CHECK(audio_only_rows.has_value());
+    if (audio_only_rows.has_value()) {
+      CHECK(audio_only_rows->condition_rows.empty());
+      CHECK(audio_only_rows->audio_condition_rows.size() ==
+            static_cast<std::size_t>(base_sched->evaluations()));
+      auto row_map = BuildModulationRowMap(*audio_only_rows, 0,
+                                           *audio_only_layout, {}, &error);
+      CHECK(row_map.has_value());
+      if (row_map.has_value()) {
+        const std::uint32_t expected_mod =
+            audio_only_rows->audio_condition_rows[0] * 3U + 2U;
+        CHECK((*row_map)[ab] == expected_mod &&
+              (*row_map)[ab + 79U] == expected_mod);
+      }
+    }
+  }
+
+  auto mixed_layout = BuildReferenceLayout(
+      30, base_geom, blocks, audio_blocks, 73.0, &error);
+  CHECK(mixed_layout.has_value());
+  if (mixed_layout.has_value()) {
+    CHECK(mixed_layout->segments.size() == 5U);
+    CHECK(mixed_layout->segments[0].kind == SegmentKind::kText);
+    CHECK(mixed_layout->segments[1].kind == SegmentKind::kVideoCondition);
+    CHECK(mixed_layout->segments[2].kind == SegmentKind::kAudioCondition);
+    CHECK(mixed_layout->segments[3].kind == SegmentKind::kAudioTarget);
+    CHECK(mixed_layout->segments[4].kind == SegmentKind::kVideoTarget);
+    auto mixed_rows =
+        BuildConditionedTimeRowSchedule(*base_sched, true, true, &error);
+    CHECK(mixed_rows.has_value());
+    if (mixed_rows.has_value()) {
+      auto row_map =
+          BuildModulationRowMap(*mixed_rows, 0, *mixed_layout, {}, &error);
+      CHECK(row_map.has_value());
+      if (row_map.has_value()) {
+        const std::size_t vb = mixed_layout->segments[1].begin;
+        const std::size_t ab = mixed_layout->segments[2].begin;
+        CHECK((*row_map)[vb] == mixed_rows->condition_rows[0] * 3U + 0U);
+        CHECK((*row_map)[ab] ==
+              mixed_rows->audio_condition_rows[0] * 3U + 2U);
+      }
+    }
+  }
 }
 
 int main() {

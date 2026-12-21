@@ -1099,6 +1099,853 @@ int AudioVaeDecoder::samples() const noexcept {
   return impl_ == nullptr ? 0 : impl_->sample_count;
 }
 
+namespace {
+
+constexpr std::uint32_t kEncoderInitialChannels = 64;
+constexpr std::uint32_t kEncoderStages = 5;
+constexpr std::uint32_t kEncoderResidualUnits = 3;
+constexpr std::uint32_t kEncoderAttentionHeads = 8;
+constexpr std::uint32_t kEncoderAttentionHeadDim = 256;
+constexpr std::uint32_t kEncoderMlpHidden = 64;
+constexpr std::array<std::uint32_t, kEncoderStages> kEncoderRates = {2, 4, 4,
+                                                                     5, 5};
+constexpr std::array<std::uint32_t, kEncoderResidualUnits>
+    kEncoderResidualDilations = {1, 3, 9};
+constexpr std::size_t kMaxEncoderColElements = 16ULL << 20U;
+
+struct EncoderResidualWeights {
+  DeviceBuffer alpha1;
+  ConvWeights conv1;
+  DeviceBuffer alpha2;
+  ConvWeights conv2;
+};
+
+struct EncoderStageWeights {
+  std::array<EncoderResidualWeights, kEncoderResidualUnits> residuals;
+  DeviceBuffer down_alpha;
+  ConvWeights down;
+};
+
+struct LayerNormWeights {
+  DeviceBuffer weight;
+  DeviceBuffer bias;
+};
+
+struct LinearWeights {
+  DeviceBuffer weight;
+  DeviceBuffer bias;
+};
+
+bool ReadAudioLatentNormalization(
+    const ModelInventory& inventory,
+    std::array<float, kH3AudioVaeLatentChannels>* mean,
+    std::array<float, kH3AudioVaeLatentChannels>* deviation,
+    std::string* error) {
+  try {
+    const json::Value config = json::ParseFile(
+        inventory.model_root() / inventory.variant_dir() /
+            "audio_vae/config.json",
+        1U << 20U);
+    const json::Value* mean_value = config.Find("latents_mean");
+    const json::Value* std_value = config.Find("latents_std");
+    if (mean_value == nullptr || std_value == nullptr ||
+        !mean_value->IsArray() || !std_value->IsArray() ||
+        mean_value->AsArray().size() != mean->size() ||
+        std_value->AsArray().size() != deviation->size()) {
+      throw json::Error("latent normalization shape differs");
+    }
+    for (std::size_t index = 0; index < mean->size(); ++index) {
+      (*mean)[index] =
+          static_cast<float>(mean_value->AsArray()[index].AsDouble());
+      (*deviation)[index] =
+          static_cast<float>(std_value->AsArray()[index].AsDouble());
+      if (!std::isfinite((*mean)[index]) ||
+          !std::isfinite((*deviation)[index]) || (*deviation)[index] <= 0.0F) {
+        throw json::Error("latent normalization contains invalid values");
+      }
+    }
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, "MiniMax H3 AudioVAE config failed: " +
+                        std::string(exception.what()));
+    return false;
+  }
+}
+
+}  // namespace
+
+struct AudioVaeEncoder::Impl {
+  const ModelInventory* inventory{nullptr};
+  int device{0};
+  hipStream_t stream{nullptr};
+  void* staging{nullptr};
+
+  DeviceBuffer latent_mean;
+  DeviceBuffer latent_std;
+
+  ConvWeights input_conv;
+  std::array<EncoderStageWeights, kEncoderStages> stages;
+  DeviceBuffer out_alpha;
+  ConvWeights out_conv;
+
+  LayerNormWeights pre_norm1;
+  LayerNormWeights pre_norm3;
+  LinearWeights pre_proj;
+  DeviceBuffer pre_qkv_weight;
+  DeviceBuffer pre_q_bias;
+  DeviceBuffer pre_v_bias;
+  LinearWeights pre_attn_proj;
+  LayerNormWeights pre_norm2;
+  LayerNormWeights pre_mlp_norm;
+  LinearWeights pre_mlp_w0;
+  LinearWeights pre_mlp_w1;
+  LinearWeights pre_mlp_w2;
+
+  ConvWeights mean_proj;
+
+  F32ConvGemm gemm;
+  DeviceBuffer col_scratch;
+  std::array<DeviceBuffer, 3> feat_scratch;
+  DeviceBuffer pre_buf_a;
+  DeviceBuffer pre_buf_b;
+  DeviceBuffer pre_qkv;
+  DeviceBuffer pre_heads;
+  DeviceBuffer pre_mlp_g;
+  DeviceBuffer pre_mlp_u;
+  DeviceBuffer pre_out;
+  std::size_t col_elements{0};
+  std::size_t feat_capacity_elements{0};
+  std::size_t attn_capacity_frames{0};
+
+  AudioVaeTelemetry base_telemetry;
+
+  ~Impl() {
+    if (staging != nullptr) {
+      (void)hipHostFree(staging);
+    }
+    if (stream != nullptr) {
+      (void)hipStreamDestroy(stream);
+    }
+  }
+
+  bool CopyAsync(void* target, const void* source, std::size_t bytes,
+                 hipMemcpyKind kind, std::string_view label,
+                 std::string* error) {
+    const hipError_t status =
+        hipMemcpyAsync(target, source, bytes, kind, stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError(label, status));
+      return false;
+    }
+    return true;
+  }
+
+  bool Load(const TensorDescriptor& descriptor, DeviceBuffer* output,
+            const CancellationToken* cancellation, std::string* error,
+            bool resident = true) {
+    if (!LoadTensor(*inventory, descriptor, device, stream, staging,
+                    kWeightStagingBytes, cancellation, output, error)) {
+      return false;
+    }
+    base_telemetry.cumulative_allocation_bytes += descriptor.payload_bytes;
+    if (resident) {
+      base_telemetry.weight_bytes += descriptor.payload_bytes;
+    }
+    return true;
+  }
+
+  bool LoadNamed(std::string_view name,
+                 std::initializer_list<std::uint64_t> shape,
+                 DeviceBuffer* output, const CancellationToken* cancellation,
+                 std::string* error, bool resident = true) {
+    const std::vector<std::uint64_t> expected(shape);
+    const TensorDescriptor* descriptor =
+        RequireTensor(*inventory, name, expected, error);
+    return descriptor != nullptr &&
+           Load(*descriptor, output, cancellation, error, resident);
+  }
+
+  bool LoadNormalizedConv(std::string_view prefix, std::uint32_t input_channels,
+                          std::uint32_t output_channels, std::uint32_t kernel,
+                          std::uint32_t stride, std::uint32_t padding,
+                          std::uint32_t dilation, ConvWeights* conv,
+                          const CancellationToken* cancellation,
+                          std::string* error) {
+    conv->input_channels = input_channels;
+    conv->output_channels = output_channels;
+    conv->kernel = kernel;
+    conv->stride = stride;
+    conv->padding = padding;
+    conv->dilation = dilation;
+    conv->transpose = false;
+    DeviceBuffer vector;
+    DeviceBuffer magnitude;
+    if (!LoadNamed(std::string(prefix) + ".weight_v",
+                   {output_channels, input_channels, kernel}, &vector,
+                   cancellation, error, false) ||
+        !LoadNamed(std::string(prefix) + ".weight_g", {output_channels, 1, 1},
+                   &magnitude, cancellation, error, false) ||
+        !conv->weight.Allocate(vector.bytes(), error)) {
+      return false;
+    }
+    base_telemetry.cumulative_allocation_bytes += vector.bytes();
+    audio_vae_ops::LaunchWeightNorm(vector.As<float>(), magnitude.As<float>(),
+                                    conv->weight.As<float>(), output_channels,
+                                    input_channels * kernel, stream);
+    if (!CheckLaunch("normalize MiniMax H3 AudioVAE encoder conv", error)) {
+      return false;
+    }
+    const hipError_t status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("synchronize AudioVAE encoder weight norm",
+                               status));
+      return false;
+    }
+    base_telemetry.weight_bytes += conv->weight.bytes();
+    return LoadNamed(std::string(prefix) + ".bias", {output_channels},
+                     &conv->bias, cancellation, error);
+  }
+
+  bool LoadLayerNorm(std::string_view prefix, std::uint32_t dim,
+                     LayerNormWeights* norm,
+                     const CancellationToken* cancellation,
+                     std::string* error) {
+    return LoadNamed(std::string(prefix) + ".weight", {dim}, &norm->weight,
+                     cancellation, error) &&
+           LoadNamed(std::string(prefix) + ".bias", {dim}, &norm->bias,
+                     cancellation, error);
+  }
+
+  bool LoadLinear(std::string_view prefix, std::uint32_t in_dim,
+                  std::uint32_t out_dim, LinearWeights* linear,
+                  const CancellationToken* cancellation, std::string* error) {
+    return LoadNamed(std::string(prefix) + ".weight", {out_dim, in_dim},
+                     &linear->weight, cancellation, error) &&
+           LoadNamed(std::string(prefix) + ".bias", {out_dim}, &linear->bias,
+                     cancellation, error);
+  }
+
+  bool LoadWeights(const CancellationToken* cancellation, std::string* error) {
+    const auto begin = Clock::now();
+    std::array<float, kH3AudioVaeLatentChannels> mean{};
+    std::array<float, kH3AudioVaeLatentChannels> deviation{};
+    if (!ReadAudioLatentNormalization(*inventory, &mean, &deviation, error) ||
+        !latent_mean.Allocate(mean.size() * sizeof(float), error) ||
+        !latent_std.Allocate(deviation.size() * sizeof(float), error) ||
+        !CopyAsync(latent_mean.data(), mean.data(), latent_mean.bytes(),
+                   hipMemcpyHostToDevice, "copy H3 AudioVAE enc mean", error) ||
+        !CopyAsync(latent_std.data(), deviation.data(), latent_std.bytes(),
+                   hipMemcpyHostToDevice, "copy H3 AudioVAE enc std", error)) {
+      return false;
+    }
+    const hipError_t norm_sync = hipStreamSynchronize(stream);
+    if (norm_sync != hipSuccess) {
+      SetError(error,
+               HipError("synchronize H3 AudioVAE enc normalization", norm_sync));
+      return false;
+    }
+    base_telemetry.weight_bytes += latent_mean.bytes() + latent_std.bytes();
+    base_telemetry.cumulative_allocation_bytes +=
+        latent_mean.bytes() + latent_std.bytes();
+
+    if (!LoadNormalizedConv("encoder.block.0", 1, kEncoderInitialChannels, 7, 1,
+                            3, 1, &input_conv, cancellation, error)) {
+      return false;
+    }
+    std::uint32_t channels = kEncoderInitialChannels;
+    for (std::uint32_t stage = 0; stage < kEncoderStages; ++stage) {
+      if (IsCancelled(cancellation)) {
+        SetError(error,
+                 "MiniMax H3 AudioVAE encoder load cancelled before stage " +
+                     std::to_string(stage));
+        return false;
+      }
+      const std::uint32_t out_channels = channels * 2U;
+      const std::uint32_t stride = kEncoderRates[stage];
+      const std::uint32_t down_kernel = 2U * stride;
+      const std::uint32_t down_pad = (stride + 1U) / 2U;
+      const std::string sp = "encoder.block." + std::to_string(stage + 1U);
+      EncoderStageWeights& sw = stages[stage];
+      for (std::uint32_t u = 0; u < kEncoderResidualUnits; ++u) {
+        const std::uint32_t dil = kEncoderResidualDilations[u];
+        const std::string rp = sp + ".block." + std::to_string(u) + ".block";
+        EncoderResidualWeights& rw = sw.residuals[u];
+        if (!LoadNamed(rp + ".0.alpha", {1, channels, 1}, &rw.alpha1,
+                       cancellation, error) ||
+            !LoadNormalizedConv(rp + ".1", channels, channels, 7, 1, 3U * dil,
+                                dil, &rw.conv1, cancellation, error) ||
+            !LoadNamed(rp + ".2.alpha", {1, channels, 1}, &rw.alpha2,
+                       cancellation, error) ||
+            !LoadNormalizedConv(rp + ".3", channels, channels, 1, 1, 0, 1,
+                                &rw.conv2, cancellation, error)) {
+          return false;
+        }
+      }
+      if (!LoadNamed(sp + ".block.3.alpha", {1, channels, 1}, &sw.down_alpha,
+                     cancellation, error) ||
+          !LoadNormalizedConv(sp + ".block.4", channels, out_channels,
+                              down_kernel, stride, down_pad, 1, &sw.down,
+                              cancellation, error)) {
+        return false;
+      }
+      channels = out_channels;
+    }
+    if (!LoadNamed("encoder.block.6.alpha", {1, kLatentDimension, 1},
+                   &out_alpha, cancellation, error) ||
+        !LoadNormalizedConv("encoder.block.7", kLatentDimension,
+                            kLatentDimension, 3, 1, 1, 1, &out_conv,
+                            cancellation, error) ||
+        !LoadLayerNorm("pre_block.norm1", kLatentDimension, &pre_norm1,
+                       cancellation, error) ||
+        !LoadLayerNorm("pre_block.norm3", kLatentDimension, &pre_norm3,
+                       cancellation, error) ||
+        !LoadLinear("pre_block.proj", kLatentDimension,
+                    kH3AudioVaeLatentChannels, &pre_proj, cancellation,
+                    error) ||
+        !LoadNamed("pre_block.attn.qkv.weight",
+                   {kLatentDimension * 3U, kLatentDimension}, &pre_qkv_weight,
+                   cancellation, error) ||
+        !LoadNamed("pre_block.attn.q_bias", {kLatentDimension}, &pre_q_bias,
+                   cancellation, error) ||
+        !LoadNamed("pre_block.attn.v_bias", {kLatentDimension}, &pre_v_bias,
+                   cancellation, error) ||
+        !LoadLinear("pre_block.attn.proj", kH3AudioVaeLatentChannels,
+                    kH3AudioVaeLatentChannels, &pre_attn_proj, cancellation,
+                    error) ||
+        !LoadLayerNorm("pre_block.norm2", kH3AudioVaeLatentChannels, &pre_norm2,
+                       cancellation, error) ||
+        !LoadLayerNorm("pre_block.mlp.norm", kH3AudioVaeLatentChannels,
+                       &pre_mlp_norm, cancellation, error) ||
+        !LoadLinear("pre_block.mlp.w0", kH3AudioVaeLatentChannels,
+                    kEncoderMlpHidden, &pre_mlp_w0, cancellation, error) ||
+        !LoadLinear("pre_block.mlp.w1", kH3AudioVaeLatentChannels,
+                    kEncoderMlpHidden, &pre_mlp_w1, cancellation, error) ||
+        !LoadLinear("pre_block.mlp.w2", kEncoderMlpHidden,
+                    kH3AudioVaeLatentChannels, &pre_mlp_w2, cancellation,
+                    error) ||
+        !LoadNamed("mean_proj.weight",
+                   {kH3AudioVaeLatentChannels, kH3AudioVaeLatentChannels, 1},
+                   &mean_proj.weight, cancellation, error) ||
+        !LoadNamed("mean_proj.bias", {kH3AudioVaeLatentChannels},
+                   &mean_proj.bias, cancellation, error)) {
+      return false;
+    }
+    mean_proj.input_channels = kH3AudioVaeLatentChannels;
+    mean_proj.output_channels = kH3AudioVaeLatentChannels;
+    mean_proj.kernel = 1;
+    mean_proj.stride = 1;
+    mean_proj.padding = 0;
+    mean_proj.dilation = 1;
+    base_telemetry.load_ms = Milliseconds(begin, Clock::now());
+    base_telemetry.persistent_bytes = base_telemetry.weight_bytes;
+    base_telemetry.peak_live_bytes = base_telemetry.weight_bytes;
+    return true;
+  }
+
+  bool EnsureScratch(std::size_t max_feat_elements, std::size_t latent_frames,
+                     std::string* error) {
+    if (col_scratch.bytes() == 0) {
+      col_elements = kMaxEncoderColElements;
+      if (!col_scratch.Allocate(col_elements * sizeof(float), error)) {
+        return false;
+      }
+      base_telemetry.cumulative_allocation_bytes += col_scratch.bytes();
+    }
+    if (max_feat_elements > feat_capacity_elements) {
+      for (DeviceBuffer& buf : feat_scratch) {
+        if (!buf.Allocate(max_feat_elements * sizeof(float), error)) {
+          return false;
+        }
+        base_telemetry.cumulative_allocation_bytes += buf.bytes();
+      }
+      feat_capacity_elements = max_feat_elements;
+    }
+    if (latent_frames > attn_capacity_frames) {
+      const std::size_t rows =
+          static_cast<std::size_t>(kH3AudioVaeStereoChannels) * latent_frames;
+      if (!pre_buf_a.Allocate(rows * kLatentDimension * sizeof(float), error) ||
+          !pre_buf_b.Allocate(rows * kH3AudioVaeLatentChannels * sizeof(float),
+                              error) ||
+          !pre_qkv.Allocate(rows * kLatentDimension * 3U * sizeof(float),
+                            error) ||
+          !pre_heads.Allocate(rows * kLatentDimension * sizeof(float), error) ||
+          !pre_mlp_g.Allocate(rows * kEncoderMlpHidden * sizeof(float),
+                              error) ||
+          !pre_mlp_u.Allocate(rows * kEncoderMlpHidden * sizeof(float),
+                              error) ||
+          !pre_out.Allocate(rows * kH3AudioVaeLatentChannels * sizeof(float),
+                            error)) {
+        return false;
+      }
+      base_telemetry.cumulative_allocation_bytes +=
+          pre_buf_a.bytes() + pre_buf_b.bytes() + pre_qkv.bytes() +
+          pre_heads.bytes() + pre_mlp_g.bytes() + pre_mlp_u.bytes() +
+          pre_out.bytes();
+      attn_capacity_frames = latent_frames;
+    }
+    const std::uint64_t scratch =
+        col_scratch.bytes() +
+        static_cast<std::uint64_t>(feat_scratch.size()) *
+            feat_scratch[0].bytes() +
+        pre_buf_a.bytes() + pre_buf_b.bytes() + pre_qkv.bytes() +
+        pre_heads.bytes() + pre_mlp_g.bytes() + pre_mlp_u.bytes() +
+        pre_out.bytes();
+    base_telemetry.scratch_bytes = scratch;
+    base_telemetry.peak_live_bytes =
+        std::max(base_telemetry.peak_live_bytes,
+                 base_telemetry.weight_bytes + scratch);
+    base_telemetry.scratch_address =
+        reinterpret_cast<std::uintptr_t>(feat_scratch[0].data());
+    return true;
+  }
+
+  bool RunConv(const ConvWeights& conv, const float* input, float* output,
+               std::uint32_t input_length, std::uint32_t output_length,
+               std::string* error) {
+    const std::size_t reduction =
+        static_cast<std::size_t>(conv.input_channels) * conv.kernel;
+    if (conv.kernel == 1 && conv.stride == 1 && conv.padding == 0) {
+      const std::size_t rows =
+          static_cast<std::size_t>(kH3AudioVaeStereoChannels) * output_length;
+      if (!gemm.Run(conv.weight.As<float>(), input, output, rows,
+                    conv.output_channels, reduction, stream, error)) {
+        return false;
+      }
+      ++base_telemetry.dispatches;
+      if (conv.bias.bytes() != 0) {
+        audio_vae_ops::LaunchAddConvBias(output, conv.bias.As<float>(), rows,
+                                         conv.output_channels, stream);
+        ++base_telemetry.dispatches;
+        if (!CheckLaunch("H3 AudioVAE encoder conv1x1 bias", error)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (static_cast<std::size_t>(kH3AudioVaeStereoChannels) * output_length *
+            reduction <=
+        col_elements) {
+      const std::size_t rows =
+          static_cast<std::size_t>(kH3AudioVaeStereoChannels) * output_length;
+      audio_vae_ops::LaunchConv1dStridedIm2Col(
+          input, col_scratch.As<float>(), kH3AudioVaeStereoChannels,
+          input_length, conv.input_channels, 0, output_length, conv.kernel,
+          conv.stride, conv.padding, conv.dilation, stream);
+      ++base_telemetry.dispatches;
+      if (!CheckLaunch("H3 AudioVAE encoder im2col", error) ||
+          !gemm.Run(conv.weight.As<float>(), col_scratch.As<float>(), output,
+                    rows, conv.output_channels, reduction, stream, error)) {
+        return false;
+      }
+      ++base_telemetry.dispatches;
+      if (conv.bias.bytes() != 0) {
+        audio_vae_ops::LaunchAddConvBias(output, conv.bias.As<float>(), rows,
+                                         conv.output_channels, stream);
+        ++base_telemetry.dispatches;
+        if (!CheckLaunch("H3 AudioVAE encoder conv bias", error)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const std::uint32_t max_chunk = static_cast<std::uint32_t>(
+        std::max<std::size_t>(1U, col_elements / reduction));
+    for (std::uint32_t b = 0; b < kH3AudioVaeStereoChannels; ++b) {
+      const float* b_in =
+          input + static_cast<std::size_t>(b) * input_length *
+                      conv.input_channels;
+      float* b_out = output + static_cast<std::size_t>(b) * output_length *
+                                  conv.output_channels;
+      for (std::uint32_t offset = 0; offset < output_length;
+           offset += max_chunk) {
+        const std::uint32_t chunk = std::min(max_chunk, output_length - offset);
+        float* c_out =
+            b_out + static_cast<std::size_t>(offset) * conv.output_channels;
+        audio_vae_ops::LaunchConv1dStridedIm2Col(
+            b_in, col_scratch.As<float>(), 1, input_length, conv.input_channels,
+            offset, chunk, conv.kernel, conv.stride, conv.padding,
+            conv.dilation, stream);
+        ++base_telemetry.dispatches;
+        if (!CheckLaunch("H3 AudioVAE encoder chunked im2col", error) ||
+            !gemm.Run(conv.weight.As<float>(), col_scratch.As<float>(), c_out,
+                      chunk, conv.output_channels, reduction, stream, error)) {
+          return false;
+        }
+        ++base_telemetry.dispatches;
+        if (conv.bias.bytes() != 0) {
+          audio_vae_ops::LaunchAddConvBias(c_out, conv.bias.As<float>(), chunk,
+                                           conv.output_channels, stream);
+          ++base_telemetry.dispatches;
+          if (!CheckLaunch("H3 AudioVAE encoder chunked conv bias", error)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool RunLinear(const LinearWeights& linear, const float* input, float* output,
+                 std::size_t rows, std::size_t in_dim, std::size_t out_dim,
+                 std::string* error) {
+    if (!gemm.Run(linear.weight.As<float>(), input, output, rows, out_dim,
+                  in_dim, stream, error)) {
+      return false;
+    }
+    ++base_telemetry.dispatches;
+    audio_vae_ops::LaunchAddConvBias(output, linear.bias.As<float>(), rows,
+                                     static_cast<std::uint32_t>(out_dim),
+                                     stream);
+    ++base_telemetry.dispatches;
+    return CheckLaunch("H3 AudioVAE encoder linear bias", error);
+  }
+
+  bool Execute(const AudioWaveform& waveform,
+               const CancellationToken* cancellation,
+               std::vector<float>* normalized_rows, int* out_latent_frames,
+               AudioVaeTelemetry* telemetry, std::string* error) {
+    if (normalized_rows == nullptr || out_latent_frames == nullptr ||
+        waveform.sample_rate != kH3AudioVaeSampleRate ||
+        (waveform.channels != 1 &&
+         waveform.channels != kH3AudioVaeStereoChannels) ||
+        waveform.samples < 1 ||
+        waveform.pcm.size() !=
+            static_cast<std::size_t>(waveform.channels) * waveform.samples) {
+      SetError(error, "invalid MiniMax H3 AudioVAE encode arguments");
+      return false;
+    }
+    *out_latent_frames = 0;
+    normalized_rows->clear();
+    base_telemetry.stage_ms.clear();
+    base_telemetry.first_non_finite.clear();
+    base_telemetry.dispatches = 0;
+    const Faults before_faults = ReadFaults();
+    const auto begin = Clock::now();
+    if (IsCancelled(cancellation)) {
+      SetError(error, "MiniMax H3 AudioVAE encode cancelled");
+      return false;
+    }
+
+    const int hop = kH3AudioVaeHopLength;
+    const int latent_frames = (waveform.samples + hop - 1) / hop;
+    const std::uint32_t padded_samples =
+        static_cast<std::uint32_t>(latent_frames * hop);
+    std::vector<float> host_input(
+        static_cast<std::size_t>(kH3AudioVaeStereoChannels) * padded_samples,
+        0.0F);
+    for (int ch = 0; ch < kH3AudioVaeStereoChannels; ++ch) {
+      const int src_ch = waveform.channels == 1 ? 0 : ch;
+      const float* src =
+          waveform.pcm.data() +
+          static_cast<std::size_t>(src_ch) * waveform.samples;
+      float* dst =
+          host_input.data() + static_cast<std::size_t>(ch) * padded_samples;
+      std::copy_n(src, waveform.samples, dst);
+    }
+
+    const std::size_t max_feat_elements =
+        static_cast<std::size_t>(kH3AudioVaeStereoChannels) * padded_samples *
+        kEncoderInitialChannels;
+    if (!EnsureScratch(max_feat_elements,
+                       static_cast<std::size_t>(latent_frames), error) ||
+        !CopyAsync(feat_scratch[1].data(), host_input.data(),
+                   host_input.size() * sizeof(float), hipMemcpyHostToDevice,
+                   "copy H3 AudioVAE encoder waveform", error) ||
+        !RunConv(input_conv, feat_scratch[1].As<float>(),
+                 feat_scratch[0].As<float>(), padded_samples, padded_samples,
+                 error)) {
+      return false;
+    }
+
+    std::uint32_t length = padded_samples;
+    std::uint32_t channels = kEncoderInitialChannels;
+    for (std::uint32_t stage = 0; stage < kEncoderStages; ++stage) {
+      if (IsCancelled(cancellation)) {
+        SetError(error, "MiniMax H3 AudioVAE encode cancelled at stage " +
+                            std::to_string(stage));
+        return false;
+      }
+      const auto stage_begin = Clock::now();
+      const EncoderStageWeights& sw = stages[stage];
+      const std::size_t elements =
+          static_cast<std::size_t>(kH3AudioVaeStereoChannels) * length *
+          channels;
+      for (std::uint32_t u = 0; u < kEncoderResidualUnits; ++u) {
+        const EncoderResidualWeights& rw = sw.residuals[u];
+        audio_vae_ops::LaunchSnake1d(feat_scratch[0].As<float>(),
+                                     rw.alpha1.As<float>(),
+                                     feat_scratch[1].As<float>(),
+                                     kH3AudioVaeStereoChannels, length,
+                                     channels, stream);
+        ++base_telemetry.dispatches;
+        if (!CheckLaunch("H3 AudioVAE encoder Snake1d", error) ||
+            !RunConv(rw.conv1, feat_scratch[1].As<float>(),
+                     feat_scratch[2].As<float>(), length, length, error)) {
+          return false;
+        }
+        audio_vae_ops::LaunchSnake1d(feat_scratch[2].As<float>(),
+                                     rw.alpha2.As<float>(),
+                                     feat_scratch[1].As<float>(),
+                                     kH3AudioVaeStereoChannels, length,
+                                     channels, stream);
+        ++base_telemetry.dispatches;
+        if (!CheckLaunch("H3 AudioVAE encoder Snake1d", error) ||
+            !RunConv(rw.conv2, feat_scratch[1].As<float>(),
+                     feat_scratch[2].As<float>(), length, length, error)) {
+          return false;
+        }
+        audio_vae_ops::LaunchAddScaled(feat_scratch[0].As<float>(),
+                                       feat_scratch[2].As<float>(),
+                                       feat_scratch[0].As<float>(), elements,
+                                       1.0F, 1.0F, stream);
+        ++base_telemetry.dispatches;
+      }
+      const std::uint32_t out_length = length / kEncoderRates[stage];
+      const std::uint32_t out_channels = channels * 2U;
+      audio_vae_ops::LaunchSnake1d(feat_scratch[0].As<float>(),
+                                   sw.down_alpha.As<float>(),
+                                   feat_scratch[1].As<float>(),
+                                   kH3AudioVaeStereoChannels, length, channels,
+                                   stream);
+      ++base_telemetry.dispatches;
+      if (!CheckLaunch("H3 AudioVAE encoder down Snake1d", error) ||
+          !RunConv(sw.down, feat_scratch[1].As<float>(),
+                   feat_scratch[2].As<float>(), length, out_length, error)) {
+        return false;
+      }
+      std::swap(feat_scratch[0], feat_scratch[2]);
+      length = out_length;
+      channels = out_channels;
+      base_telemetry.stage_ms.push_back(Milliseconds(stage_begin, Clock::now()));
+    }
+    if (length != static_cast<std::uint32_t>(latent_frames) ||
+        channels != kLatentDimension) {
+      SetError(error, "MiniMax H3 AudioVAE encoder shape mismatch");
+      return false;
+    }
+
+    audio_vae_ops::LaunchSnake1d(feat_scratch[0].As<float>(),
+                                 out_alpha.As<float>(),
+                                 feat_scratch[1].As<float>(),
+                                 kH3AudioVaeStereoChannels, length, channels,
+                                 stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder final Snake1d", error) ||
+        !RunConv(out_conv, feat_scratch[1].As<float>(),
+                 feat_scratch[0].As<float>(), length, length, error)) {
+      return false;
+    }
+
+    // pre_block: AttnProjection(2048 -> 32, 8 heads, GeGLU ratio 2)
+    const std::uint32_t rows = kH3AudioVaeStereoChannels * length;
+    audio_vae_ops::LaunchLayerNorm(feat_scratch[0].As<float>(),
+                                   pre_norm3.weight.As<float>(),
+                                   pre_norm3.bias.As<float>(),
+                                   pre_buf_a.As<float>(), rows,
+                                   kLatentDimension, stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder pre_norm3", error) ||
+        !RunLinear(pre_proj, pre_buf_a.As<float>(), pre_buf_b.As<float>(), rows,
+                   kLatentDimension, kH3AudioVaeLatentChannels, error)) {
+      return false;
+    }
+    audio_vae_ops::LaunchLayerNorm(feat_scratch[0].As<float>(),
+                                   pre_norm1.weight.As<float>(),
+                                   pre_norm1.bias.As<float>(),
+                                   pre_buf_a.As<float>(), rows,
+                                   kLatentDimension, stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder pre_norm1", error) ||
+        !gemm.Run(pre_qkv_weight.As<float>(), pre_buf_a.As<float>(),
+                  pre_qkv.As<float>(), rows, kLatentDimension * 3U,
+                  kLatentDimension, stream, error)) {
+      return false;
+    }
+    ++base_telemetry.dispatches;
+    audio_vae_ops::LaunchAddQkvBias(pre_qkv.As<float>(),
+                                    pre_q_bias.As<float>(),
+                                    pre_v_bias.As<float>(), rows,
+                                    kLatentDimension, stream);
+    ++base_telemetry.dispatches;
+    audio_vae_ops::LaunchAudioCausalAttention(
+        pre_qkv.As<float>(), pre_heads.As<float>(), pre_out.As<float>(),
+        kH3AudioVaeStereoChannels, length, kEncoderAttentionHeads,
+        kEncoderAttentionHeadDim, kH3AudioVaeLatentChannels, stream);
+    base_telemetry.dispatches += 2;
+    if (!CheckLaunch("H3 AudioVAE encoder causal attention", error) ||
+        !RunLinear(pre_attn_proj, pre_out.As<float>(), pre_buf_a.As<float>(),
+                   rows, kH3AudioVaeLatentChannels, kH3AudioVaeLatentChannels,
+                   error)) {
+      return false;
+    }
+    const std::size_t latent_elements =
+        static_cast<std::size_t>(rows) * kH3AudioVaeLatentChannels;
+    audio_vae_ops::LaunchAddScaled(pre_buf_b.As<float>(), pre_buf_a.As<float>(),
+                                   pre_buf_b.As<float>(), latent_elements, 1.0F,
+                                   1.0F, stream);
+    ++base_telemetry.dispatches;
+
+    // pre_norm2 + GeGLU MLP residual
+    audio_vae_ops::LaunchLayerNorm(pre_buf_b.As<float>(),
+                                   pre_norm2.weight.As<float>(),
+                                   pre_norm2.bias.As<float>(),
+                                   pre_buf_a.As<float>(), rows,
+                                   kH3AudioVaeLatentChannels, stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder pre_norm2", error)) {
+      return false;
+    }
+    audio_vae_ops::LaunchLayerNorm(pre_buf_a.As<float>(),
+                                   pre_mlp_norm.weight.As<float>(),
+                                   pre_mlp_norm.bias.As<float>(),
+                                   pre_out.As<float>(), rows,
+                                   kH3AudioVaeLatentChannels, stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder mlp norm", error) ||
+        !RunLinear(pre_mlp_w0, pre_out.As<float>(), pre_mlp_g.As<float>(), rows,
+                   kH3AudioVaeLatentChannels, kEncoderMlpHidden, error) ||
+        !RunLinear(pre_mlp_w1, pre_out.As<float>(), pre_mlp_u.As<float>(), rows,
+                   kH3AudioVaeLatentChannels, kEncoderMlpHidden, error)) {
+      return false;
+    }
+    audio_vae_ops::LaunchGeGlu(pre_mlp_g.As<float>(), pre_mlp_u.As<float>(),
+                               pre_mlp_g.As<float>(),
+                               static_cast<std::size_t>(rows) *
+                                   kEncoderMlpHidden,
+                               stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder GeGLU", error) ||
+        !RunLinear(pre_mlp_w2, pre_mlp_g.As<float>(), pre_out.As<float>(), rows,
+                   kEncoderMlpHidden, kH3AudioVaeLatentChannels, error)) {
+      return false;
+    }
+    audio_vae_ops::LaunchAddScaled(pre_buf_b.As<float>(), pre_out.As<float>(),
+                                   pre_buf_b.As<float>(), latent_elements, 1.0F,
+                                   1.0F, stream);
+    ++base_telemetry.dispatches;
+
+    // mean_proj (1x1 Conv1d -> deterministic posterior mode) + normalize
+    if (!RunConv(mean_proj, pre_buf_b.As<float>(), pre_out.As<float>(), length,
+                 length, error)) {
+      return false;
+    }
+    audio_vae_ops::LaunchNormalizeAudioLatentRows(
+        pre_out.As<float>(), latent_mean.As<float>(), latent_std.As<float>(),
+        pre_buf_b.As<float>(), rows, kH3AudioVaeLatentChannels, stream);
+    ++base_telemetry.dispatches;
+    if (!CheckLaunch("H3 AudioVAE encoder normalize", error)) {
+      return false;
+    }
+
+    normalized_rows->resize(latent_elements);
+    if (!CopyAsync(normalized_rows->data(), pre_buf_b.data(),
+                   latent_elements * sizeof(float), hipMemcpyDeviceToHost,
+                   "read H3 AudioVAE encoder latents", error)) {
+      return false;
+    }
+    const hipError_t status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      SetError(error,
+               HipError("synchronize MiniMax H3 AudioVAE encode", status));
+      return false;
+    }
+    base_telemetry.decode_ms = Milliseconds(begin, Clock::now());
+    const Faults after_faults = ReadFaults();
+    base_telemetry.minor_page_faults =
+        after_faults.minor >= before_faults.minor
+            ? after_faults.minor - before_faults.minor
+            : 0;
+    base_telemetry.major_page_faults =
+        after_faults.major >= before_faults.major
+            ? after_faults.major - before_faults.major
+            : 0;
+    base_telemetry.swap_bytes =
+        std::max(base_telemetry.swap_bytes, ReadSwapBytes());
+    if (!IsFinite(*normalized_rows, &base_telemetry.first_non_finite)) {
+      SetError(error, "MiniMax H3 AudioVAE encoder produced non-finite latent "
+                      "at " +
+                          base_telemetry.first_non_finite);
+      normalized_rows->clear();
+      return false;
+    }
+    *out_latent_frames = latent_frames;
+    if (telemetry != nullptr) {
+      *telemetry = base_telemetry;
+    }
+    return true;
+  }
+};
+
+AudioVaeEncoder::AudioVaeEncoder(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+AudioVaeEncoder::~AudioVaeEncoder() = default;
+AudioVaeEncoder::AudioVaeEncoder(AudioVaeEncoder&&) noexcept = default;
+AudioVaeEncoder& AudioVaeEncoder::operator=(AudioVaeEncoder&&) noexcept =
+    default;
+
+std::unique_ptr<AudioVaeEncoder> AudioVaeEncoder::Create(
+    const ModelInventory& inventory, const CancellationToken* cancellation,
+    AudioVaeTelemetry* telemetry, std::string* error) {
+  const Faults faults_before = ReadFaults();
+  if (IsCancelled(cancellation)) {
+    SetError(error, "MiniMax H3 AudioVAE encoder creation cancelled");
+    return nullptr;
+  }
+  auto impl = std::make_unique<Impl>();
+  impl->inventory = &inventory;
+  if (!ValidateTarget(&impl->device, error)) {
+    return nullptr;
+  }
+  hipError_t status = hipSetDevice(impl->device);
+  if (status == hipSuccess) {
+    status = hipStreamCreateWithFlags(&impl->stream, hipStreamNonBlocking);
+  }
+  if (status == hipSuccess) {
+    status = hipHostMalloc(&impl->staging, kWeightStagingBytes,
+                           hipHostMallocDefault);
+  }
+  if (status != hipSuccess) {
+    SetError(error, HipError("initialize MiniMax H3 AudioVAE encoder", status));
+    return nullptr;
+  }
+  if (!impl->LoadWeights(cancellation, error)) {
+    return nullptr;
+  }
+  status = hipHostFree(impl->staging);
+  if (status != hipSuccess) {
+    SetError(error, HipError("release MiniMax H3 AudioVAE encoder staging",
+                             status));
+    return nullptr;
+  }
+  impl->staging = nullptr;
+  const Faults faults_after = ReadFaults();
+  impl->base_telemetry.minor_page_faults =
+      faults_after.minor >= faults_before.minor
+          ? faults_after.minor - faults_before.minor
+          : 0;
+  impl->base_telemetry.major_page_faults =
+      faults_after.major >= faults_before.major
+          ? faults_after.major - faults_before.major
+          : 0;
+  if (telemetry != nullptr) {
+    *telemetry = impl->base_telemetry;
+  }
+  return std::unique_ptr<AudioVaeEncoder>(new AudioVaeEncoder(std::move(impl)));
+}
+
+bool AudioVaeEncoder::Encode(const AudioWaveform& waveform,
+                             const CancellationToken* cancellation,
+                             std::vector<float>* normalized_rows,
+                             int* out_latent_frames,
+                             AudioVaeTelemetry* telemetry, std::string* error) {
+  if (impl_ == nullptr) {
+    SetError(error, "MiniMax H3 AudioVAE encoder is empty");
+    return false;
+  }
+  return impl_->Execute(waveform, cancellation, normalized_rows,
+                        out_latent_frames, telemetry, error);
+}
+
 }  // namespace gufo::minimax_h3
 
 #endif

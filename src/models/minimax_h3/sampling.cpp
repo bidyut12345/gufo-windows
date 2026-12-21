@@ -394,36 +394,73 @@ std::optional<TimeRowSchedule> BuildTimeRowSchedule(
 
 std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
     const SigmaSchedule& schedule, std::string* error) {
+  return BuildConditionedTimeRowSchedule(schedule, true, false, error);
+}
+
+std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
+    const SigmaSchedule& schedule, bool has_video_condition,
+    bool has_audio_condition, std::string* error) {
   std::optional<TimeRowSchedule> rows = BuildTimeRowSchedule(schedule, error);
   if (!rows) {
     return std::nullopt;
   }
   const int evaluations = schedule.evaluations();
-  rows->condition_rows.resize(static_cast<std::size_t>(evaluations));
-  std::uint32_t shared = 0;
-  float shared_value = 0.0F;
-  bool have_shared = false;
+  if (has_video_condition) {
+    rows->condition_rows.resize(static_cast<std::size_t>(evaluations));
+  }
+  if (has_audio_condition) {
+    rows->audio_condition_rows.resize(static_cast<std::size_t>(evaluations));
+  }
+  std::uint32_t shared_video = 0;
+  float shared_video_value = 0.0F;
+  bool have_shared_video = false;
+  std::uint32_t shared_audio = 0;
+  float shared_audio_value = 0.0F;
+  bool have_shared_audio = false;
   for (int step = 0; step < evaluations; ++step) {
     const std::size_t index = static_cast<std::size_t>(step);
-    // Reference: conditioned rows carry max(video timestep, 0.999) every
-    // step, deduplicated per forward by exact float equality (torch.unique);
-    // mirrors the video == audio branch above.
     const float video = 1.0F - schedule.video[index];
     const float audio = 1.0F - schedule.audio[index];
-    const float condition = video > kH3KeyframeConditionTimestep
-                                ? video
-                                : kH3KeyframeConditionTimestep;
-    if (condition == video) {
-      rows->condition_rows[index] = rows->video_rows[index];
-    } else if (condition == audio) {
-      rows->condition_rows[index] = rows->audio_rows[index];
-    } else if (have_shared && condition == shared_value) {
-      rows->condition_rows[index] = shared;
-    } else {
-      shared = rows->time_rows++;
-      shared_value = condition;
-      have_shared = true;
-      rows->condition_rows[index] = shared;
+    if (has_video_condition) {
+      // Reference: conditioned video rows carry max(video timestep, 0.999)
+      // every step, deduplicated per forward by exact float equality.
+      const float condition = video > kH3KeyframeConditionTimestep
+                                  ? video
+                                  : kH3KeyframeConditionTimestep;
+      if (condition == video) {
+        rows->condition_rows[index] = rows->video_rows[index];
+      } else if (condition == audio) {
+        rows->condition_rows[index] = rows->audio_rows[index];
+      } else if (have_shared_video && condition == shared_video_value) {
+        rows->condition_rows[index] = shared_video;
+      } else {
+        shared_video = rows->time_rows++;
+        shared_video_value = condition;
+        have_shared_video = true;
+        rows->condition_rows[index] = shared_video;
+      }
+    }
+    if (has_audio_condition) {
+      // Reference: audio reference rows carry max(audio timestep, 1.0) == 1.0
+      // (clean, unnoised), deduplicated per forward by exact float equality.
+      const float condition = audio > kH3AudioConditionTimestep
+                                  ? audio
+                                  : kH3AudioConditionTimestep;
+      if (condition == video) {
+        rows->audio_condition_rows[index] = rows->video_rows[index];
+      } else if (condition == audio) {
+        rows->audio_condition_rows[index] = rows->audio_rows[index];
+      } else if (has_video_condition && have_shared_video &&
+                 condition == shared_video_value) {
+        rows->audio_condition_rows[index] = shared_video;
+      } else if (have_shared_audio && condition == shared_audio_value) {
+        rows->audio_condition_rows[index] = shared_audio;
+      } else {
+        shared_audio = rows->time_rows++;
+        shared_audio_value = condition;
+        have_shared_audio = true;
+        rows->audio_condition_rows[index] = shared_audio;
+      }
     }
   }
   return rows;
@@ -439,6 +476,8 @@ std::string_view ToString(SegmentKind kind) noexcept {
       return "video";
     case SegmentKind::kVideoCondition:
       return "video-condition";
+    case SegmentKind::kAudioCondition:
+      return "audio-condition";
   }
   return "unknown";
 }
@@ -447,6 +486,15 @@ std::optional<PackedLayout> BuildReferenceLayout(
     std::size_t text_rows, const GenerationGeometry& geometry,
     std::span<const ConditionBlock> conditions, double target_temporal_origin,
     std::string* error) {
+  return BuildReferenceLayout(text_rows, geometry, conditions, {},
+                              target_temporal_origin, error);
+}
+
+std::optional<PackedLayout> BuildReferenceLayout(
+    std::size_t text_rows, const GenerationGeometry& geometry,
+    std::span<const ConditionBlock> conditions,
+    std::span<const AudioConditionBlock> audio_conditions,
+    double target_temporal_origin, std::string* error) {
   if (text_rows == 0 || text_rows > std::numeric_limits<std::uint32_t>::max() ||
       geometry.width < kH3CanvasMultiple ||
       geometry.height < kH3CanvasMultiple ||
@@ -501,6 +549,22 @@ std::optional<PackedLayout> BuildReferenceLayout(
     }
     condition_rows += block_rows;
   }
+  std::size_t audio_condition_rows = 0;
+  for (const AudioConditionBlock& acond : audio_conditions) {
+    if (acond.latent_frames < 1) {
+      SetError(error, "invalid MiniMax H3 audio condition block geometry");
+      return std::nullopt;
+    }
+    std::size_t block_rows = 0;
+    if (!CheckedMultiply(2, static_cast<std::size_t>(acond.latent_frames),
+                         &block_rows) ||
+        audio_condition_rows >
+            std::numeric_limits<std::size_t>::max() - block_rows) {
+      SetError(error, "MiniMax H3 audio condition row count overflows");
+      return std::nullopt;
+    }
+    audio_condition_rows += block_rows;
+  }
   std::size_t video_rows = 0;
   std::size_t audio_rows = 0;
   if (!CheckedMultiply(
@@ -512,10 +576,13 @@ std::optional<PackedLayout> BuildReferenceLayout(
           &audio_rows) ||
       text_rows > std::numeric_limits<std::size_t>::max() - condition_rows ||
       text_rows + condition_rows >
+          std::numeric_limits<std::size_t>::max() - audio_condition_rows ||
+      text_rows + condition_rows + audio_condition_rows >
           std::numeric_limits<std::size_t>::max() - audio_rows ||
-      text_rows + condition_rows + audio_rows >
+      text_rows + condition_rows + audio_condition_rows + audio_rows >
           std::numeric_limits<std::size_t>::max() - video_rows ||
-      text_rows + condition_rows + audio_rows + video_rows >
+      text_rows + condition_rows + audio_condition_rows + audio_rows +
+              video_rows >
           std::numeric_limits<std::uint32_t>::max()) {
     SetError(error, "MiniMax H3 packed row count overflows");
     return std::nullopt;
@@ -525,15 +592,16 @@ std::optional<PackedLayout> BuildReferenceLayout(
   layout.text_rows = text_rows;
   layout.audio_target_rows = audio_rows;
   layout.video_condition_rows = condition_rows;
+  layout.audio_condition_rows = audio_condition_rows;
   layout.video_target_rows = video_rows;
   layout.video_latent_frames = geometry.temporal.video_latent_frames;
   layout.latent_height = geometry.latent_height;
   layout.latent_width = geometry.latent_width;
   layout.audio_latent_frames = geometry.temporal.audio_latent_frames;
   try {
-    layout.positions.reserve(text_rows + condition_rows + audio_rows +
-                             video_rows);
-    layout.segments.reserve(4);
+    layout.positions.reserve(text_rows + condition_rows + audio_condition_rows +
+                             audio_rows + video_rows);
+    layout.segments.reserve(5);
     for (std::size_t row = 0; row < text_rows; ++row) {
       layout.positions.push_back({static_cast<double>(row), 0.0, 0.0});
     }
@@ -567,6 +635,20 @@ std::optional<PackedLayout> BuildReferenceLayout(
     const double low_width = frame.front().width;
     const double high_width =
         frame[static_cast<std::size_t>(geometry.latent_width / 2) - 1].width;
+    if (!audio_conditions.empty()) {
+      for (const AudioConditionBlock& acond : audio_conditions) {
+        for (int index = 0; index < acond.latent_frames; ++index) {
+          layout.positions.push_back({acond.temporal + index, 0.0, low_width});
+        }
+        for (int index = 0; index < acond.latent_frames; ++index) {
+          layout.positions.push_back({acond.temporal + index, 0.0, high_width});
+        }
+      }
+      layout.segments.push_back(
+          {text_rows + condition_rows,
+           text_rows + condition_rows + audio_condition_rows,
+           SegmentKind::kAudioCondition});
+    }
     const double cursor = target_temporal_origin;
     for (int index = 0; index < geometry.temporal.audio_latent_frames;
          ++index) {
@@ -576,9 +658,10 @@ std::optional<PackedLayout> BuildReferenceLayout(
          ++index) {
       layout.positions.push_back({cursor + index, 0.0, high_width});
     }
-    layout.segments.push_back({text_rows + condition_rows,
-                               text_rows + condition_rows + audio_rows,
-                               SegmentKind::kAudioTarget});
+    layout.segments.push_back(
+        {text_rows + condition_rows + audio_condition_rows,
+         text_rows + condition_rows + audio_condition_rows + audio_rows,
+         SegmentKind::kAudioTarget});
 
     double time = cursor;
     for (int index = 0; index < geometry.temporal.video_latent_frames;
@@ -589,9 +672,9 @@ std::optional<PackedLayout> BuildReferenceLayout(
       time += kFrameRescale * kFramesPerToken[static_cast<std::size_t>(index) %
                                               kFramesPerToken.size()];
     }
-    layout.segments.push_back({text_rows + condition_rows + audio_rows,
-                               layout.positions.size(),
-                               SegmentKind::kVideoTarget});
+    layout.segments.push_back(
+        {text_rows + condition_rows + audio_condition_rows + audio_rows,
+         layout.positions.size(), SegmentKind::kVideoTarget});
   } catch (const std::exception&) {
     SetError(error,
              "MiniMax H3 packed layout cannot be represented or allocated");
@@ -716,7 +799,8 @@ std::optional<std::vector<std::uint32_t>> BuildModulationRowMap(
       static_cast<std::size_t>(step) >= time_rows.video_rows.size() ||
       time_rows.video_rows.size() != time_rows.audio_rows.size() ||
       layout.positions.empty() ||
-      (layout.segments.size() != 3 && layout.segments.size() != 4) ||
+      (layout.segments.size() != 3 && layout.segments.size() != 4 &&
+       layout.segments.size() != 5) ||
       (!text_tags.empty() && text_tags.size() != layout.text_rows)) {
     SetError(error, "invalid MiniMax H3 modulation row-map arguments");
     return std::nullopt;
@@ -766,6 +850,17 @@ std::optional<std::vector<std::uint32_t>> BuildModulationRowMap(
         time_row = time_rows.condition_rows[static_cast<std::size_t>(step)];
         modality = 0;
         break;
+      case SegmentKind::kAudioCondition:
+        if (time_rows.audio_condition_rows.size() !=
+            time_rows.video_rows.size()) {
+          SetError(error,
+                   "MiniMax H3 audio-conditioned layout lacks a row schedule");
+          return std::nullopt;
+        }
+        time_row =
+            time_rows.audio_condition_rows[static_cast<std::size_t>(step)];
+        modality = 2;
+        break;
     }
     const std::uint32_t modulation = time_row * kDitModalities + modality;
     std::fill(rows.begin() + static_cast<std::ptrdiff_t>(segment.begin),
@@ -785,6 +880,9 @@ std::string PackedLayoutSha256(const PackedLayout& layout) {
                 layout.positions.size() * 24);
   AppendString(&bytes, "gufo.minimax-h3-layout.v1");
   AppendLittleEndian(&bytes, layout.text_rows);
+  if (layout.audio_condition_rows > 0) {
+    AppendLittleEndian(&bytes, layout.audio_condition_rows);
+  }
   AppendLittleEndian(&bytes, layout.audio_target_rows);
   AppendLittleEndian(&bytes, layout.video_target_rows);
   AppendLittleEndian(&bytes,

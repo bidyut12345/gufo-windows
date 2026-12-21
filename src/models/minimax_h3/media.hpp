@@ -74,6 +74,18 @@ struct DecodedReferenceVideo {
                                         int max_short_edge = 0,
                                         std::int64_t max_pixels = 0);
 
+struct DecodedReferenceAudio {
+  int sample_rate{0};
+  int channels{0};
+  int samples{0};
+  std::vector<float> pcm;  // channel-major F32 [2, samples] at 32 kHz
+};
+
+[[nodiscard]] bool DecodeReferenceAudio(const std::filesystem::path& path,
+                                        double max_seconds,
+                                        DecodedReferenceAudio* out,
+                                        std::string* error = nullptr);
+
 struct DecodedInputVideo {
   int width{0};
   int height{0};

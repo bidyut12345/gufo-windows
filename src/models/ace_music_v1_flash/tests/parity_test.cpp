@@ -205,7 +205,54 @@ bool TestDitParity(const gufo::models::ace_music_v1_flash::ModelConfig& cfg,
   const double rel_rmse = std::sqrt(sum_sq / std::max(1e-12, ref_sq));
   std::cout << "DiT velocity (" << frames << " frames): max_diff=" << max_d
             << " rel_rmse=" << rel_rmse << "\n";
-  return rel_rmse < 0.05;
+  if (rel_rmse >= 0.05)
+    return false;
+
+  // Verify DiT continuation locks prefix latents verbatim and extends cleanly.
+  gufo::models::ace_music_v1_flash::DitCondition cont_cond;
+  cont_cond.caption = "warm acoustic pop";
+  cont_cond.lyrics = "[Instrumental]";
+  cont_cond.duration_seconds = 1.0f;
+  const std::vector<std::int32_t> tok8(8, 1234);
+  const std::vector<std::int32_t> tok16(16, 1234);
+  std::vector<float> pref8, cont16;
+  if (!dit.GenerateLatents(tok8, cont_cond, 111ULL, 2, &pref8, &err) ||
+      !dit.GenerateLatents(tok16, cont_cond, 222ULL, 2, &cont16, &err, {},
+                           pref8.data(), 8, false)) {
+    std::cerr << "DiT continuation prefix test failed: " << err << "\n";
+    return false;
+  }
+  for (std::size_t i = 0; i < pref8.size(); ++i) {
+    if (cont16[i] != pref8[i]) {
+      std::cerr << "DiT continuation mutated locked prefix latent at " << i
+                << "\n";
+      return false;
+    }
+  }
+  for (float v : cont16) {
+    if (!std::isfinite(v)) {
+      std::cerr << "DiT continuation produced non-finite latent\n";
+      return false;
+    }
+  }
+  // Verify extend redo_boundary blends only trailing redo region [locked..end).
+  const std::vector<std::int32_t> tok20(20, 1234);
+  const std::vector<std::int32_t> tok24(24, 1234);
+  std::vector<float> pref20, ext24;
+  if (!dit.GenerateLatents(tok20, cont_cond, 333ULL, 2, &pref20, &err) ||
+      !dit.GenerateLatents(tok24, cont_cond, 444ULL, 2, &ext24, &err, {},
+                           pref20.data(), 20, true)) {
+    std::cerr << "DiT extend boundary test failed: " << err << "\n";
+    return false;
+  }
+  for (std::size_t i = 0; i < static_cast<std::size_t>(4) * 128; ++i) {
+    if (ext24[i] != pref20[i]) {
+      std::cerr << "DiT extend mutated locked frame < 4 at " << i << "\n";
+      return false;
+    }
+  }
+  std::cout << "DiT continuation prefix+extend PASS\n";
+  return true;
 }
 
 }  // namespace

@@ -509,7 +509,7 @@ std::string_view CheckpointStageName(CheckpointStage stage) noexcept {
 
 struct CheckpointMeta {
   char magic[8]{'G', 'U', 'F', 'O', 'H', '3', 'C', 'P'};
-  std::uint32_t version{1};
+  std::uint32_t version{2};
   std::uint8_t stage{0};
   std::uint8_t decode_audio{0};
   std::uint8_t mux{0};
@@ -558,7 +558,7 @@ bool CheckpointMetaMatches(const CheckpointMeta& meta,
   constexpr char kMagic[8]{'G', 'U', 'F', 'O', 'H', '3', 'C', 'P'};
   if (!std::equal(std::begin(meta.magic), std::end(meta.magic),
                   std::begin(kMagic)) ||
-      meta.version != 1U) {
+      meta.version != 2U) {
     return false;
   }
   const std::size_t n =
@@ -674,13 +674,14 @@ bool SaveCheckpointMeta(const std::filesystem::path& dir,
   return WriteAtomic(dir / "checkpoint.json", json.str(), error);
 }
 
-bool SavePromptCheckpoint(const std::filesystem::path& dir,
-                          const PromptEmbedding& embedding,
-                          const std::vector<float>& condition_rows,
-                          const std::vector<ConditionBlock>& condition_blocks,
-                          const std::vector<double>& anchor_temporal,
-                          double target_temporal_origin,
-                          const InitialNoise& noise, std::string* error) {
+bool SavePromptCheckpoint(
+    const std::filesystem::path& dir, const PromptEmbedding& embedding,
+    const std::vector<float>& condition_rows,
+    const std::vector<ConditionBlock>& condition_blocks,
+    const std::vector<float>& audio_condition_rows,
+    const std::vector<AudioConditionBlock>& audio_condition_blocks,
+    const std::vector<double>& anchor_temporal, double target_temporal_origin,
+    const InitialNoise& noise, std::string* error) {
   return WriteBinaryFileAtomic(
       dir / "prompt.bin",
       [&](std::ostream& out) {
@@ -689,6 +690,8 @@ bool SavePromptCheckpoint(const std::filesystem::path& dir,
         WriteVec(out, embedding.tags);
         WriteVec(out, condition_rows);
         WriteVec(out, condition_blocks);
+        WriteVec(out, audio_condition_rows);
+        WriteVec(out, audio_condition_blocks);
         WriteVec(out, anchor_temporal);
         WritePod(out, target_temporal_origin);
         WriteVec(out, noise.video);
@@ -697,19 +700,22 @@ bool SavePromptCheckpoint(const std::filesystem::path& dir,
       error);
 }
 
-bool LoadPromptCheckpoint(const std::filesystem::path& dir,
-                          PromptEmbedding* embedding,
-                          std::vector<float>* condition_rows,
-                          std::vector<ConditionBlock>* condition_blocks,
-                          std::vector<double>* anchor_temporal,
-                          double* target_temporal_origin, InitialNoise* noise,
-                          std::string* error) {
+bool LoadPromptCheckpoint(
+    const std::filesystem::path& dir, PromptEmbedding* embedding,
+    std::vector<float>* condition_rows,
+    std::vector<ConditionBlock>* condition_blocks,
+    std::vector<float>* audio_condition_rows,
+    std::vector<AudioConditionBlock>* audio_condition_blocks,
+    std::vector<double>* anchor_temporal, double* target_temporal_origin,
+    InitialNoise* noise, std::string* error) {
   std::ifstream in(dir / "prompt.bin", std::ios::binary);
   if (!in.is_open() || !ReadPod(in, &embedding->tokens) ||
       !ReadVec(in, &embedding->values) || !ReadVec(in, &embedding->tags) ||
       !ReadVec(in, condition_rows) || !ReadVec(in, condition_blocks) ||
-      !ReadVec(in, anchor_temporal) || !ReadPod(in, target_temporal_origin) ||
-      !ReadVec(in, &noise->video) || !ReadVec(in, &noise->audio)) {
+      !ReadVec(in, audio_condition_rows) ||
+      !ReadVec(in, audio_condition_blocks) || !ReadVec(in, anchor_temporal) ||
+      !ReadPod(in, target_temporal_origin) || !ReadVec(in, &noise->video) ||
+      !ReadVec(in, &noise->audio)) {
     SetError(error, "cannot read MiniMax H3 prompt checkpoint");
     return false;
   }
@@ -1415,7 +1421,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
       !request.first_frame_path.empty() || !request.last_frame_path.empty();
   const bool has_references = !request.reference_images.empty();
   const bool has_videos = !request.reference_videos.empty();
-  const bool has_ref2va = has_references || has_videos;
+  const bool has_audios = !request.reference_audios.empty();
+  const bool has_ref2va = has_references || has_videos || has_audios;
   if (request.reference_images.size() > 9U) {
     SetError(error, "MiniMax H3 Ref2VA accepts at most 9 reference images");
     return false;
@@ -1424,7 +1431,14 @@ bool GenerateTextVideo(const GenerationRequest& request,
     SetError(error, "MiniMax H3 Ref2VA accepts at most 3 reference videos");
     return false;
   }
-  if (request.reference_images.size() + request.reference_videos.size() > 12U) {
+  if (request.reference_audios.size() > 3U) {
+    SetError(error,
+             "MiniMax H3 Ref2VA accepts at most 3 reference audio clips");
+    return false;
+  }
+  if (request.reference_images.size() + request.reference_videos.size() +
+          request.reference_audios.size() >
+      12U) {
     SetError(error, "MiniMax H3 Ref2VA accepts at most 12 references in total");
     return false;
   }
@@ -1490,6 +1504,17 @@ bool GenerateTextVideo(const GenerationRequest& request,
       }
     }
   }
+  std::vector<DecodedReferenceAudio> ref_audios;
+  if (has_audios) {
+    constexpr double kMaxRefAudioSeconds = 15.0;
+    ref_audios.resize(request.reference_audios.size());
+    for (std::size_t i = 0; i < request.reference_audios.size(); ++i) {
+      if (!DecodeReferenceAudio(request.reference_audios[i],
+                                kMaxRefAudioSeconds, &ref_audios[i], error)) {
+        return false;
+      }
+    }
+  }
   GenerationTelemetry local;
   local.internal_width = parameters.internal_width;
   local.internal_height = parameters.internal_height;
@@ -1506,8 +1531,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
   }
   if (has_ref2va && !inventory->is_ref2va()) {
     SetError(error,
-             "MiniMax H3 reference images/videos require the Ref2VA model "
-             "checkpoint");
+             "MiniMax H3 reference images/videos/audio require the Ref2VA "
+             "model checkpoint");
     return false;
   }
   local.inventory = inventory->telemetry();
@@ -1629,6 +1654,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
     std::vector<float> condition_rows;
     std::vector<double> anchor_temporal;
     std::vector<ConditionBlock> condition_blocks;
+    std::vector<float> audio_condition_rows;
+    std::vector<AudioConditionBlock> audio_condition_blocks;
     double target_temporal_origin = 0.0;
     std::optional<InitialNoise> noise;
     const float effective_cfg_scale = seg_params.cfg_scale;
@@ -1642,7 +1669,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
     if (resumed_stage >= CheckpointStage::kPrompt) {
       InitialNoise loaded_noise;
       if (!LoadPromptCheckpoint(seg_checkpoint_dir, &embedding, &condition_rows,
-                                &condition_blocks, &anchor_temporal,
+                                &condition_blocks, &audio_condition_rows,
+                                &audio_condition_blocks, &anchor_temporal,
                                 &target_temporal_origin, &loaded_noise,
                                 error)) {
         return false;
@@ -1727,11 +1755,26 @@ bool GenerateTextVideo(const GenerationRequest& request,
         }
       }
       begin = Clock::now();
+      std::string audio_ref_prefix;
+      for (std::size_t a = 0; a < ref_audios.size(); ++a) {
+        audio_ref_prefix += "<Audio " + std::to_string(a + 1U) + ">: ";
+      }
+      if (!audio_ref_prefix.empty() && keyframes.empty() &&
+          ref_videos.empty()) {
+        tokens.clear();
+        if (!tokenizer.EncodePrompt(audio_ref_prefix + seg_prompt_str, &tokens,
+                                    error) ||
+            tokens.empty()) {
+          return false;
+        }
+        seg_telemetry->prompt_tokens = tokens.size();
+      }
       std::string prompt_cache_key;
       {
         std::ostringstream key_stream;
         key_stream << inventory->variant_dir() << '|' << seg_prompt_sha256
-                   << '|' << keyframes.size() << '|' << ref_videos.size();
+                   << '|' << keyframes.size() << '|' << ref_videos.size()
+                   << '|' << ref_audios.size();
         for (const PreparedKeyframe& kf : keyframes) {
           key_stream << '|' << kf.width << 'x' << kf.height << ':'
                      << HashBytes(kf.rgb);
@@ -1831,6 +1874,12 @@ bool GenerateTextVideo(const GenerationRequest& request,
             visions.push_back(std::move(vision));
           }
         }
+        for (std::size_t a = 0; a < ref_audios.size(); ++a) {
+          vision_blocks.push_back(
+              {.prefix_label = "<Audio " + std::to_string(a + 1U) + ">: ",
+               .is_video = false,
+               .is_audio = true});
+        }
         if (!EncodePromptWithVisions(*inventory, tokenizer, seg_prompt_str,
                                      vision_blocks, visions, cancellation,
                                      &embedding, &seg_telemetry->prompt_encoder,
@@ -1853,7 +1902,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
           std::ostringstream key_stream;
           key_stream << "uncond|" << inventory->variant_dir() << '|'
                      << uncond_sha256 << '|' << keyframes.size() << '|'
-                     << ref_videos.size();
+                     << ref_videos.size() << '|' << ref_audios.size();
           for (const PreparedKeyframe& kf : keyframes) {
             key_stream << '|' << kf.width << 'x' << kf.height << ':'
                        << HashBytes(kf.rgb);
@@ -1867,8 +1916,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
         if (!PromptCache().Get(uncond_cache_key, &uncond_embedding)) {
           if (keyframes.empty() && ref_videos.empty()) {
             std::vector<std::uint32_t> uncond_tokens;
-            if (!tokenizer.EncodePrompt(effective_negative_prompt,
-                                        &uncond_tokens, error) ||
+            if (!tokenizer.EncodePrompt(
+                    audio_ref_prefix + effective_negative_prompt,
+                    &uncond_tokens, error) ||
                 uncond_tokens.empty() ||
                 !EncodePromptLayer50(*inventory, uncond_tokens, {},
                                      cancellation, &uncond_embedding,
@@ -1943,6 +1993,12 @@ bool GenerateTextVideo(const GenerationRequest& request,
                 visions.push_back(std::move(vision));
               }
             }
+            for (std::size_t a = 0; a < ref_audios.size(); ++a) {
+              vision_blocks.push_back(
+                  {.prefix_label = "<Audio " + std::to_string(a + 1U) + ">: ",
+                   .is_video = false,
+                   .is_audio = true});
+            }
             if (!EncodePromptWithVisions(
                     *inventory, tokenizer, effective_negative_prompt,
                     vision_blocks, visions, cancellation, &uncond_embedding,
@@ -1956,7 +2012,7 @@ bool GenerateTextVideo(const GenerationRequest& request,
       seg_telemetry->prompt_ms = Milliseconds(begin, Clock::now());
       Report(seg_progress, seg_progress_opaque, "prompt", 1, 1);
 
-      if (!seg_has_keyframes && !has_references && !has_videos) {
+      if (!seg_has_keyframes && !has_references && !has_videos && !has_audios) {
         noise =
             BuildInitialNoise(seg_seed, video_elements, kH3AudioLatentChannels,
                               geometry->temporal.audio_latent_frames, error);
@@ -2100,6 +2156,50 @@ bool GenerateTextVideo(const GenerationRequest& request,
                                       rotary_time, ev.latent_frames});
           rotary_time += VideoConditionRotarySpan(ev.latent_frames);
         }
+        // 2b. Standalone audio references (clean, unnoised, t = 1.0).
+        if (!ref_audios.empty()) {
+          auto audio_encoder =
+              AudioVaeEncoder::Create(*inventory, cancellation, nullptr, error);
+          if (audio_encoder == nullptr) {
+            return false;
+          }
+          std::ostringstream audio_ref_summary;
+          audio_ref_summary << "h3: audio_refs=" << ref_audios.size() << " [";
+          for (std::size_t a = 0; a < ref_audios.size(); ++a) {
+            Report(seg_progress, seg_progress_opaque, "audio_ref_vae",
+                   static_cast<int>(a), static_cast<int>(ref_audios.size()));
+            const DecodedReferenceAudio& aud = ref_audios[a];
+            AudioWaveform wf;
+            wf.channels = aud.channels;
+            wf.samples = aud.samples;
+            wf.sample_rate = aud.sample_rate;
+            wf.pcm = aud.pcm;
+            std::vector<float> encoded_rows;
+            int audio_latent_frames = 0;
+            if (!audio_encoder->Encode(wf, cancellation, &encoded_rows,
+                                       &audio_latent_frames, nullptr, error)) {
+              return false;
+            }
+            if (a > 0U) {
+              audio_ref_summary << ", ";
+            }
+            audio_ref_summary << "<Audio " << (a + 1U) << ">: " << aud.samples
+                              << "samp@" << aud.sample_rate << "Hz ("
+                              << audio_latent_frames << "lat)";
+            Report(seg_progress, seg_progress_opaque, "audio_ref_vae",
+                   static_cast<int>(a + 1U),
+                   static_cast<int>(ref_audios.size()));
+            audio_condition_rows.insert(audio_condition_rows.end(),
+                                        encoded_rows.begin(),
+                                        encoded_rows.end());
+            audio_condition_blocks.push_back(
+                {.latent_frames = audio_latent_frames,
+                 .temporal = rotary_time});
+            rotary_time += static_cast<double>(audio_latent_frames);
+          }
+          std::cerr << audio_ref_summary.str() << "]\n";
+          audio_encoder.reset();
+        }
         // 3. Keyframes (FL2VA or combined with Ref2VA)
         if (has_ref2va) {
           target_temporal_origin = rotary_time;
@@ -2170,7 +2270,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
       }
       if (seg_has_checkpoint) {
         if (!SavePromptCheckpoint(seg_checkpoint_dir, embedding, condition_rows,
-                                  condition_blocks, anchor_temporal,
+                                  condition_blocks, audio_condition_rows,
+                                  audio_condition_blocks, anchor_temporal,
                                   target_temporal_origin, *noise, error) ||
             !SaveCheckpointMeta(
                 seg_checkpoint_dir,
@@ -2217,16 +2318,23 @@ bool GenerateTextVideo(const GenerationRequest& request,
                 : std::vector<std::uint8_t>(embedding.tokens, 1);
         std::vector<double> uncond_anchor_temporal;
         std::vector<ConditionBlock> uncond_condition_blocks;
+        std::vector<AudioConditionBlock> uncond_audio_condition_blocks;
         double uncond_target_temporal_origin = 0.0;
         if (effective_cfg_scale > 1.0F) {
           if (uncond_embedding.tokens == 0) {
             Tokenizer tokenizer;
             std::vector<std::uint32_t> uncond_tokens;
+            std::string uncond_prompt_text;
+            for (std::size_t a = 0; a < audio_condition_blocks.size(); ++a) {
+              uncond_prompt_text +=
+                  "<Audio " + std::to_string(a + 1U) + ">: ";
+            }
+            uncond_prompt_text += effective_negative_prompt;
             if (!Tokenizer::Load(request.model_root / inventory->variant_dir() /
                                      "tokenizer/tokenizer.json",
                                  &tokenizer, error) ||
-                !tokenizer.EncodePrompt(effective_negative_prompt,
-                                        &uncond_tokens, error) ||
+                !tokenizer.EncodePrompt(uncond_prompt_text, &uncond_tokens,
+                                        error) ||
                 uncond_tokens.empty() ||
                 !EncodePromptLayer50(*inventory, uncond_tokens, {},
                                      cancellation, &uncond_embedding,
@@ -2242,12 +2350,17 @@ bool GenerateTextVideo(const GenerationRequest& request,
               return false;
             }
             uncond_anchor_temporal = std::move(*anchors);
-          } else if (!condition_blocks.empty()) {
+          } else if (!condition_blocks.empty() ||
+                     !audio_condition_blocks.empty()) {
             const double delta = static_cast<double>(uncond_embedding.tokens) -
                                  static_cast<double>(embedding.tokens);
             uncond_condition_blocks = condition_blocks;
             for (ConditionBlock& blk : uncond_condition_blocks) {
               blk.temporal += delta;
+            }
+            uncond_audio_condition_blocks = audio_condition_blocks;
+            for (AudioConditionBlock& ablk : uncond_audio_condition_blocks) {
+              ablk.temporal += delta;
             }
             if (target_temporal_origin > 0.0) {
               uncond_target_temporal_origin = target_temporal_origin + delta;
@@ -2276,6 +2389,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
              .reuse_interval = seg_params.reuse_interval,
              .row_parallel_attention = seg_params.row_parallel_attention,
              .condition_video_rows = condition_rows.size() / kH3VideoPatchWidth,
+             .condition_audio_rows =
+                 audio_condition_rows.size() / kH3AudioLatentChannels,
              .cfg_scale = effective_cfg_scale,
              .uncond_text_rows = uncond_embedding.tokens,
              .disable_teacache = seg_params.disable_teacache,
@@ -2289,10 +2404,13 @@ bool GenerateTextVideo(const GenerationRequest& request,
              .uncond_layer50 = uncond_embedding.values,
              .uncond_tags = uncond_embedding.tags,
              .condition_rows = condition_rows,
+             .audio_condition_rows = audio_condition_rows,
              .anchor_temporal = anchor_temporal,
              .uncond_anchor_temporal = uncond_anchor_temporal,
              .condition_blocks = condition_blocks,
              .uncond_condition_blocks = uncond_condition_blocks,
+             .audio_condition_blocks = audio_condition_blocks,
+             .uncond_audio_condition_blocks = uncond_audio_condition_blocks,
              .target_temporal_origin = target_temporal_origin,
              .uncond_target_temporal_origin = uncond_target_temporal_origin},
             cancellation, &seg_telemetry->denoiser, error);
@@ -2380,8 +2498,9 @@ bool GenerateTextVideo(const GenerationRequest& request,
     std::vector<std::uint8_t> refined_rgb24;
     bool has_refined_rgb24 = false;
     const PromptEmbedding* single_ref_emb =
-        (ref_images.size() == 1U && ref_videos.empty() && !seg_has_keyframes &&
-         !seg_prompt_str.empty() && embedding.tokens > 0U)
+        (ref_images.size() == 1U && ref_videos.empty() && ref_audios.empty() &&
+         !seg_has_keyframes && !seg_prompt_str.empty() &&
+         embedding.tokens > 0U)
             ? &embedding
             : nullptr;
     if (seg_params.face_refine && !ref_images.empty()) {

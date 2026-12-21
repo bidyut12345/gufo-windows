@@ -74,6 +74,11 @@ bool IsReferenceVideoMultipartField(std::string_view name) {
          name[16] >= '0' && name[16] <= '2';
 }
 
+bool IsReferenceAudioMultipartField(std::string_view name) {
+  return name.size() == 17 && name.starts_with("reference_audio_") &&
+         name[16] >= '0' && name[16] <= '2';
+}
+
 bool ParseSizeString(std::string_view size, int* width, int* height) {
   const std::size_t sep = size.find('x');
   if (sep == std::string_view::npos || sep == 0 || sep + 1 >= size.size()) {
@@ -229,7 +234,8 @@ std::optional<json::Value> ParseMultipartBody(
                     field_name == "latent_video" ||
                     field_name == "latent_audio" ||
                     IsReferenceMultipartField(field_name) ||
-                    IsReferenceVideoMultipartField(field_name))) {
+                    IsReferenceVideoMultipartField(field_name) ||
+                    IsReferenceAudioMultipartField(field_name))) {
           // Keyframe/reference/latent/video fields keep raw bytes out of JSON.
           (*binary_fields)[field_name] = std::string(content);
           result[field_name] = std::string();
@@ -972,6 +978,22 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
     }
   }
 
+  std::vector<std::vector<std::uint8_t>> reference_audios;
+  for (int i = 0; i < 3; ++i) {
+    const std::string field = "reference_audio_" + std::to_string(i);
+    const auto uploaded = binary_fields.find(field);
+    if (uploaded != binary_fields.end()) {
+      if (uploaded->second.empty() ||
+          uploaded->second.size() > (64ULL << 20U)) {
+        return Error(400, "Bad Request",
+                     "'" + field + "' is empty or exceeds 64 MiB",
+                     "invalid_reference_audio");
+      }
+      reference_audios.emplace_back(uploaded->second.begin(),
+                                    uploaded->second.end());
+    }
+  }
+
   std::vector<ext::VideoLora> loras = service.default_loras();
   if (const json::Value* loras_value = body.find("loras")) {
     std::optional<json::Value> parsed_loras;
@@ -1033,6 +1055,7 @@ HttpResponse CreateVideo(const HttpRequest& request, VideoJobService& service) {
       .last_frame_bytes = std::move(last_frame),
       .reference_image_bytes = std::move(reference_images),
       .reference_video_bytes = std::move(reference_videos),
+      .reference_audio_bytes = std::move(reference_audios),
       .lock_canvas_to_preset = lock_resolution,
       .loras = std::move(loras),
       .save_latents = save_latents,

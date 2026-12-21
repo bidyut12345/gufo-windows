@@ -76,6 +76,8 @@ struct VideoRequest {
   std::vector<std::filesystem::path> reference_images;
   /// Optional Ref2VA video references (up to 3, in packed order).
   std::vector<std::filesystem::path> reference_videos;
+  /// Optional Ref2VA standalone audio references (up to 3, in packed order).
+  std::vector<std::filesystem::path> reference_audios;
   /// When true, FL2VA keyframes center-crop onto the requested canvas instead
   /// of letting the anchor image override the video aspect ratio.
   bool lock_canvas_to_preset{false};

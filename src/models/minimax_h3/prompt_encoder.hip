@@ -1587,8 +1587,14 @@ bool EncodePromptWithVisions(const ModelInventory& inventory,
   if (telemetry != nullptr) {
     *telemetry = {};
   }
+  std::size_t vision_block_count = 0;
+  for (const MultimodalBlock& block : blocks) {
+    if (!block.is_audio) {
+      ++vision_block_count;
+    }
+  }
   if (output == nullptr || telemetry == nullptr || blocks.empty() ||
-      blocks.size() != visions.size()) {
+      vision_block_count != visions.size()) {
     SetError(error, "MiniMax H3 multimodal prompt requires matching blocks");
     return false;
   }

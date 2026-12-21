@@ -67,6 +67,12 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
   const auto emit_block = [&](std::size_t block_idx,
                               bool inline_mention = false) -> bool {
     const MultimodalBlock& block = blocks[block_idx];
+    if (block.is_audio) {
+      if (!block.prefix_label.empty() && !push_text(block.prefix_label, 1)) {
+        return false;
+      }
+      return true;
+    }
     if (block.grid_h < 2 || block.grid_w < 2 || block.grid_h % 2 != 0 ||
         block.grid_w % 2 != 0) {
       SetError(error, "MiniMax H3 multimodal vision grid must be even");
@@ -115,7 +121,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
   if (!prompt.empty()) {
     std::vector<std::pair<std::string, std::size_t>> patterns;
     for (std::size_t i = 0; i < blocks.size(); ++i) {
-      if (blocks[i].is_video) {
+      if (blocks[i].is_video || blocks[i].is_audio) {
         continue;
       }
       const std::string num = std::to_string(i + 1);

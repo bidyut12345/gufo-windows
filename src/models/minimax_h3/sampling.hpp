@@ -84,9 +84,13 @@ struct SigmaSchedule {
 struct TimeRowSchedule {
   std::vector<std::uint32_t> video_rows;
   std::vector<std::uint32_t> audio_rows;
-  // Empty when no FL2VA keyframe anchors ride the sequence; otherwise one
-  // row id per step holding max(video timestep, kH3KeyframeConditionTimestep).
+  // Empty when no FL2VA keyframe or Ref2VA visual anchors ride the sequence;
+  // otherwise one row id per step holding max(video timestep,
+  // kH3KeyframeConditionTimestep).
   std::vector<std::uint32_t> condition_rows;
+  // Empty when no Ref2VA audio references ride the sequence; otherwise one
+  // row id per step holding max(audio timestep, kH3AudioConditionTimestep).
+  std::vector<std::uint32_t> audio_condition_rows;
   std::uint32_t time_rows{0};
 };
 
@@ -94,6 +98,9 @@ struct TimeRowSchedule {
     const SigmaSchedule& schedule, std::string* error = nullptr);
 [[nodiscard]] std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
     const SigmaSchedule& schedule, std::string* error = nullptr);
+[[nodiscard]] std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
+    const SigmaSchedule& schedule, bool has_video_condition,
+    bool has_audio_condition, std::string* error = nullptr);
 
 struct Position3D {
   double temporal{0.0};
@@ -106,6 +113,7 @@ enum class SegmentKind : std::uint8_t {
   kAudioTarget,
   kVideoTarget,
   kVideoCondition,
+  kAudioCondition,
 };
 
 [[nodiscard]] std::string_view ToString(SegmentKind kind) noexcept;
@@ -123,6 +131,7 @@ struct PackedLayout {
   std::size_t audio_target_rows{0};
   std::size_t video_target_rows{0};
   std::size_t video_condition_rows{0};
+  std::size_t audio_condition_rows{0};
   int video_latent_frames{0};
   int latent_height{0};
   int latent_width{0};
@@ -136,6 +145,11 @@ struct ConditionBlock {
   int latent_width{0};
   double temporal{0.0};
   int latent_frames{1};
+};
+
+struct AudioConditionBlock {
+  int latent_frames{0};
+  double temporal{0.0};
 };
 
 [[nodiscard]] double VideoConditionRotarySpan(int latent_frames) noexcept;
@@ -157,9 +171,18 @@ struct ConditionBlock {
     std::size_t text_rows, const GenerationGeometry& geometry,
     std::span<const ConditionBlock> conditions, double target_temporal_origin,
     std::string* error = nullptr);
+// Ref2VA mixed visual + standalone audio reference blocks: ordered
+// [text | video-condition | audio-condition | audio-target | video-target].
+[[nodiscard]] std::optional<PackedLayout> BuildReferenceLayout(
+    std::size_t text_rows, const GenerationGeometry& geometry,
+    std::span<const ConditionBlock> conditions,
+    std::span<const AudioConditionBlock> audio_conditions,
+    double target_temporal_origin, std::string* error = nullptr);
 // Anchors hold per-row timestep max(video timestep, 0.999) for the whole
 // trajectory (reference keyframe_noise_aug level).
 inline constexpr float kH3KeyframeConditionTimestep = 0.999F;
+// Reference audio rows are unnoised and pinned at timestep 1.0 (sigma = 0.0).
+inline constexpr float kH3AudioConditionTimestep = 1.0F;
 // Rotary times for the supported anchors given the text row count and the
 // generated latent frame count, in packed order: first, then last. The
 // last-anchor time reproduces the reference numpy pairwise sum exactly.

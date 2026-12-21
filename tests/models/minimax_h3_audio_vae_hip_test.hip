@@ -33,6 +33,7 @@
 namespace {
 
 using gufo::minimax_h3::AudioVaeDecoder;
+using gufo::minimax_h3::AudioVaeEncoder;
 using gufo::minimax_h3::AudioVaeTelemetry;
 using gufo::minimax_h3::AudioWaveform;
 using gufo::minimax_h3::CancellationToken;
@@ -333,6 +334,262 @@ int PrimitiveTest() {
   return 0;
 }
 
+int EncoderPrimitiveTest() {
+  hipStream_t stream = nullptr;
+  Hip(hipStreamCreate(&stream), "hipStreamCreate");
+
+  // 1. Snake1d (linear alpha, unlike SnakeBeta).
+  const std::array<float, 6> snake_in = {-0.7F, 0.2F, 0.5F, -0.3F, 0.9F, -0.1F};
+  const std::array<float, 2> snake_alpha = {1.5F, 0.6F};
+  std::array<float, 6> snake_ref{};
+  for (std::size_t i = 0; i < snake_in.size(); ++i) {
+    const float a = snake_alpha[i % 2U];
+    const float s = std::sin(a * snake_in[i]);
+    snake_ref[i] = snake_in[i] + (s * s) / (a + 1.0e-9F);
+  }
+  Buffer snake_in_gpu = Upload(snake_in);
+  Buffer snake_alpha_gpu = Upload(snake_alpha);
+  Buffer snake_out_gpu(snake_in.size() * sizeof(float));
+  audio_ops::LaunchSnake1d(snake_in_gpu.As<float>(),
+                           snake_alpha_gpu.As<float>(),
+                           snake_out_gpu.As<float>(), 1, 3, 2, stream);
+
+  // 2. LayerNorm.
+  const std::array<float, 8> ln_in = {1.0F, -2.0F, 3.0F, 0.5F,
+                                      -1.0F, 2.5F, -0.5F, 4.0F};
+  const std::array<float, 4> ln_w = {1.2F, 0.8F, -0.5F, 1.5F};
+  const std::array<float, 4> ln_b = {0.1F, -0.2F, 0.3F, 0.0F};
+  std::array<float, 8> ln_ref{};
+  for (std::size_t r = 0; r < 2; ++r) {
+    float mean = 0.0F;
+    for (std::size_t c = 0; c < 4; ++c) {
+      mean += ln_in[r * 4 + c];
+    }
+    mean *= 0.25F;
+    float var = 0.0F;
+    for (std::size_t c = 0; c < 4; ++c) {
+      const float d = ln_in[r * 4 + c] - mean;
+      var += d * d;
+    }
+    const float inv = 1.0F / std::sqrt(var * 0.25F + 1.0e-5F);
+    for (std::size_t c = 0; c < 4; ++c) {
+      ln_ref[r * 4 + c] = (ln_in[r * 4 + c] - mean) * inv * ln_w[c] + ln_b[c];
+    }
+  }
+  Buffer ln_in_gpu = Upload(ln_in);
+  Buffer ln_w_gpu = Upload(ln_w);
+  Buffer ln_b_gpu = Upload(ln_b);
+  Buffer ln_out_gpu(ln_in.size() * sizeof(float));
+  audio_ops::LaunchLayerNorm(ln_in_gpu.As<float>(), ln_w_gpu.As<float>(),
+                             ln_b_gpu.As<float>(), ln_out_gpu.As<float>(), 2, 4,
+                             stream);
+
+  // 3. GeGLU (gelu_tanh).
+  const std::array<float, 4> g_in = {-1.5F, 0.0F, 0.7F, 2.0F};
+  const std::array<float, 4> u_in = {0.5F, -1.0F, 1.2F, -0.4F};
+  std::array<float, 4> geglu_ref{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    const float u = g_in[i];
+    const float gelu =
+        0.5F * u * (1.0F + std::tanh(0.7978845608028654F *
+                                     (u + 0.044715F * u * u * u)));
+    geglu_ref[i] = gelu * u_in[i];
+  }
+  Buffer g_gpu = Upload(g_in);
+  Buffer u_gpu = Upload(u_in);
+  Buffer geglu_gpu(4 * sizeof(float));
+  audio_ops::LaunchGeGlu(g_gpu.As<float>(), u_gpu.As<float>(),
+                         geglu_gpu.As<float>(), 4, stream);
+
+  // 4. Causal attention with head-mean + adaptive average pooling.
+  constexpr std::uint32_t kB = 2, kT = 3, kH = 2, kD = 4, kOut = 2;
+  constexpr std::uint32_t kM = kH * kD;
+  std::vector<float> qkv(static_cast<std::size_t>(kB) * kT * kM * 3U);
+  for (std::size_t i = 0; i < qkv.size(); ++i) {
+    qkv[i] = std::sin(static_cast<float>(i) * 0.37F);
+  }
+  std::vector<float> pooled_ref(static_cast<std::size_t>(kB) * kT * kOut, 0.0F);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(kD));
+  for (std::uint32_t b = 0; b < kB; ++b) {
+    for (std::uint32_t t = 0; t < kT; ++t) {
+      std::array<float, kD> head_mean{};
+      for (std::uint32_t h = 0; h < kH; ++h) {
+        std::vector<float> scores(t + 1U);
+        float mx = -1.0e30F;
+        for (std::uint32_t s = 0; s <= t; ++s) {
+          float dot = 0.0F;
+          for (std::uint32_t d = 0; d < kD; ++d) {
+            const float qv = qkv[((b * kT + t) * 3U + 0U) * kM + h * kD + d];
+            const float kv = qkv[((b * kT + s) * 3U + 1U) * kM + h * kD + d];
+            dot += qv * kv;
+          }
+          scores[s] = dot * scale;
+          mx = std::max(mx, scores[s]);
+        }
+        float sum = 0.0F;
+        for (std::uint32_t s = 0; s <= t; ++s) {
+          scores[s] = std::exp(scores[s] - mx);
+          sum += scores[s];
+        }
+        for (std::uint32_t d = 0; d < kD; ++d) {
+          float acc = 0.0F;
+          for (std::uint32_t s = 0; s <= t; ++s) {
+            const float vv = qkv[((b * kT + s) * 3U + 2U) * kM + h * kD + d];
+            acc += (scores[s] / sum) * vv;
+          }
+          head_mean[d] += acc / static_cast<float>(kH);
+        }
+      }
+      for (std::uint32_t oc = 0; oc < kOut; ++oc) {
+        const std::uint32_t grp = kD / kOut;
+        float acc = 0.0F;
+        for (std::uint32_t j = 0; j < grp; ++j) {
+          acc += head_mean[oc * grp + j];
+        }
+        pooled_ref[(b * kT + t) * kOut + oc] = acc / static_cast<float>(grp);
+      }
+    }
+  }
+  Buffer qkv_gpu = Upload(qkv);
+  Buffer heads_gpu(static_cast<std::size_t>(kB) * kT * kM * sizeof(float));
+  Buffer pooled_gpu(pooled_ref.size() * sizeof(float));
+  audio_ops::LaunchAudioCausalAttention(qkv_gpu.As<float>(),
+                                        heads_gpu.As<float>(),
+                                        pooled_gpu.As<float>(), kB, kT, kH, kD,
+                                        kOut, stream);
+
+  // 5. Strided Conv1d im2col with offset.
+  // B=1, in_len=6, in_c=2, stride=2, k=4, p=1, d=1 -> out_len=3, chunk offset=1, len=2
+  std::vector<float> ci(12);
+  for (std::size_t i = 0; i < ci.size(); ++i) {
+    ci[i] = static_cast<float>(i + 1);
+  }
+  std::vector<float> col_ref(2 * 2 * 4, 0.0F);
+  for (int lt = 0; lt < 2; ++lt) {
+    const int ot = 1 + lt;
+    for (int c = 0; c < 2; ++c) {
+      for (int tap = 0; tap < 4; ++tap) {
+        const int it = ot * 2 - 1 + tap;
+        if (it >= 0 && it < 6) {
+          col_ref[(lt * 2 + c) * 4 + tap] = ci[it * 2 + c];
+        }
+      }
+    }
+  }
+  Buffer ci_gpu = Upload(ci);
+  Buffer col_gpu(col_ref.size() * sizeof(float));
+  audio_ops::LaunchConv1dStridedIm2Col(ci_gpu.As<float>(), col_gpu.As<float>(),
+                                        1, 6, 2, 1, 2, 4, 2, 1, 1, stream);
+
+  // 6. NormalizeAudioLatentRows.
+  const std::array<float, 4> raw_rows = {1.0F, 5.0F, 3.0F, 9.0F};
+  const std::array<float, 2> norm_mean = {1.0F, 3.0F};
+  const std::array<float, 2> norm_std = {2.0F, 2.0F};
+  const std::array<float, 4> norm_ref = {0.0F, 1.0F, 1.0F, 3.0F};
+  Buffer raw_rows_gpu = Upload(raw_rows);
+  Buffer norm_mean_gpu = Upload(norm_mean);
+  Buffer norm_std_gpu = Upload(norm_std);
+  Buffer norm_out_gpu(4 * sizeof(float));
+  audio_ops::LaunchNormalizeAudioLatentRows(
+      raw_rows_gpu.As<float>(), norm_mean_gpu.As<float>(),
+      norm_std_gpu.As<float>(), norm_out_gpu.As<float>(), 2, 2, stream);
+
+  Hip(hipStreamSynchronize(stream), "encoder primitives sync");
+  Compare(Download(&snake_out_gpu, snake_ref.size()), snake_ref, 1.0e-5F,
+          "Snake1d");
+  Compare(Download(&ln_out_gpu, ln_ref.size()), ln_ref, 1.0e-5F, "LayerNorm");
+  Compare(Download(&geglu_gpu, geglu_ref.size()), geglu_ref, 1.0e-5F, "GeGLU");
+  Compare(Download(&pooled_gpu, pooled_ref.size()), pooled_ref, 1.0e-5F,
+          "AudioCausalAttention");
+  Compare(Download(&col_gpu, col_ref.size()), col_ref, 0.0F,
+          "Conv1dStridedIm2Col");
+  Compare(Download(&norm_out_gpu, norm_ref.size()), norm_ref, 1.0e-6F,
+          "NormalizeAudioLatentRows");
+  Hip(hipStreamDestroy(stream), "hipStreamDestroy");
+  std::cout
+      << "ok: MiniMax H3 AudioVAE encoder HIP primitives match host references\n";
+  return 0;
+}
+
+std::vector<float> ReadF32(const std::filesystem::path& path,
+                           std::size_t elements);
+
+int EncoderRealTest() {
+  const char* model_root = std::getenv("GUFO_H3_MODEL_ROOT");
+  const char* manifest_override = std::getenv("GUFO_H3_MANIFEST");
+  const char* golden_value = std::getenv("GUFO_H3_AUDIO_ENC_GOLDEN");
+  if (model_root == nullptr || *model_root == '\0' || golden_value == nullptr ||
+      *golden_value == '\0') {
+    std::cout
+        << "SKIP: set GUFO_H3_MODEL_ROOT and GUFO_H3_AUDIO_ENC_GOLDEN\n";
+    return 77;
+  }
+  const std::filesystem::path manifest =
+      (manifest_override != nullptr && *manifest_override != '\0')
+          ? std::filesystem::path(manifest_override)
+          : std::filesystem::path(GUFO_H3_SOURCE_MANIFEST);
+  const std::filesystem::path golden(golden_value);
+  std::string error;
+  gufo::minimax_h3::InspectionOptions opts;
+  opts.require_pinned_manifest = (manifest_override == nullptr ||
+                                  *manifest_override == '\0');
+  auto inventory = ModelInventory::Inspect(model_root, manifest, opts, &error);
+  if (!inventory.has_value()) {
+    Fail(error);
+  }
+  const json::Value meta = json::ParseFile(golden / "meta.json", 1U << 20U);
+  const int samples = static_cast<int>(Required(meta, "samples").AsInt64());
+  const int latent_frames =
+      static_cast<int>(Required(meta, "latent_frames").AsInt64());
+  AudioWaveform wf;
+  wf.channels = 2;
+  wf.samples = samples;
+  wf.sample_rate = 32000;
+  wf.pcm = ReadF32(golden / "waveform.f32",
+                   static_cast<std::size_t>(2 * samples));
+  const std::vector<float> expected = ReadF32(
+      golden / "latent_rows.f32",
+      static_cast<std::size_t>(2 * latent_frames * 32));
+  AudioVaeTelemetry telemetry;
+  auto encoder = AudioVaeEncoder::Create(*inventory, nullptr, &telemetry,
+                                         &error);
+  if (encoder == nullptr) {
+    Fail(error);
+  }
+  std::vector<float> got;
+  int got_frames = 0;
+  if (!encoder->Encode(wf, nullptr, &got, &got_frames, &telemetry, &error)) {
+    Fail(error);
+  }
+  if (got_frames != latent_frames || got.size() != expected.size()) {
+    Fail("AudioVAE encoder output shape mismatch: frames=" +
+         std::to_string(got_frames) + " vs " + std::to_string(latent_frames));
+  }
+  double max_abs = 0.0;
+  double sq_err = 0.0;
+  double sq_ref = 0.0;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    if (!std::isfinite(got[i])) {
+      Fail("AudioVAE encoder emitted non-finite value at " + std::to_string(i));
+    }
+    const double d = static_cast<double>(got[i]) - expected[i];
+    max_abs = std::max(max_abs, std::abs(d));
+    sq_err += d * d;
+    sq_ref += static_cast<double>(expected[i]) * expected[i];
+  }
+  const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1.0e-24));
+  std::cout << "AudioVAE encoder vs PyTorch: max_abs=" << max_abs
+            << " rel_l2=" << rel_l2
+            << " encode_ms=" << telemetry.decode_ms
+            << " load_ms=" << telemetry.load_ms
+            << " peak_bytes=" << telemetry.peak_live_bytes << '\n';
+  if (max_abs > 1.0e-3 || rel_l2 > 5.0e-4) {
+    Fail("AudioVAE encoder parity gate failed");
+  }
+  std::cout << "ok: MiniMax H3 AudioVAE encoder matches PyTorch reference\n";
+  return 0;
+}
+
 std::vector<float> ReadF32(const std::filesystem::path& path,
                            std::size_t elements) {
   std::ifstream input(path, std::ios::binary);
@@ -575,14 +832,21 @@ int RealTest() {
 
 int main(int argc, char** argv) {
   if (argc != 2) {
-    Fail("expected --primitives or --real");
+    Fail("expected --primitives, --encoder-primitives, --real, or "
+         "--encoder-real");
   }
   const std::string mode = argv[1];
   if (mode == "--primitives") {
     return PrimitiveTest();
   }
+  if (mode == "--encoder-primitives") {
+    return EncoderPrimitiveTest();
+  }
   if (mode == "--real") {
     return RealTest();
+  }
+  if (mode == "--encoder-real") {
+    return EncoderRealTest();
   }
   Fail("unknown mode " + mode);
 }

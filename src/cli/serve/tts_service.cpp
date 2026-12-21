@@ -209,7 +209,8 @@ const ext::TtsConditioningCapabilities& TtsService::conditioning()
       /*default_voice=*/{},
       /*reference_audio=*/ext::TtsConditioningMode::kUnsupported,
       /*reference_presets=*/false,
-      /*instructions=*/ext::TtsConditioningMode::kUnsupported};
+      /*instructions=*/ext::TtsConditioningMode::kUnsupported,
+      /*continuation=*/false};
   return impl_->options.conditioning.has_value() ? *impl_->options.conditioning
                                                  : kNoneSupported;
 }

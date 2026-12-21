@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -204,6 +206,38 @@ bool HasCompleteAbcBar(const std::string& abc, std::string* complete_prefix) {
   return true;
 }
 
+std::string RewritePlanField(const std::string& plan, const std::string& key,
+                             const std::string& value) {
+  std::istringstream iss(plan);
+  std::string line;
+  std::ostringstream oss;
+  const std::string prefix = key + ":";
+  bool replaced = false;
+  bool skipping_block = false;
+  bool first = true;
+  while (std::getline(iss, line)) {
+    const bool is_indented =
+        !line.empty() && std::isspace(static_cast<unsigned char>(line[0]));
+    if (skipping_block && is_indented) {
+      continue;
+    }
+    skipping_block = false;
+    if (!first)
+      oss << '\n';
+    first = false;
+    if (!replaced && !is_indented && line.rfind(prefix, 0) == 0) {
+      oss << key << ": " << value;
+      replaced = true;
+      const std::string rest = TrimStr(line.substr(prefix.size()));
+      if (rest == "|-" || rest == "|")
+        skipping_block = true;
+    } else {
+      oss << line;
+    }
+  }
+  return oss.str();
+}
+
 }  // namespace
 
 bool IsInstrumentalLyric(const std::string& lyrics) {
@@ -382,7 +416,7 @@ bool Qwen35LoopLm::StepLogits(std::int32_t token_id,
 
 std::int32_t Qwen35LoopLm::SampleToken(
     std::vector<float>& logits, Stage stage, const StageSamplingConfig& cfg,
-    const std::vector<std::int32_t>& stage_history,
+    const std::vector<std::int32_t>& stage_history, int min_music_tokens,
     std::uint64_t* rng_state) const {
   const int vocab = static_cast<int>(logits.size());
   const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -394,9 +428,11 @@ std::int32_t Qwen35LoopLm::SampleToken(
     for (int i = text_limit_id_; i < vocab; ++i)
       logits[static_cast<std::size_t>(i)] = neg_inf;
   } else {
+    const bool allow_stop =
+        static_cast<int>(stage_history.size()) >= min_music_tokens;
     for (int i = 0; i < vocab; ++i) {
       const bool is_music = (i >= first_music_id_ && i <= last_music_id_);
-      const bool is_stop = (i == eos_id_ || i == im_end_id_);
+      const bool is_stop = allow_stop && (i == eos_id_ || i == im_end_id_);
       if (!is_music && !is_stop)
         logits[static_cast<std::size_t>(i)] = neg_inf;
     }
@@ -492,8 +528,8 @@ bool Qwen35LoopLm::RunStage(Stage stage,
                             const std::vector<std::int32_t>& prefix_ids,
                             std::vector<std::int32_t>* gen_ids, int limit,
                             const StageSamplingConfig& sampling,
-                            std::uint64_t seed, std::string* stop_reason,
-                            std::int32_t* stop_token,
+                            std::uint64_t seed, int min_music_tokens,
+                            std::string* stop_reason, std::int32_t* stop_token,
                             const std::function<bool()>& is_cancelled,
                             std::string* error) {
   std::vector<std::int32_t> full_prefix = prefix_ids;
@@ -508,12 +544,30 @@ bool Qwen35LoopLm::RunStage(Stage stage,
   }
 
   std::vector<float> logits;
+  const auto t_prefill0 = std::chrono::steady_clock::now();
   if (!PrefillAndLogits(full_prefix, &logits, error))
     return false;
+  const auto t_prefill1 = std::chrono::steady_clock::now();
+  const char* stage_name = (stage == Stage::kPlan)
+                               ? "plan"
+                               : ((stage == Stage::kAbc) ? "abc" : "music");
+  {
+    const auto prefill_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_prefill1 -
+                                                              t_prefill0)
+            .count();
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] lm stage=%s prefill=%zu done (%lld ms) "
+                 "prefix_tokens=%zu budget=%d\n",
+                 stage_name, full_prefix.size(), prefill_ms, gen_ids->size(),
+                 limit);
+    std::fflush(stderr);
+  }
 
   std::uint64_t rng = seed;
   int same_run = 0;
   std::int32_t prev_tok = -1;
+  auto last_log = std::chrono::steady_clock::now();
 
   for (int step = 0; step < remaining; ++step) {
     if (is_cancelled && is_cancelled()) {
@@ -523,9 +577,11 @@ bool Qwen35LoopLm::RunStage(Stage stage,
     }
 
     const std::int32_t tok =
-        SampleToken(logits, stage, sampling, *gen_ids, &rng);
+        SampleToken(logits, stage, sampling, *gen_ids, min_music_tokens, &rng);
     gen_ids->push_back(tok);
 
+    const char* next_reason = nullptr;
+    const char* stop_tag = "";
     if (stage == Stage::kMusic) {
       if (tok == prev_tok) {
         ++same_run;
@@ -534,34 +590,59 @@ bool Qwen35LoopLm::RunStage(Stage stage,
         same_run = 1;
       }
       if (tok == eos_id_ || tok == im_end_id_) {
-        *stop_reason = "stop";
-        *stop_token = tok;
-        return true;
-      }
-      // RepeatGuard (limit = 16 for penalized music stage).
-      if (sampling.penalty > 1.0f && sampling.window > 0 && same_run >= 16) {
-        *stop_reason = "repeat_guard";
-        *stop_token = tok;
-        return true;
+        next_reason = "stop";
+        stop_tag = " [eos]";
+      } else if (sampling.penalty > 1.0f && sampling.window > 0 &&
+                 same_run >= 16) {
+        // RepeatGuard (limit = 16 for penalized music stage).
+        next_reason = "repeat_guard";
+        stop_tag = " [repeat_guard]";
       }
     } else if (stage == Stage::kPlan) {
       if (tok == think_end_id_ || tok == eos_id_ || tok == im_end_id_) {
-        *stop_reason = "stop";
-        *stop_token = tok;
-        return true;
+        next_reason = "stop";
+        stop_tag = " [stop]";
       }
     } else {
       if (tok == eos_id_ || tok == im_end_id_) {
-        *stop_reason = "stop";
-        *stop_token = tok;
-        return true;
+        next_reason = "stop";
+        stop_tag = " [stop]";
+      } else if (tokenizer_.Decode(*gen_ids).find("</abc>") !=
+                 std::string::npos) {
+        next_reason = "abc_tag";
+        stop_tag = " [</abc>]";
       }
-      const std::string decoded = tokenizer_.Decode(*gen_ids);
-      if (decoded.find("</abc>") != std::string::npos) {
-        *stop_reason = "abc_tag";
-        *stop_token = tok;
-        return true;
+    }
+
+    const bool stopping = (next_reason != nullptr);
+    const auto now = std::chrono::steady_clock::now();
+    const double log_gap =
+        std::chrono::duration<double>(now - last_log).count();
+    if (stopping || step + 1 == remaining || log_gap >= 2.0) {
+      const double elapsed_s = std::max(
+          1e-3, std::chrono::duration<double>(now - t_prefill1).count());
+      const double rate = static_cast<double>(step + 1) / elapsed_s;
+      if (stage == Stage::kMusic) {
+        std::fprintf(
+            stderr,
+            "[ace-music-v1-flash] lm stage=music tokens=%zu/%d (%.1fs/%.1fs) "
+            "new=%d speed=%.1f tok/s%s\n",
+            gen_ids->size(), limit, static_cast<double>(gen_ids->size()) / 25.0,
+            static_cast<double>(limit) / 25.0, step + 1, rate, stop_tag);
+      } else {
+        std::fprintf(stderr,
+                     "[ace-music-v1-flash] lm stage=%s tokens=%zu/%d "
+                     "speed=%.1f tok/s%s\n",
+                     stage_name, gen_ids->size(), limit, rate, stop_tag);
       }
+      std::fflush(stderr);
+      last_log = now;
+    }
+
+    if (stopping) {
+      *stop_reason = next_reason;
+      *stop_token = tok;
+      return true;
     }
 
     if (step + 1 < remaining) {
@@ -583,166 +664,278 @@ bool Qwen35LoopLm::Generate(const LmRequest& req, LmResult* result,
     return false;
   }
   result->metadata = LmPlanMetadata{};
+  result->resolved_plan.clear();
   result->abc_score.clear();
   result->music_tokens.clear();
 
   const std::string user_prompt = PrepareUserPrompt(req.caption, req.lyrics);
-  bool active_abc = req.use_abc;
-  std::vector<std::int32_t> plan_prefix;
-  if (!tokenizer_.Encode(BuildChatPrompt(user_prompt, active_abc), &plan_prefix,
-                         error)) {
-    return false;
-  }
-
   const StageSamplingConfig plan_sampling{1.0f, 30, 0.9f, 1.0f, 0};
   const StageSamplingConfig abc_sampling{0.7f, 30, 0.9f, 1.005f, 100};
   const StageSamplingConfig music_sampling{1.0f, 100, 0.95f, 1.2f, 50};
 
-  // Stage 1: Plan with retry support and forced given overrides.
   LmPlanMetadata meta;
-  std::string plan_text;
-  bool plan_ok = false;
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    std::vector<std::int32_t> plan_ids;
-    if (req.bpm.has_value()) {
-      const std::string seed_prefix =
-          "<think>\nbpm: " + std::to_string(*req.bpm) + "\n";
-      if (!tokenizer_.Encode(seed_prefix, &plan_ids, error))
-        return false;
-    }
-    std::string reason;
-    std::int32_t stop_tok = -1;
-    const std::uint64_t retry_seed =
-        req.seed + static_cast<std::uint64_t>(attempt) * 1000003ULL;
-    if (!RunStage(Stage::kPlan, plan_prefix, &plan_ids, 1024, plan_sampling,
-                  retry_seed, &reason, &stop_tok, is_cancelled, error)) {
-      return false;
-    }
-    if (stop_tok == think_end_id_ &&
-        (plan_ids.empty() || plan_ids.back() != think_end_id_)) {
-      plan_ids.push_back(think_end_id_);
-    }
-    const std::string raw = tokenizer_.Decode(plan_ids);
-    const auto end_pos = raw.find("</think>");
-    if (end_pos == std::string::npos)
-      continue;
-    plan_text = raw.substr(0, end_pos + 8);
-    meta = LmPlanMetadata{};
-    meta.raw_plan = plan_text;
-    if (ParsePlanYaml(plan_text, &meta)) {
-      plan_ok = true;
-      break;
-    }
-  }
-  if (!plan_ok) {
-    // Fallback safe metadata if 5 planning attempts failed to close </think>.
-    meta.caption = TrimStr(req.caption);
-    meta.duration_seconds = req.duration_seconds.value_or(30.0f);
-    plan_text = "<think>\nbpm: " + std::to_string(req.bpm.value_or(120)) +
-                "\ncaption: " + meta.caption + "\nduration: " +
-                std::to_string(static_cast<int>(meta.duration_seconds)) +
-                "\n</think>";
-  }
-
-  if (req.bpm.has_value()) {
-    meta.bpm = *req.bpm;
-    meta.has_bpm = true;
-  }
-  if (req.keyscale.has_value() && !req.keyscale->empty())
-    meta.keyscale = *req.keyscale;
-  if (req.timesignature.has_value() && !req.timesignature->empty())
-    meta.timesignature = *req.timesignature;
-  if (req.language.has_value() && !req.language->empty())
-    meta.language = *req.language;
-  if (meta.caption.empty())
-    meta.caption = TrimStr(req.caption);
-
-  if (req.duration_seconds.has_value()) {
-    meta.duration_seconds = std::clamp(*req.duration_seconds, 5.0f, 600.0f);
-  } else {
-    meta.duration_seconds = std::clamp(meta.duration_seconds, 30.0f, 600.0f);
-  }
-  result->metadata = meta;
-
-  // Rebuild canonical plan block cleanly with resolved metadata so ABC & Music
-  // see exact duration/bpm.
-  std::string resolved_plan = plan_text;
-  {
-    const auto d_pos = resolved_plan.find("\nduration:");
-    if (d_pos != std::string::npos) {
-      const auto d_nl = resolved_plan.find('\n', d_pos + 1);
-      if (d_nl != std::string::npos) {
-        resolved_plan.replace(
-            d_pos, d_nl - d_pos,
-            "\nduration: " + std::to_string(static_cast<int>(
-                                 std::round(meta.duration_seconds))));
-      }
-    }
-  }
-
-  // Stage 2: Optional ABC score.
+  std::string resolved_plan;
+  bool active_abc = req.use_abc;
   std::vector<std::int32_t> music_prefix;
-  if (active_abc) {
-    std::vector<std::int32_t> abc_prefix;
-    if (!tokenizer_.Encode(
-            BuildChatPrompt(user_prompt, true) + resolved_plan + "\n<abc>\n",
-            &abc_prefix, error)) {
-      return false;
+  std::vector<std::int32_t> music_ids;
+  int min_music_tokens = 0;
+
+  if (req.continuation.has_value()) {
+    const LmContinuationInput& cont = *req.continuation;
+    meta = cont.metadata;
+    const std::string req_cap = TrimStr(req.caption);
+    if (!req_cap.empty())
+      meta.caption = req_cap;
+    if (req.bpm.has_value()) {
+      meta.bpm = *req.bpm;
+      meta.has_bpm = true;
     }
-    std::vector<std::int32_t> abc_ids;
-    std::string reason;
-    std::int32_t stop_tok = -1;
-    if (!RunStage(Stage::kAbc, abc_prefix, &abc_ids, 2048, abc_sampling,
-                  req.seed, &reason, &stop_tok, is_cancelled, error)) {
-      return false;
-    }
-    std::string abc_raw = tokenizer_.Decode(abc_ids);
-    const auto close_tag = abc_raw.find("</abc>");
-    if (close_tag != std::string::npos) {
-      abc_raw = abc_raw.substr(0, close_tag + 6);
+    if (req.keyscale.has_value() && !req.keyscale->empty())
+      meta.keyscale = *req.keyscale;
+    if (req.timesignature.has_value() && !req.timesignature->empty())
+      meta.timesignature = *req.timesignature;
+    if (req.language.has_value() && !req.language->empty())
+      meta.language = *req.language;
+
+    if (req.duration_seconds.has_value()) {
+      meta.duration_seconds = std::clamp(*req.duration_seconds, 5.0f, 600.0f);
     } else {
-      std::string complete_bar;
-      if (HasCompleteAbcBar(abc_raw, &complete_bar)) {
-        abc_raw = complete_bar + "\n</abc>";
-      } else {
-        active_abc = false;
+      meta.duration_seconds = std::clamp(meta.duration_seconds, 30.0f, 600.0f);
+    }
+
+    resolved_plan = cont.resolved_plan;
+    if (resolved_plan.empty()) {
+      resolved_plan =
+          "<think>\nbpm: " + std::to_string(meta.bpm) +
+          "\ncaption: " + meta.caption + "\nduration: " +
+          std::to_string(static_cast<int>(std::round(meta.duration_seconds))) +
+          "\n</think>";
+    } else {
+      resolved_plan = RewritePlanField(
+          resolved_plan, "duration",
+          std::to_string(static_cast<int>(std::round(meta.duration_seconds))));
+      if (!meta.caption.empty()) {
+        resolved_plan =
+            RewritePlanField(resolved_plan, "caption", meta.caption);
       }
     }
+    meta.raw_plan = resolved_plan;
+    result->metadata = meta;
+    result->resolved_plan = resolved_plan;
+
+    active_abc = cont.use_abc && !cont.abc_score.empty();
     if (active_abc) {
-      result->abc_score = abc_raw;
+      result->abc_score = cont.abc_score;
       if (!tokenizer_.Encode(BuildChatPrompt(user_prompt, true) +
-                                 resolved_plan + "\n<abc>\n" + abc_raw + "\n\n",
+                                 resolved_plan + "\n<abc>\n" + cont.abc_score +
+                                 "\n\n",
                              &music_prefix, error)) {
         return false;
       }
+    } else {
+      if (!tokenizer_.Encode(
+              BuildChatPrompt(user_prompt, false) + resolved_plan + "\n\n",
+              &music_prefix, error)) {
+        return false;
+      }
     }
-  }
-  if (!active_abc) {
-    if (!tokenizer_.Encode(
-            BuildChatPrompt(user_prompt, false) + resolved_plan + "\n\n",
-            &music_prefix, error)) {
+
+    music_ids.reserve(cont.prefix_music_tokens.size() + 1024);
+    for (std::int32_t tok : cont.prefix_music_tokens) {
+      if (tok < 0 || first_music_id_ + tok > last_music_id_) {
+        if (error != nullptr)
+          *error = "invalid music token in continuation prefix";
+        return false;
+      }
+      music_ids.push_back(first_music_id_ + tok);
+    }
+    min_music_tokens =
+        static_cast<int>(music_ids.size()) + std::max(0, cont.min_new_tokens);
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] lm stage=plan skipped (continuation "
+                 "bpm=%d key=\"%s\" dur=%.1fs)\n",
+                 meta.bpm, meta.keyscale.c_str(), meta.duration_seconds);
+    std::fflush(stderr);
+  } else {
+    std::vector<std::int32_t> plan_prefix;
+    if (!tokenizer_.Encode(BuildChatPrompt(user_prompt, active_abc),
+                           &plan_prefix, error)) {
       return false;
+    }
+
+    std::fprintf(stderr, "[ace-music-v1-flash] lm stage=plan start...\n");
+    std::fflush(stderr);
+    const auto t_plan0 = std::chrono::steady_clock::now();
+
+    // Stage 1: Plan with retry support and forced given overrides.
+    std::string plan_text;
+    bool plan_ok = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      std::vector<std::int32_t> plan_ids;
+      if (req.bpm.has_value()) {
+        const std::string seed_prefix =
+            "<think>\nbpm: " + std::to_string(*req.bpm) + "\n";
+        if (!tokenizer_.Encode(seed_prefix, &plan_ids, error))
+          return false;
+      }
+      std::string reason;
+      std::int32_t stop_tok = -1;
+      const std::uint64_t retry_seed =
+          req.seed + static_cast<std::uint64_t>(attempt) * 1000003ULL;
+      if (!RunStage(Stage::kPlan, plan_prefix, &plan_ids, 1024, plan_sampling,
+                    retry_seed, 0, &reason, &stop_tok, is_cancelled, error)) {
+        return false;
+      }
+      if (stop_tok == think_end_id_ &&
+          (plan_ids.empty() || plan_ids.back() != think_end_id_)) {
+        plan_ids.push_back(think_end_id_);
+      }
+      const std::string raw = tokenizer_.Decode(plan_ids);
+      const auto end_pos = raw.find("</think>");
+      if (end_pos == std::string::npos)
+        continue;
+      plan_text = raw.substr(0, end_pos + 8);
+      meta = LmPlanMetadata{};
+      meta.raw_plan = plan_text;
+      if (ParsePlanYaml(plan_text, &meta)) {
+        plan_ok = true;
+        break;
+      }
+    }
+    if (!plan_ok) {
+      // Fallback safe metadata if 5 planning attempts failed to close </think>.
+      meta.caption = TrimStr(req.caption);
+      meta.duration_seconds = req.duration_seconds.value_or(30.0f);
+      plan_text = "<think>\nbpm: " + std::to_string(req.bpm.value_or(120)) +
+                  "\ncaption: " + meta.caption + "\nduration: " +
+                  std::to_string(static_cast<int>(meta.duration_seconds)) +
+                  "\n</think>";
+    }
+
+    if (req.bpm.has_value()) {
+      meta.bpm = *req.bpm;
+      meta.has_bpm = true;
+    }
+    if (req.keyscale.has_value() && !req.keyscale->empty())
+      meta.keyscale = *req.keyscale;
+    if (req.timesignature.has_value() && !req.timesignature->empty())
+      meta.timesignature = *req.timesignature;
+    if (req.language.has_value() && !req.language->empty())
+      meta.language = *req.language;
+    if (meta.caption.empty())
+      meta.caption = TrimStr(req.caption);
+
+    if (req.duration_seconds.has_value()) {
+      meta.duration_seconds = std::clamp(*req.duration_seconds, 5.0f, 600.0f);
+    } else {
+      meta.duration_seconds = std::clamp(meta.duration_seconds, 30.0f, 600.0f);
+    }
+    result->metadata = meta;
+
+    // Rebuild canonical plan block cleanly with resolved metadata so ABC &
+    // Music see exact duration/bpm.
+    resolved_plan = RewritePlanField(
+        plan_text, "duration",
+        std::to_string(static_cast<int>(std::round(meta.duration_seconds))));
+    result->resolved_plan = resolved_plan;
+
+    const auto t_plan1 = std::chrono::steady_clock::now();
+    std::fprintf(
+        stderr,
+        "[ace-music-v1-flash] lm stage=plan done (%lld ms) bpm=%d "
+        "key=\"%s\" ts=\"%s\" lang=\"%s\" target_dur=%.1fs\n",
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_plan1 - t_plan0)
+            .count(),
+        meta.bpm, meta.keyscale.c_str(), meta.timesignature.c_str(),
+        meta.language.c_str(), meta.duration_seconds);
+    std::fflush(stderr);
+
+    // Stage 2: Optional ABC score.
+    if (active_abc) {
+      std::fprintf(stderr, "[ace-music-v1-flash] lm stage=abc start...\n");
+      std::fflush(stderr);
+      const auto t_abc0 = std::chrono::steady_clock::now();
+      std::vector<std::int32_t> abc_prefix;
+      if (!tokenizer_.Encode(
+              BuildChatPrompt(user_prompt, true) + resolved_plan + "\n<abc>\n",
+              &abc_prefix, error)) {
+        return false;
+      }
+      std::vector<std::int32_t> abc_ids;
+      std::string reason;
+      std::int32_t stop_tok = -1;
+      if (!RunStage(Stage::kAbc, abc_prefix, &abc_ids, 2048, abc_sampling,
+                    req.seed, 0, &reason, &stop_tok, is_cancelled, error)) {
+        return false;
+      }
+      std::string abc_raw = tokenizer_.Decode(abc_ids);
+      const auto close_tag = abc_raw.find("</abc>");
+      if (close_tag != std::string::npos) {
+        abc_raw = abc_raw.substr(0, close_tag + 6);
+      } else {
+        std::string complete_bar;
+        if (HasCompleteAbcBar(abc_raw, &complete_bar)) {
+          abc_raw = complete_bar + "\n</abc>";
+        } else {
+          active_abc = false;
+        }
+      }
+      const auto t_abc1 = std::chrono::steady_clock::now();
+      std::fprintf(
+          stderr,
+          "[ace-music-v1-flash] lm stage=abc done (%lld ms) tokens=%zu "
+          "bars_ok=%s\n",
+          std::chrono::duration_cast<std::chrono::milliseconds>(t_abc1 - t_abc0)
+              .count(),
+          abc_ids.size(), active_abc ? "true" : "false");
+      std::fflush(stderr);
+      if (active_abc) {
+        result->abc_score = abc_raw;
+        if (!tokenizer_.Encode(BuildChatPrompt(user_prompt, true) +
+                                   resolved_plan + "\n<abc>\n" + abc_raw +
+                                   "\n\n",
+                               &music_prefix, error)) {
+          return false;
+        }
+      }
+    }
+    if (!active_abc) {
+      if (!tokenizer_.Encode(
+              BuildChatPrompt(user_prompt, false) + resolved_plan + "\n\n",
+              &music_prefix, error)) {
+        return false;
+      }
     }
   }
 
   // Stage 3: 25 Hz audio semantic tokens with RepeatGuard recoveries.
-  const int music_budget =
-      std::max(2, static_cast<int>(std::floor(meta.duration_seconds * 25.0f)));
-  std::vector<std::int32_t> music_ids;
+  const std::size_t prefix_floor = music_ids.size();
+  const int music_budget = std::max<int>(
+      static_cast<int>(prefix_floor) + 2,
+      static_cast<int>(std::floor(meta.duration_seconds * 25.0f)));
+  min_music_tokens = std::min(min_music_tokens, std::max(0, music_budget - 1));
   for (int rec = 0; rec <= 3; ++rec) {
     std::string reason;
     std::int32_t stop_tok = -1;
     if (!RunStage(Stage::kMusic, music_prefix, &music_ids, music_budget,
                   music_sampling,
-                  req.seed + 1ULL + static_cast<std::uint64_t>(rec), &reason,
-                  &stop_tok, is_cancelled, error)) {
+                  req.seed + 1ULL + static_cast<std::uint64_t>(rec),
+                  min_music_tokens, &reason, &stop_tok, is_cancelled, error)) {
       return false;
     }
     if (reason != "repeat_guard")
       break;
-    // Rewind the trailing 16 repeated tokens before retrying.
-    if (music_ids.size() >= 16)
-      music_ids.resize(music_ids.size() - 16);
+    // Rewind the trailing 16 repeated tokens before retrying without crossing
+    // below the retained continuation prefix.
+    const std::size_t rewind_to = (music_ids.size() >= prefix_floor + 16)
+                                      ? (music_ids.size() - 16)
+                                      : prefix_floor;
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] lm repeat_guard rewind %zu -> %zu "
+                 "(attempt %d/3)\n",
+                 music_ids.size(), rewind_to, rec + 1);
+    std::fflush(stderr);
+    music_ids.resize(rewind_to);
   }
 
   for (std::int32_t id : music_ids) {

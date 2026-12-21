@@ -139,6 +139,20 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
         request.reference_videos.emplace_back(value);
         return true;
       });
+  parser.AddCustomOption(
+      "", "--reference-audio", "FILE",
+      "Ref2VA standalone reference audio clip (up to 3, repeatable in packed "
+      "order)",
+      "Model & Output",
+      [&request](std::string_view, std::string_view value, std::string* error) {
+        if (request.reference_audios.size() >= 3U) {
+          SetError(error,
+                   "MiniMax H3 accepts at most 3 --reference-audio clips");
+          return false;
+        }
+        request.reference_audios.emplace_back(value);
+        return true;
+      });
   parser.AddFlag("", "--lock-resolution",
                  "Keep selected resolution when --first-frame or --last-frame "
                  "is set (cover-crop instead of matching image aspect)",
@@ -509,7 +523,8 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   };
   if (multi_seg) {
     double f = 0.0;
-    if (subphase == "prompt" || subphase == "video_ref_vae") {
+    if (subphase == "prompt" || subphase == "video_ref_vae" ||
+        subphase == "audio_ref_vae") {
       f = scaled(0.00, 0.06);
     } else if (subphase == "denoiser") {
       f = scaled(0.06, 0.82);
@@ -527,7 +542,8 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   if (subphase == "inventory") {
     return scaled(0.01, 0.03);
   }
-  if (subphase == "prompt" || subphase == "video_ref_vae") {
+  if (subphase == "prompt" || subphase == "video_ref_vae" ||
+      subphase == "audio_ref_vae") {
     return scaled(0.03, 0.10);
   }
   if (subphase == "denoiser") {

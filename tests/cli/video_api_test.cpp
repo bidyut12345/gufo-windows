@@ -910,6 +910,56 @@ void TestLatentsAndFaceRefineEndpoint(const std::filesystem::path& root) {
         "non-boolean gufo.s3_corrector returns 400");
 }
 
+void TestReferenceAudioMultipart(const std::filesystem::path& root) {
+  FakeRunner runner;
+  VideoJobService service(Options(root, &runner));
+  Check(service.ready(), service.initialization_error());
+
+  const std::string aud0 = "FAKE_AUDIO_BYTES_0";
+  const std::string aud1 = "FAKE_AUDIO_BYTES_1";
+  const std::string body = MultipartWithFiles(
+      "ref-audio-boundary",
+      {{"model", "minimax-h3"},
+       {"prompt", "<Audio 1> speaks calmly"},
+       {"size", "512x512"},
+       {"seconds", "5"}},
+      {{"reference_audio_0", "voice0.wav", aud0},
+       {"reference_audio_1", "voice1.wav", aud1}});
+  const HttpResponse resp =
+      Send(service, "POST", "/v1/videos", body, {},
+           "multipart/form-data; boundary=ref-audio-boundary");
+  Check(resp.status == 202,
+        "multipart reference_audio_0/1 request is accepted");
+  runner.WaitForCalls(1);
+  const VideoRequest req = runner.latest();
+  Check(req.reference_audios.size() == 2U,
+        "both reference_audio files reach the runner");
+  const auto read_all = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+  };
+  Check(read_all(req.reference_audios[0]) == aud0 &&
+            read_all(req.reference_audios[1]) == aud1,
+        "staged reference audio bytes are verbatim");
+  WaitCompleted(service, CreatedId(resp));
+
+  const std::string empty_body = MultipartWithFiles(
+      "ref-audio-empty",
+      {{"model", "minimax-h3"},
+       {"prompt", "x"},
+       {"size", "512x512"},
+       {"seconds", "5"}},
+      {{"reference_audio_0", "empty.wav", ""}});
+  const HttpResponse empty_resp =
+      Send(service, "POST", "/v1/videos", empty_body, {},
+           "multipart/form-data; boundary=ref-audio-empty");
+  Check(empty_resp.status == 400 &&
+            empty_resp.body.find("invalid_reference_audio") !=
+                std::string::npos,
+        "empty reference_audio_0 is rejected with 400");
+}
+
 }  // namespace
 
 void minimax_h3_register(gufo::ext::Registry&);
@@ -930,6 +980,7 @@ int main() {
   TestLongPrompts(base / "long-prompts");
   TestQueueSaturation(base / "queue");
   TestLatentsAndFaceRefineEndpoint(base / "face-refine");
+  TestReferenceAudioMultipart(base / "reference-audio");
   std::filesystem::remove_all(base, ignored);
   std::cout << "Video API contract tests passed.\n";
   return 0;

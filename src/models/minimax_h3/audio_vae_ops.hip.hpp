@@ -637,6 +637,318 @@ inline void LaunchSingleOutputConvGemm(const float* weight,
                      batch_rows, reduction);
 }
 
+static __global__ void Conv1dStridedIm2ColKernel(
+    const float* input, float* columns, std::uint32_t batch,
+    std::uint32_t input_length, std::uint32_t input_channels,
+    std::uint32_t output_offset, std::uint32_t chunk_length,
+    std::uint32_t kernel, std::uint32_t stride, std::uint32_t padding,
+    std::uint32_t dilation) {
+  const std::size_t column_width =
+      static_cast<std::size_t>(input_channels) * kernel;
+  const std::size_t count =
+      static_cast<std::size_t>(batch) * chunk_length * column_width;
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) {
+    return;
+  }
+  const std::uint32_t tap = static_cast<std::uint32_t>(index % kernel);
+  std::size_t remaining = index / kernel;
+  const std::uint32_t input_channel =
+      static_cast<std::uint32_t>(remaining % input_channels);
+  remaining /= input_channels;
+  const std::uint32_t local_time =
+      static_cast<std::uint32_t>(remaining % chunk_length);
+  const std::uint32_t batch_index =
+      static_cast<std::uint32_t>(remaining / chunk_length);
+  const std::int64_t output_time =
+      static_cast<std::int64_t>(output_offset) + local_time;
+  const std::int64_t input_time = output_time * stride - padding +
+                                  static_cast<std::int64_t>(tap) * dilation;
+  if (input_time < 0 || input_time >= static_cast<std::int64_t>(input_length)) {
+    columns[index] = 0.0F;
+    return;
+  }
+  const std::size_t source =
+      (static_cast<std::size_t>(batch_index) * input_length +
+       static_cast<std::uint32_t>(input_time)) *
+          input_channels +
+      input_channel;
+  columns[index] = input[source];
+}
+
+inline void LaunchConv1dStridedIm2Col(
+    const float* input, float* columns, std::uint32_t batch,
+    std::uint32_t input_length, std::uint32_t input_channels,
+    std::uint32_t output_offset, std::uint32_t chunk_length,
+    std::uint32_t kernel, std::uint32_t stride, std::uint32_t padding,
+    std::uint32_t dilation, hipStream_t stream) {
+  const std::size_t count =
+      static_cast<std::size_t>(batch) * chunk_length * input_channels * kernel;
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(Conv1dStridedIm2ColKernel,
+                     dim3((count + kThreads - 1U) / kThreads), dim3(kThreads),
+                     0, stream, input, columns, batch, input_length,
+                     input_channels, output_offset, chunk_length, kernel,
+                     stride, padding, dilation);
+}
+
+static __global__ void Snake1dKernel(const float* input, const float* alpha,
+                                     float* output, std::size_t count,
+                                     std::uint32_t channels) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) {
+    return;
+  }
+  const float x = input[index];
+  const float a = alpha[index % channels];
+  const float s = sinf(a * x);
+  output[index] = x + (s * s) / (a + 1.0e-9F);
+}
+
+inline void LaunchSnake1d(const float* input, const float* alpha, float* output,
+                          std::uint32_t batch, std::uint32_t length,
+                          std::uint32_t channels, hipStream_t stream) {
+  const std::size_t count =
+      static_cast<std::size_t>(batch) * length * channels;
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(Snake1dKernel, dim3((count + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, input, alpha, output, count,
+                     channels);
+}
+
+static __global__ void LayerNormKernel(const float* input, const float* weight,
+                                       const float* bias, float* output,
+                                       std::uint32_t rows,
+                                       std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  __shared__ float shared[256];
+  const std::uint32_t tid = threadIdx.x;
+  const float* src = input + static_cast<std::size_t>(row) * cols;
+  float* dst = output + static_cast<std::size_t>(row) * cols;
+  float local_sum = 0.0F;
+  for (std::uint32_t c = tid; c < cols; c += blockDim.x) {
+    local_sum += src[c];
+  }
+  shared[tid] = local_sum;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x / 2U; s != 0U; s >>= 1U) {
+    if (tid < s) {
+      shared[tid] += shared[tid + s];
+    }
+    __syncthreads();
+  }
+  const float mean = shared[0] / static_cast<float>(cols);
+  __syncthreads();
+  float local_var = 0.0F;
+  for (std::uint32_t c = tid; c < cols; c += blockDim.x) {
+    const float d = src[c] - mean;
+    local_var = fmaf(d, d, local_var);
+  }
+  shared[tid] = local_var;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x / 2U; s != 0U; s >>= 1U) {
+    if (tid < s) {
+      shared[tid] += shared[tid + s];
+    }
+    __syncthreads();
+  }
+  const float inv_std = rsqrtf(shared[0] / static_cast<float>(cols) + 1.0e-5F);
+  for (std::uint32_t c = tid; c < cols; c += blockDim.x) {
+    dst[c] = fmaf((src[c] - mean) * inv_std, weight[c], bias[c]);
+  }
+}
+
+inline void LaunchLayerNorm(const float* input, const float* weight,
+                            const float* bias, float* output,
+                            std::uint32_t rows, std::uint32_t cols,
+                            hipStream_t stream) {
+  hipLaunchKernelGGL(LayerNormKernel, dim3(rows), dim3(256), 0, stream, input,
+                     weight, bias, output, rows, cols);
+}
+
+static __global__ void GeGluKernel(const float* gate_in, const float* up_in,
+                                   float* output, std::size_t count) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) {
+    return;
+  }
+  const float u = gate_in[index];
+  const float inner = 0.7978845608028654F * (u + 0.044715F * u * u * u);
+  const float gelu = 0.5F * u * (1.0F + tanhf(inner));
+  output[index] = gelu * up_in[index];
+}
+
+inline void LaunchGeGlu(const float* gate_in, const float* up_in, float* output,
+                        std::size_t count, hipStream_t stream) {
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(GeGluKernel, dim3((count + kThreads - 1U) / kThreads),
+                     dim3(kThreads), 0, stream, gate_in, up_in, output, count);
+}
+
+static __global__ void AddQkvBiasKernel(float* qkv, const float* q_bias,
+                                        const float* v_bias, std::uint32_t rows,
+                                        std::uint32_t dim) {
+  const std::size_t stride = static_cast<std::size_t>(dim) * 3U;
+  const std::size_t total = static_cast<std::size_t>(rows) * stride;
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) {
+    return;
+  }
+  const std::uint32_t col = static_cast<std::uint32_t>(index % stride);
+  if (col < dim) {
+    qkv[index] += q_bias[col];
+  } else if (col >= dim * 2U) {
+    qkv[index] += v_bias[col - dim * 2U];
+  }
+}
+
+inline void LaunchAddQkvBias(float* qkv, const float* q_bias,
+                             const float* v_bias, std::uint32_t rows,
+                             std::uint32_t dim, hipStream_t stream) {
+  const std::size_t total = static_cast<std::size_t>(rows) * dim * 3U;
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(AddQkvBiasKernel,
+                     dim3((total + kThreads - 1U) / kThreads), dim3(kThreads),
+                     0, stream, qkv, q_bias, v_bias, rows, dim);
+}
+
+static __global__ void AudioCausalAttentionKernel(
+    const float* qkv, float* head_out, std::uint32_t batch,
+    std::uint32_t seq_len, std::uint32_t num_heads, std::uint32_t head_dim) {
+  const std::uint32_t q_pos = blockIdx.x;
+  const std::uint32_t head = blockIdx.y;
+  const std::uint32_t b = blockIdx.z;
+  const std::uint32_t d = threadIdx.x;
+  if (b >= batch || q_pos >= seq_len || head >= num_heads) {
+    return;
+  }
+  __shared__ float shared[256];
+  const std::uint32_t model_dim = num_heads * head_dim;
+  const std::size_t row_stride = static_cast<std::size_t>(model_dim) * 3U;
+  const std::size_t b_base = static_cast<std::size_t>(b) * seq_len * row_stride;
+  const float q_val =
+      (d < head_dim)
+          ? qkv[b_base + static_cast<std::size_t>(q_pos) * row_stride +
+                static_cast<std::size_t>(head) * head_dim + d]
+          : 0.0F;
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+  float max_score = -1.0e30F;
+  float denom = 0.0F;
+  float acc = 0.0F;
+  for (std::uint32_t k_pos = 0; k_pos <= q_pos; ++k_pos) {
+    const std::size_t kv_base =
+        b_base + static_cast<std::size_t>(k_pos) * row_stride +
+        static_cast<std::size_t>(head) * head_dim + d;
+    shared[d] = (d < head_dim) ? (q_val * qkv[kv_base + model_dim]) : 0.0F;
+    __syncthreads();
+    for (std::uint32_t s = 128U; s != 0U; s >>= 1U) {
+      if (d < s) {
+        shared[d] += shared[d + s];
+      }
+      __syncthreads();
+    }
+    const float score = shared[0] * scale;
+    const float next_max = fmaxf(max_score, score);
+    const float corr = expf(max_score - next_max);
+    const float weight = expf(score - next_max);
+    denom = fmaf(denom, corr, weight);
+    if (d < head_dim) {
+      acc = fmaf(acc, corr,
+                 weight *
+                     qkv[kv_base + static_cast<std::size_t>(model_dim) * 2U]);
+    }
+    max_score = next_max;
+    __syncthreads();
+  }
+  if (d < head_dim) {
+    const std::size_t out_index =
+        ((static_cast<std::size_t>(b) * seq_len + q_pos) * num_heads + head) *
+            head_dim +
+        d;
+    head_out[out_index] = acc / denom;
+  }
+}
+
+static __global__ void AudioPoolHeadsKernel(const float* head_out,
+                                            float* pooled,
+                                            std::uint32_t rows,
+                                            std::uint32_t num_heads,
+                                            std::uint32_t head_dim,
+                                            std::uint32_t out_dim) {
+  const std::size_t count = static_cast<std::size_t>(rows) * out_dim;
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) {
+    return;
+  }
+  const std::uint32_t out_c = static_cast<std::uint32_t>(index % out_dim);
+  const std::uint32_t row = static_cast<std::uint32_t>(index / out_dim);
+  const std::uint32_t group = head_dim / out_dim;
+  const float inv = 1.0F / static_cast<float>(num_heads * group);
+  const std::size_t row_base =
+      static_cast<std::size_t>(row) * num_heads * head_dim;
+  float sum = 0.0F;
+  for (std::uint32_t h = 0; h < num_heads; ++h) {
+    const std::size_t h_base =
+        row_base + static_cast<std::size_t>(h) * head_dim + out_c * group;
+    for (std::uint32_t j = 0; j < group; ++j) {
+      sum += head_out[h_base + j];
+    }
+  }
+  pooled[index] = sum * inv;
+}
+
+inline void LaunchAudioCausalAttention(const float* qkv, float* head_out,
+                                       float* pooled, std::uint32_t batch,
+                                       std::uint32_t seq_len,
+                                       std::uint32_t num_heads,
+                                       std::uint32_t head_dim,
+                                       std::uint32_t out_dim,
+                                       hipStream_t stream) {
+  hipLaunchKernelGGL(AudioCausalAttentionKernel,
+                     dim3(seq_len, num_heads, batch), dim3(256), 0, stream, qkv,
+                     head_out, batch, seq_len, num_heads, head_dim);
+  const std::size_t count = static_cast<std::size_t>(batch) * seq_len * out_dim;
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(AudioPoolHeadsKernel,
+                     dim3((count + kThreads - 1U) / kThreads), dim3(kThreads),
+                     0, stream, head_out, pooled, batch * seq_len, num_heads,
+                     head_dim, out_dim);
+}
+
+static __global__ void NormalizeAudioLatentRowsKernel(
+    const float* input, const float* mean, const float* deviation,
+    float* output, std::size_t count, std::uint32_t channels) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) {
+    return;
+  }
+  const std::uint32_t channel = static_cast<std::uint32_t>(index % channels);
+  output[index] = (input[index] - mean[channel]) / deviation[channel];
+}
+
+inline void LaunchNormalizeAudioLatentRows(const float* input,
+                                           const float* mean,
+                                           const float* deviation,
+                                           float* output, std::uint32_t rows,
+                                           std::uint32_t channels,
+                                           hipStream_t stream) {
+  const std::size_t count = static_cast<std::size_t>(rows) * channels;
+  constexpr std::size_t kThreads = 256;
+  hipLaunchKernelGGL(NormalizeAudioLatentRowsKernel,
+                     dim3((count + kThreads - 1U) / kThreads), dim3(kThreads),
+                     0, stream, input, mean, deviation, output, count,
+                     channels);
+}
+
 }  // namespace gufo::minimax_h3::audio_vae_ops
 
 #endif  // GUFO_MODELS_MINIMAX_H3_AUDIO_VAE_OPS_HIP_HPP_

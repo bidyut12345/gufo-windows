@@ -78,6 +78,7 @@ struct KeyframePresentation {
 struct MultimodalBlock {
   std::string prefix_label;
   bool is_video{false};
+  bool is_audio{false};
   int grid_h{0};
   int grid_w{0};
 };

@@ -111,6 +111,8 @@ struct GenerationRequest {
   std::vector<std::filesystem::path> reference_images;
   // Ref2VA video references (up to 3, in packed order).
   std::vector<std::filesystem::path> reference_videos;
+  // Ref2VA standalone audio references (up to 3, in packed order).
+  std::vector<std::filesystem::path> reference_audios;
   // When true, FL2VA keyframes cover-crop onto the requested canvas rather
   // than overriding the video aspect ratio via ResolveKeyframeParameters.
   bool lock_canvas_to_preset{false};

@@ -67,6 +67,11 @@ bool ReadFloat(const json::Value& body, std::string_view name, float* output) {
   return std::isfinite(*output);
 }
 
+std::string SanitizeHeaderValue(std::string value) {
+  std::erase_if(value, [](char c) { return c == '\r' || c == '\n'; });
+  return value;
+}
+
 bool ValidSamplingOptions(const ext::TtsSamplingOptions& options) {
   const auto temperature = [](float value) {
     return std::isfinite(value) && value > 0.0F;
@@ -351,8 +356,8 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                  "invalid_speed");
   }
   std::size_t max_new_tokens = 0;
-  if (!ReadUnsigned(body, "max_new_tokens", kMaximumNewTokens, kMaximumNewTokens,
-                    &max_new_tokens) ||
+  if (!ReadUnsigned(body, "max_new_tokens", kMaximumNewTokens,
+                    kMaximumNewTokens, &max_new_tokens) ||
       max_new_tokens == 0) {
     return Error(400, "Bad Request",
                  "'max_new_tokens' must be between 1 and 32768",
@@ -399,6 +404,39 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                  "invalid_sampling");
   }
 
+  std::string continuation_id;
+  if (const json::Value* cid = body.find("continuation_id"); cid != nullptr) {
+    if (!cid->is_string()) {
+      return Error(400, "Bad Request", "'continuation_id' must be a string",
+                   "invalid_parameter_type");
+    }
+    continuation_id = cid->str();
+    if (continuation_id.size() > 128) {
+      return Error(400, "Bad Request", "'continuation_id' is too long",
+                   "invalid_parameter");
+    }
+    if (!continuation_id.empty() && !cond.continuation) {
+      return Error(400, "Bad Request",
+                   "continuation is not supported by this TTS model",
+                   "unsupported_field");
+    }
+  }
+  double cut_seconds = -1.0;
+  if (const json::Value* cut = body.find("cut_seconds"); cut != nullptr) {
+    if (!cut->is_number() || !std::isfinite(cut->as_double()) ||
+        cut->as_double() < 0.0) {
+      return Error(400, "Bad Request",
+                   "'cut_seconds' must be a non-negative finite number",
+                   "invalid_parameter");
+    }
+    if (continuation_id.empty()) {
+      return Error(400, "Bad Request",
+                   "'cut_seconds' requires 'continuation_id'",
+                   "invalid_parameter");
+    }
+    cut_seconds = cut->as_double();
+  }
+
   // A registered voice may declare the language it speaks, which spares
   // callers from repeating it -- naming an Italian voice without a language
   // would otherwise synthesize it as English. An explicit request language
@@ -425,6 +463,8 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
       .speaker_embedding_only = speaker_embedding_only,
       .max_new_tokens = max_new_tokens,
       .sampling = sampling,
+      .continuation_source_id = std::move(continuation_id),
+      .cut_seconds = cut_seconds,
   };
   if (validate_only)
     return {};
@@ -472,7 +512,7 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
       if (!service.Synthesize(synthesis, check, &result, &error)) {
         const bool invalid_result = error == kInvalidSynthesisResultError;
         log->error_code = (invalid_audio || invalid_result) ? "invalid_audio"
-                          : check()                         ? "cancelled"
+                          : check() ? "cancelled"
                                     : "generation_failed";
         if (invalid_audio)
           error = "Qwen3-TTS produced invalid audio";
@@ -522,19 +562,27 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
     return Error(500, "Internal Server Error",
                  "Qwen3-TTS produced invalid audio", "invalid_audio");
   }
+  std::vector<std::pair<std::string, std::string>> headers{
+      {"Content-Type", "audio/wav"},
+      {"X-Gufo-Schema", std::string(kAudioTtsApiSchema)},
+      {"X-Gufo-TTS-Backend", service.backend_name()},
+      {"X-Gufo-Codec-Steps",
+       std::to_string(result.codes.size() /
+                      std::max<std::uint32_t>(1, result.code_groups))},
+  };
+  if (!result.session_id.empty()) {
+    headers.emplace_back("X-Gufo-Session-Id",
+                         SanitizeHeaderValue(result.session_id));
+  }
+  if (!result.metadata_json.empty()) {
+    headers.emplace_back("X-Gufo-Music-Meta",
+                         SanitizeHeaderValue(result.metadata_json));
+  }
   return {
       .status = 200,
       .reason = "OK",
       .body = std::move(wav),
-      .headers =
-          {
-              {"Content-Type", "audio/wav"},
-              {"X-Gufo-Schema", std::string(kAudioTtsApiSchema)},
-              {"X-Gufo-TTS-Backend", service.backend_name()},
-              {"X-Gufo-Codec-Steps",
-               std::to_string(result.codes.size() /
-                              std::max<std::uint32_t>(1, result.code_groups))},
-          },
+      .headers = std::move(headers),
       .streaming_body = {},
       .log_details =
           "model=" + service.model_id() + " codec_steps=" +

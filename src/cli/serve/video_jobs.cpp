@@ -458,7 +458,8 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   };
   if (multi_seg) {
     double f = 0.0;
-    if (subphase == "prompt" || subphase == "video_ref_vae") {
+    if (subphase == "prompt" || subphase == "video_ref_vae" ||
+        subphase == "audio_ref_vae") {
       f = scaled(0.00, 0.06);
     } else if (subphase == "denoiser") {
       f = scaled(0.06, 0.82);
@@ -475,7 +476,8 @@ double ProgressFraction(std::string_view phase, int completed, int total) {
   if (subphase == "inventory") {
     return scaled(0.01, 0.03);
   }
-  if (subphase == "prompt" || subphase == "video_ref_vae") {
+  if (subphase == "prompt" || subphase == "video_ref_vae" ||
+      subphase == "audio_ref_vae") {
     return scaled(0.03, 0.10);
   }
   if (subphase == "denoiser") {
@@ -563,6 +565,7 @@ struct VideoJobService::Impl {
     std::filesystem::path last_frame_path;
     std::vector<std::filesystem::path> reference_image_paths;
     std::vector<std::filesystem::path> reference_video_paths;
+    std::vector<std::filesystem::path> reference_audio_paths;
     std::filesystem::path decode_latents_directory;
     std::filesystem::path input_video_path;
     std::filesystem::path content_path;
@@ -1042,6 +1045,7 @@ struct VideoJobService::Impl {
           .last_frame_path = job->last_frame_path,
           .reference_images = job->reference_image_paths,
           .reference_videos = job->reference_video_paths,
+          .reference_audios = job->reference_audio_paths,
           .lock_canvas_to_preset = job->request.lock_canvas_to_preset,
           .checkpoint_directory = job->request.face_refine_only
                                       ? std::filesystem::path()
@@ -1487,6 +1491,18 @@ VideoJobCreateResult VideoJobService::Create(const VideoJobRequest& request) {
         if (!stage_keyframe(request.reference_video_bytes[i],
                             "reference_video_" + std::to_string(i) + ".mp4",
                             &job->reference_video_paths[i], &unused_sha)) {
+          staged_ok = false;
+          break;
+        }
+      }
+    }
+    if (staged_ok && !request.reference_audio_bytes.empty()) {
+      job->reference_audio_paths.resize(request.reference_audio_bytes.size());
+      for (std::size_t i = 0; i < request.reference_audio_bytes.size(); ++i) {
+        std::string unused_sha;
+        if (!stage_keyframe(request.reference_audio_bytes[i],
+                            "reference_audio_" + std::to_string(i) + ".aud",
+                            &job->reference_audio_paths[i], &unused_sha)) {
           staged_ok = false;
           break;
         }

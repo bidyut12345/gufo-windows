@@ -220,6 +220,47 @@ void TestMultimodalInlineSplicing(const h3::Tokenizer& tokenizer) {
         "3-block presentation without tags succeeds");
   Check(plain_three_pres.block_order == std::vector<std::size_t>({0U, 1U, 2U}),
         "3-block presentation without tags preserves input block_order");
+
+  // Mixed image + audio blocks: audio emits text-only prefix (tag 1) with no
+  // vision rows and does not perturb block_order for the vision tower.
+  const std::vector<h3::MultimodalBlock> image_and_audio{
+      {.prefix_label = "<Picture 1>: ",
+       .is_video = false,
+       .is_audio = false,
+       .grid_h = 32,
+       .grid_w = 32},
+      {.prefix_label = "<Audio 1>: ", .is_video = false, .is_audio = true},
+  };
+  h3::KeyframePresentation mixed_pres;
+  Check(h3::BuildMultimodalPresentation(
+            tokenizer, "a person speaks with <Audio 1> voice", image_and_audio,
+            &mixed_pres, &error),
+        "mixed image + audio presentation succeeds");
+  Check(mixed_pres.image_rows.size() == 16U * 16U,
+        "audio block contributes zero vision pad rows");
+  Check(mixed_pres.block_order == std::vector<std::size_t>({0U}),
+        "audio block does not add an entry to vision block_order");
+  std::vector<std::uint32_t> audio_label_ids;
+  Check(tokenizer.Encode("<Audio 1>: ", false, &audio_label_ids, &error) &&
+            !audio_label_ids.empty(),
+        "audio label tokenizes cleanly");
+  bool found_audio_label = false;
+  for (std::size_t i = 0;
+       i + audio_label_ids.size() <= mixed_pres.ids.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < audio_label_ids.size(); ++j) {
+      if (mixed_pres.ids[i + j] != audio_label_ids[j] ||
+          mixed_pres.tags[i + j] != 1U) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      found_audio_label = true;
+      break;
+    }
+  }
+  Check(found_audio_label, "audio label appears with text modality tag 1");
 }
 
 }  // namespace
@@ -230,8 +271,11 @@ int main() {
     std::cout << "SKIP: GUFO_H3_MODEL_ROOT unset\n";
     return 77;
   }
-  const std::filesystem::path path =
+  std::filesystem::path path =
       std::filesystem::path(root) / "FL2VA/tokenizer/tokenizer.json";
+  if (!std::filesystem::exists(path)) {
+    path = std::filesystem::path(root) / "Ref2VA/tokenizer/tokenizer.json";
+  }
   h3::Tokenizer tokenizer;
   std::string error;
   if (!h3::Tokenizer::Load(path, &tokenizer, &error)) {

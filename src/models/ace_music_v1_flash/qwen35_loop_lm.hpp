@@ -32,6 +32,15 @@ struct LmPlanMetadata {
   std::string raw_plan;  // <think>...</think>
 };
 
+struct LmContinuationInput {
+  std::string resolved_plan;
+  LmPlanMetadata metadata;
+  bool use_abc = true;
+  std::string abc_score;
+  std::vector<std::int32_t> prefix_music_tokens;  // raw 0..32767 tokens
+  int min_new_tokens = 25;
+};
+
 struct LmRequest {
   std::string caption;
   std::string lyrics;
@@ -42,10 +51,12 @@ struct LmRequest {
   std::optional<std::string> language;
   bool use_abc = true;
   std::uint64_t seed = 42;
+  std::optional<LmContinuationInput> continuation;
 };
 
 struct LmResult {
   LmPlanMetadata metadata;
+  std::string resolved_plan;
   std::string abc_score;
   std::vector<std::int32_t> music_tokens;  // raw 0..32767 semantic codes
 };
@@ -82,12 +93,14 @@ private:
   std::int32_t SampleToken(std::vector<float>& logits, Stage stage,
                            const StageSamplingConfig& cfg,
                            const std::vector<std::int32_t>& stage_history,
+                           int min_music_tokens,
                            std::uint64_t* rng_state) const;
 
   bool RunStage(Stage stage, const std::vector<std::int32_t>& prefix_ids,
                 std::vector<std::int32_t>* gen_ids, int limit,
                 const StageSamplingConfig& sampling, std::uint64_t seed,
-                std::string* stop_reason, std::int32_t* stop_token,
+                int min_music_tokens, std::string* stop_reason,
+                std::int32_t* stop_token,
                 const std::function<bool()>& is_cancelled, std::string* error);
 
   Qwen35TowerConfig cfg_;
