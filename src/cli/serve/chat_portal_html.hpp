@@ -558,6 +558,8 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
       font-size: 0.84rem;
       line-height: 1.5;
       white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: break-word;
       border-top: 1px solid var(--border);
       background: rgba(9, 9, 11, 0.5);
     }
@@ -3590,6 +3592,42 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
       return d.innerHTML;
     }
 
+    function isNonSentenceDot(text, dotIdx) {
+      if (text[dotIdx] !== '.') return false;
+      const before = text.slice(Math.max(0, dotIdx - 12), dotIdx);
+      if (/(?:^|\s)\d{1,3}$/.test(before)) return true;
+      if (/\b(?:[A-Za-z]\.)+[A-Za-z]$/.test(before)) return true;
+      if (/(?:^|[\s(\["'\u201c\u2018])[A-Z]$/.test(before)) return true;
+      if (/\b(?:mr|mrs|ms|dr|prof|sr|jr|vs|etc|st|no|fig|eq|approx|est|cf|al|inc|ltd|co)$/i.test(before)) return true;
+      return false;
+    }
+
+    function formatThoughtText(raw) {
+      if (!raw) return '';
+      const s = String(raw);
+      if (s.trim().includes('\n') || s.length < 220) return s;
+
+      const TARGET_PARA_LEN = 220;
+      const boundaryRe = /([.!?]+["')\u201d\u2019\]]*)([ \t]+)(?=[A-Z0-9"'\(\[`\u201c\u2018])/g;
+      let out = '';
+      let lastIdx = 0;
+      let paraStart = 0;
+      let m;
+      while ((m = boundaryRe.exec(s)) !== null) {
+        const punctStart = m.index;
+        const punctEnd = m.index + m[1].length;
+        const nextStart = punctEnd + m[2].length;
+        if (m[1] === '.' && isNonSentenceDot(s, punctStart)) continue;
+        if (punctEnd - paraStart >= TARGET_PARA_LEN) {
+          out += s.slice(lastIdx, punctEnd) + '\n\n';
+          lastIdx = nextStart;
+          paraStart = nextStart;
+        }
+      }
+      out += s.slice(lastIdx);
+      return out;
+    }
+
     function isAskUserTool(name) {
       if (!name) return false;
       const lower = String(name).toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -6592,7 +6630,7 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
           <div class="thought-summary" onclick="toggleThoughtBlock(this)">
             <span>&#9660; Thought Process</span>
           </div>
-          <div class="thought-text collapsed">${escapeHtml(m.reasoning_content)}</div>
+          <div class="thought-text collapsed">${escapeHtml(formatThoughtText(m.reasoning_content))}</div>
         `;
         body.appendChild(accordion);
       }
@@ -7492,7 +7530,7 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
                   updateLiveSpeed(genTokens, startTime);
                   if (accordion) {
                     accordion.style.display = 'block';
-                    accordion.querySelector('.thought-text').textContent = thoughtText;
+                    accordion.querySelector('.thought-text').textContent = formatThoughtText(thoughtText);
                     scrollDown();
                   }
                 }
@@ -7715,7 +7753,7 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
                   updateLiveSpeed(genTokens, startTime);
                   if (accordion) {
                     accordion.style.display = 'block';
-                    accordion.querySelector('.thought-text').textContent = thoughtText;
+                    accordion.querySelector('.thought-text').textContent = formatThoughtText(thoughtText);
                     scrollDown();
                   }
                 }
@@ -8058,7 +8096,7 @@ inline constexpr std::string_view kChatPortalHtml = R"rawhtml(<!DOCTYPE html>
                       genTokens++;
                       updateLiveSpeed(genTokens, startTime);
                       accordion.style.display = 'block';
-                      accordion.querySelector('.thought-text').textContent = thoughtText;
+                      accordion.querySelector('.thought-text').textContent = formatThoughtText(thoughtText);
                       scrollDown();
                     }
 
