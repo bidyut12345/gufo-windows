@@ -72,7 +72,8 @@ struct KeyframePresentation {
   std::vector<std::uint8_t> tags;         // 1 = text (label/prompt), 0 = vision
   std::vector<std::uint32_t> image_rows;  // rows receiving tower embeddings
   std::vector<std::int32_t> rope_positions;  // [rows][3] (t, h, w)
-  std::vector<std::size_t> block_order;   // input block index per emitted vision block
+  std::vector<std::size_t>
+      block_order;  // input block index per emitted vision block
 };
 
 struct MultimodalBlock {
@@ -122,6 +123,24 @@ struct MultimodalBlock {
     const std::vector<KeyframeVision>& visions,
     const CancellationToken* cancellation, PromptEmbedding* output,
     PromptEncoderTelemetry* telemetry, std::string* error = nullptr);
+
+struct PromptBatchItem {
+  std::string prompt;
+  std::vector<MultimodalBlock> blocks;
+  std::vector<KeyframeVision> visions;
+};
+
+// Encodes multiple independent prompts (text-only or multimodal) in a single
+// pass through the 50 Qwen3-VL layers, streaming each layer from disk once
+// while keeping every item's token IDs, mRoPE positions, vision embeddings,
+// and hidden states completely isolated.
+[[nodiscard]] bool EncodePromptBatch(const ModelInventory& inventory,
+                                     const Tokenizer& tokenizer,
+                                     std::span<const PromptBatchItem> items,
+                                     const CancellationToken* cancellation,
+                                     std::vector<PromptEmbedding>* outputs,
+                                     PromptEncoderTelemetry* telemetry,
+                                     std::string* error = nullptr);
 
 struct VlmRequest {
   std::vector<std::filesystem::path> image_paths;

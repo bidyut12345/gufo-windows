@@ -16,6 +16,9 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <gufo/ext/image.hpp>
+#include <gufo/ext/mapped_prefetch.hpp>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <limits>
 #include <map>
 #include <memory>
@@ -28,14 +31,12 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/image.hpp>
-#include <gufo/ext/mapped_prefetch.hpp>
-#include <gufo/ext/platform/mapped_file.hpp>
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/prompt_encoder_ops.hip.hpp"
+#include "src/models/minimax_h3/sha256.hpp"
 
 namespace gufo::minimax_h3 {
 namespace {
@@ -398,12 +399,10 @@ std::vector<FileInterval> BuildIntervals(
 bool HasShape(const TensorDescriptor& descriptor,
               std::initializer_list<std::uint64_t> expected,
               bool allow_int8 = false) {
-  const bool dtype_ok =
-      descriptor.dtype == DType::kBFloat16 ||
-      (allow_int8 && descriptor.dtype == DType::kInt8);
-  return dtype_ok &&
-         descriptor.shape ==
-             std::vector<std::uint64_t>(expected.begin(), expected.end());
+  const bool dtype_ok = descriptor.dtype == DType::kBFloat16 ||
+                        (allow_int8 && descriptor.dtype == DType::kInt8);
+  return dtype_ok && descriptor.shape == std::vector<std::uint64_t>(
+                                             expected.begin(), expected.end());
 }
 
 const TensorDescriptor* FindPromptTensor(const ModelInventory& inventory,
@@ -552,8 +551,8 @@ std::optional<std::uint32_t> ReadConvrotGroupSize(
     }
     return static_cast<std::uint32_t>(gs);
   } catch (const std::exception& exc) {
-    SetError(error, "failed parsing H3 comfy_quant " + cq->name + ": " +
-                        exc.what());
+    SetError(error,
+             "failed parsing H3 comfy_quant " + cq->name + ": " + exc.what());
     return std::nullopt;
   }
 }
@@ -792,7 +791,8 @@ public:
            std::uint16_t* output, std::size_t batch, std::size_t rows,
            std::size_t columns, hipStream_t stream, std::string* error) {
     if (handle_ == nullptr || batch == 0 || rows == 0 || columns == 0 ||
-        rows > static_cast<std::size_t>(std::numeric_limits<rocblas_int>::max()) ||
+        rows >
+            static_cast<std::size_t>(std::numeric_limits<rocblas_int>::max()) ||
         columns >
             static_cast<std::size_t>(std::numeric_limits<rocblas_int>::max())) {
       SetError(error, "invalid rocBLAS BF16 matmul dimensions");
@@ -1024,10 +1024,10 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
   ops::LaunchRmsNorm(activations->hidden.As<std::uint16_t>(), input_norm,
                      activations->norm.As<std::uint16_t>(), token_count,
                      kPromptEncoderHiddenSize, kRmsEpsilon, stream);
-  const std::uint16_t* query_weight = proj_bf16(
-      "self_attn.q_proj.weight",
-      kPromptEncoderQueryHeads * kPromptEncoderHeadDimension,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* query_weight =
+      proj_bf16("self_attn.q_proj.weight",
+                kPromptEncoderQueryHeads * kPromptEncoderHeadDimension,
+                kPromptEncoderHiddenSize);
   if (query_weight == nullptr ||
       !gemm->Run(query_weight, activations->norm.As<std::uint16_t>(),
                  activations->query.As<std::uint16_t>(), tokens,
@@ -1037,10 +1037,10 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
     (void)hipEventDestroy(start_event);
     return false;
   }
-  const std::uint16_t* key_weight = proj_bf16(
-      "self_attn.k_proj.weight",
-      kPromptEncoderKeyValueHeads * kPromptEncoderHeadDimension,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* key_weight =
+      proj_bf16("self_attn.k_proj.weight",
+                kPromptEncoderKeyValueHeads * kPromptEncoderHeadDimension,
+                kPromptEncoderHiddenSize);
   if (key_weight == nullptr ||
       !gemm->Run(key_weight, activations->norm.As<std::uint16_t>(),
                  activations->key.As<std::uint16_t>(), tokens,
@@ -1050,10 +1050,10 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
     (void)hipEventDestroy(start_event);
     return false;
   }
-  const std::uint16_t* value_weight = proj_bf16(
-      "self_attn.v_proj.weight",
-      kPromptEncoderKeyValueHeads * kPromptEncoderHeadDimension,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* value_weight =
+      proj_bf16("self_attn.v_proj.weight",
+                kPromptEncoderKeyValueHeads * kPromptEncoderHeadDimension,
+                kPromptEncoderHiddenSize);
   if (value_weight == nullptr ||
       !gemm->Run(value_weight, activations->norm.As<std::uint16_t>(),
                  activations->value.As<std::uint16_t>(), tokens,
@@ -1084,9 +1084,9 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
       kPromptEncoderHeadDimension,
       1.0F / std::sqrt(static_cast<float>(kPromptEncoderHeadDimension)),
       stream);
-  const std::uint16_t* output_weight = proj_bf16(
-      "self_attn.o_proj.weight", kPromptEncoderHiddenSize,
-      kPromptEncoderQueryHeads * kPromptEncoderHeadDimension);
+  const std::uint16_t* output_weight =
+      proj_bf16("self_attn.o_proj.weight", kPromptEncoderHiddenSize,
+                kPromptEncoderQueryHeads * kPromptEncoderHeadDimension);
   if (output_weight == nullptr ||
       !gemm->Run(output_weight, activations->attention.As<std::uint16_t>(),
                  activations->projection.As<std::uint16_t>(), tokens,
@@ -1104,9 +1104,9 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
   ops::LaunchRmsNorm(activations->hidden.As<std::uint16_t>(), post_norm,
                      activations->norm.As<std::uint16_t>(), token_count,
                      kPromptEncoderHiddenSize, kRmsEpsilon, stream);
-  const std::uint16_t* gate_weight = proj_bf16(
-      "mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* gate_weight =
+      proj_bf16("mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
+                kPromptEncoderHiddenSize);
   if (gate_weight == nullptr ||
       !gemm->Run(gate_weight, activations->norm.As<std::uint16_t>(),
                  activations->gate.As<std::uint16_t>(), tokens,
@@ -1116,9 +1116,9 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
     (void)hipEventDestroy(start_event);
     return false;
   }
-  const std::uint16_t* up_weight = proj_bf16(
-      "mlp.up_proj.weight", kPromptEncoderIntermediateSize,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* up_weight =
+      proj_bf16("mlp.up_proj.weight", kPromptEncoderIntermediateSize,
+                kPromptEncoderHiddenSize);
   if (up_weight == nullptr ||
       !gemm->Run(up_weight, activations->norm.As<std::uint16_t>(),
                  activations->up.As<std::uint16_t>(), tokens,
@@ -1132,9 +1132,9 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
                     activations->up.As<std::uint16_t>(),
                     activations->gate.As<std::uint16_t>(),
                     tokens * kPromptEncoderIntermediateSize, stream);
-  const std::uint16_t* down_weight = proj_bf16(
-      "mlp.down_proj.weight", kPromptEncoderHiddenSize,
-      kPromptEncoderIntermediateSize);
+  const std::uint16_t* down_weight =
+      proj_bf16("mlp.down_proj.weight", kPromptEncoderHiddenSize,
+                kPromptEncoderIntermediateSize);
   if (down_weight == nullptr ||
       !gemm->Run(down_weight, activations->gate.As<std::uint16_t>(),
                  activations->mlp.As<std::uint16_t>(), tokens,
@@ -1301,9 +1301,8 @@ bool EncodePromptCore(const ModelInventory& inventory,
     return false;
   }
   PinnedPool pinned_pool;
-  BatchLoadResult embedding_result =
-      LoadBatch(inventory, {embedding_descriptor}, device, &pinned_pool,
-                cancellation);
+  BatchLoadResult embedding_result = LoadBatch(
+      inventory, {embedding_descriptor}, device, &pinned_pool, cancellation);
   if (!embedding_result.batch.has_value()) {
     SetError(error, std::move(embedding_result.error));
     destroy_stream();
@@ -1426,13 +1425,13 @@ bool EncodePromptCore(const ModelInventory& inventory,
     if (vision != nullptr && layer < 3U && vision->row_count != 0U) {
       // Qwen3-VL deepstack: tower taps (blocks 8/16/24) add into the hidden
       // state at language layers 0, 1, 2 on the image rows.
-      ops::LaunchAddRows(
-          vision->rows_device,
-          vision->deepstack_device + static_cast<std::size_t>(layer) *
-                                         vision->row_count *
-                                         kPromptEncoderHiddenSize,
-          activations.hidden.As<std::uint16_t>(), vision->row_count,
-          kPromptEncoderHiddenSize, compute_stream);
+      ops::LaunchAddRows(vision->rows_device,
+                         vision->deepstack_device +
+                             static_cast<std::size_t>(layer) *
+                                 vision->row_count * kPromptEncoderHiddenSize,
+                         activations.hidden.As<std::uint16_t>(),
+                         vision->row_count, kPromptEncoderHiddenSize,
+                         compute_stream);
       if (hipGetLastError() != hipSuccess) {
         layer_events.Destroy();
         if (future_valid) {
@@ -1541,7 +1540,8 @@ bool PackVisionPresentationBuffers(
   std::vector<std::vector<std::uint16_t>> tap_buffers(3);
   for (const std::size_t idx : presentation.block_order) {
     if (idx >= visions.size()) {
-      SetError(error, "MiniMax H3 vision presentation block index out of range");
+      SetError(error,
+               "MiniMax H3 vision presentation block index out of range");
       return false;
     }
     const KeyframeVision& vision = visions[idx];
@@ -1572,15 +1572,12 @@ bool PackVisionPresentationBuffers(
 
 }  // namespace
 
-bool EncodePromptWithVisions(const ModelInventory& inventory,
-                             const Tokenizer& tokenizer,
-                             std::string_view prompt,
-                             std::span<const MultimodalBlock> blocks,
-                             const std::vector<KeyframeVision>& visions,
-                             const CancellationToken* cancellation,
-                             PromptEmbedding* output,
-                             PromptEncoderTelemetry* telemetry,
-                             std::string* error) {
+bool EncodePromptWithVisions(
+    const ModelInventory& inventory, const Tokenizer& tokenizer,
+    std::string_view prompt, std::span<const MultimodalBlock> blocks,
+    const std::vector<KeyframeVision>& visions,
+    const CancellationToken* cancellation, PromptEmbedding* output,
+    PromptEncoderTelemetry* telemetry, std::string* error) {
   if (output != nullptr) {
     *output = {};
   }
@@ -1687,22 +1684,20 @@ bool EncodePromptWithVisions(const ModelInventory& inventory,
     free_all();
     return false;
   }
-  const PromptVisionData data{static_cast<std::uint32_t>(image_rows.size()),
-                              static_cast<const std::uint32_t*>(rows_device),
-                              static_cast<const std::uint16_t*>(
-                                  embeddings_device),
-                              static_cast<const std::uint16_t*>(deep_device),
-                              static_cast<const std::int32_t*>(
-                                  positions_device)};
+  const PromptVisionData data{
+      static_cast<std::uint32_t>(image_rows.size()),
+      static_cast<const std::uint32_t*>(rows_device),
+      static_cast<const std::uint16_t*>(embeddings_device),
+      static_cast<const std::uint16_t*>(deep_device),
+      static_cast<const std::int32_t*>(positions_device)};
   const PromptEncoderOptions options{
       .layer_count = kPromptEncoderLayers,
       .prefetch_layers = true,
       .vision_inputs = true,
       .deepstack_inputs = true,
   };
-  const bool ok = EncodePromptCore(inventory, presentation.ids, options,
-                                   &data, cancellation,
-                                   output, telemetry, error);
+  const bool ok = EncodePromptCore(inventory, presentation.ids, options, &data,
+                                   cancellation, output, telemetry, error);
   free_all();
   if (!ok && error != nullptr && error->empty()) {
     SetError(error, "MiniMax H3 prompt encoder core failed");
@@ -1714,8 +1709,7 @@ bool EncodePromptWithVisions(const ModelInventory& inventory,
 }
 
 bool EncodePromptMultimodal(const ModelInventory& inventory,
-                            const Tokenizer& tokenizer,
-                            std::string_view prompt,
+                            const Tokenizer& tokenizer, std::string_view prompt,
                             const std::vector<KeyframeVision>& keyframes,
                             const CancellationToken* cancellation,
                             PromptEmbedding* output,
@@ -1724,14 +1718,487 @@ bool EncodePromptMultimodal(const ModelInventory& inventory,
   std::vector<MultimodalBlock> blocks;
   blocks.reserve(keyframes.size());
   for (std::size_t i = 0; i < keyframes.size(); ++i) {
-    blocks.push_back({.prefix_label = "<Picture " + std::to_string(i + 1) + ">: ",
-                      .is_video = false,
-                      .grid_h = keyframes[i].grid_h,
-                      .grid_w = keyframes[i].grid_w});
+    blocks.push_back(
+        {.prefix_label = "<Picture " + std::to_string(i + 1) + ">: ",
+         .is_video = false,
+         .grid_h = keyframes[i].grid_h,
+         .grid_w = keyframes[i].grid_w});
   }
   return EncodePromptWithVisions(inventory, tokenizer, prompt, blocks,
                                  keyframes, cancellation, output, telemetry,
                                  error);
+}
+
+bool EncodePromptBatch(const ModelInventory& inventory,
+                       const Tokenizer& tokenizer,
+                       std::span<const PromptBatchItem> items,
+                       const CancellationToken* cancellation,
+                       std::vector<PromptEmbedding>* outputs,
+                       PromptEncoderTelemetry* telemetry, std::string* error) {
+  if (outputs != nullptr) {
+    outputs->clear();
+  }
+  if (telemetry != nullptr) {
+    *telemetry = {};
+  }
+  if (outputs == nullptr || telemetry == nullptr || items.empty()) {
+    SetError(error, "invalid MiniMax H3 batch prompt encoder arguments");
+    return false;
+  }
+  if (IsCancelled(cancellation)) {
+    SetError(error, "MiniMax H3 batch prompt encoder cancelled");
+    return false;
+  }
+  auto phase_lease = PromptPhaseLease::Acquire(error);
+  if (!phase_lease.has_value()) {
+    return false;
+  }
+
+  struct PreparedItem {
+    std::vector<std::uint32_t> ids;
+    std::vector<std::uint8_t> tags;
+    bool multimodal{false};
+    KeyframePresentation presentation;
+    std::vector<std::size_t> unique_vision_indices;
+    std::vector<std::uint16_t> all_embeddings;
+    std::vector<std::uint16_t> all_deep;
+    std::vector<std::uint16_t> hidden_host;
+  };
+
+  std::vector<PreparedItem> prepared(items.size());
+  std::vector<KeyframeVision> unique_visions;
+  std::map<std::string, std::size_t> vision_dedup;
+  std::size_t max_tokens = 0;
+
+  for (std::size_t idx = 0; idx < items.size(); ++idx) {
+    const PromptBatchItem& item = items[idx];
+    PreparedItem& prep = prepared[idx];
+    std::size_t vision_block_count = 0;
+    for (const MultimodalBlock& blk : item.blocks) {
+      if (!blk.is_audio) {
+        ++vision_block_count;
+      }
+    }
+    if (vision_block_count != item.visions.size()) {
+      SetError(error,
+               "MiniMax H3 batch prompt item has mismatched vision blocks");
+      return false;
+    }
+    if (!item.blocks.empty() && !item.visions.empty()) {
+      prep.multimodal = true;
+      if (!BuildMultimodalPresentation(tokenizer, item.prompt, item.blocks,
+                                       &prep.presentation, error)) {
+        if (error != nullptr && error->empty()) {
+          SetError(error, "MiniMax H3 batch multimodal presentation failed");
+        }
+        return false;
+      }
+      prep.ids = prep.presentation.ids;
+      prep.tags = prep.presentation.tags;
+      prep.unique_vision_indices.reserve(item.visions.size());
+      for (const KeyframeVision& v : item.visions) {
+        std::string key =
+            std::to_string(v.grid_h) + "x" + std::to_string(v.grid_w) + ":" +
+            Sha256(std::span<const unsigned char>(
+                reinterpret_cast<const unsigned char*>(v.pixel_values.data()),
+                v.pixel_values.size() * sizeof(float)));
+        auto [it, inserted] =
+            vision_dedup.emplace(std::move(key), unique_visions.size());
+        if (inserted) {
+          unique_visions.push_back(v);
+        }
+        prep.unique_vision_indices.push_back(it->second);
+      }
+    } else {
+      std::string text;
+      for (const MultimodalBlock& blk : item.blocks) {
+        if (blk.is_audio && !blk.prefix_label.empty()) {
+          text += blk.prefix_label;
+        }
+      }
+      text += item.prompt;
+      if (!tokenizer.EncodePrompt(text, &prep.ids, error) || prep.ids.empty()) {
+        if (error != nullptr && error->empty()) {
+          SetError(error, "MiniMax H3 batch prompt tokenization failed");
+        }
+        return false;
+      }
+      prep.tags.assign(prep.ids.size(), 1U);
+    }
+    if (prep.ids.empty() || prep.ids.size() > kMaximumPromptTokens) {
+      SetError(error, "MiniMax H3 batch prompt token count is out of range");
+      return false;
+    }
+    for (const std::uint32_t tok : prep.ids) {
+      if (tok >= kPromptEncoderVocabularySize) {
+        SetError(error, "MiniMax H3 batch prompt token is outside vocabulary");
+        return false;
+      }
+    }
+    max_tokens = std::max(max_tokens, prep.ids.size());
+  }
+
+  // Encode all unique visions in one single vision-tower pass.
+  if (!unique_visions.empty()) {
+    std::vector<std::vector<std::uint16_t>> unique_emb;
+    std::vector<std::vector<std::uint16_t>> unique_deep;
+    if (!EncodeVisionBatch(inventory, unique_visions, cancellation, &unique_emb,
+                           &unique_deep, error)) {
+      if (error != nullptr && error->empty()) {
+        SetError(error, "MiniMax H3 batch vision tower failed");
+      }
+      return false;
+    }
+    for (std::size_t idx = 0; idx < items.size(); ++idx) {
+      PreparedItem& prep = prepared[idx];
+      if (!prep.multimodal) {
+        continue;
+      }
+      std::vector<std::vector<std::uint16_t>> item_emb;
+      std::vector<std::vector<std::uint16_t>> item_deep;
+      item_emb.reserve(prep.unique_vision_indices.size());
+      item_deep.reserve(prep.unique_vision_indices.size());
+      for (const std::size_t uid : prep.unique_vision_indices) {
+        item_emb.push_back(unique_emb[uid]);
+        item_deep.push_back(unique_deep[uid]);
+      }
+      if (!PackVisionPresentationBuffers(
+              prep.presentation, items[idx].visions, item_emb, item_deep,
+              &prep.all_embeddings, &prep.all_deep, error)) {
+        return false;
+      }
+    }
+  }
+
+  int device = 0;
+  if (!ValidateTarget(&device, error)) {
+    return false;
+  }
+  hipStream_t compute_stream = nullptr;
+  hipError_t status =
+      hipStreamCreateWithFlags(&compute_stream, hipStreamNonBlocking);
+  if (status != hipSuccess) {
+    SetError(error, HipError("hipStreamCreateWithFlags", status));
+    return false;
+  }
+  const auto destroy_stream = [&]() {
+    if (compute_stream != nullptr) {
+      (void)hipStreamDestroy(compute_stream);
+      compute_stream = nullptr;
+    }
+  };
+
+  Activations activations;
+  if (!AllocateActivations(max_tokens, &activations, error)) {
+    destroy_stream();
+    return false;
+  }
+  telemetry->activation_bytes = activations.Bytes();
+
+  // Stage per-item vision buffers (if multimodal) and RoPE positions.
+  std::size_t max_image_rows = 0;
+  std::size_t max_deep_elems = 0;
+  for (const PreparedItem& prep : prepared) {
+    if (prep.multimodal) {
+      max_image_rows =
+          std::max(max_image_rows, prep.presentation.image_rows.size());
+      max_deep_elems = std::max(max_deep_elems, prep.all_deep.size());
+    }
+  }
+  DeviceBuffer rows_device;
+  DeviceBuffer emb_device;
+  DeviceBuffer deep_device;
+  DeviceBuffer pos_device;
+  if (max_image_rows > 0) {
+    if (!rows_device.Allocate(max_image_rows * sizeof(std::uint32_t), error) ||
+        !emb_device.Allocate(
+            max_image_rows * kPromptEncoderHiddenSize * sizeof(std::uint16_t),
+            error) ||
+        !deep_device.Allocate(max_deep_elems * sizeof(std::uint16_t), error) ||
+        !pos_device.Allocate(max_tokens * 3U * sizeof(std::int32_t), error)) {
+      destroy_stream();
+      return false;
+    }
+  }
+
+  // Step 1: Load embed_tokens ONCE and embed every item independently.
+  const TensorDescriptor* embedding_descriptor = RequireTensor(
+      inventory, "model.language_model.embed_tokens.weight",
+      {kPromptEncoderVocabularySize, kPromptEncoderHiddenSize}, error);
+  if (embedding_descriptor == nullptr) {
+    destroy_stream();
+    return false;
+  }
+  PinnedPool pinned_pool;
+  BatchLoadResult embedding_result = LoadBatch(
+      inventory, {embedding_descriptor}, device, &pinned_pool, cancellation);
+  if (!embedding_result.batch.has_value()) {
+    SetError(error, std::move(embedding_result.error));
+    destroy_stream();
+    return false;
+  }
+  LoadedBatch embedding = std::move(*embedding_result.batch);
+  telemetry->embedding_weight_bytes = embedding.bytes;
+  telemetry->peak_registered_host_bytes = std::max(
+      telemetry->peak_registered_host_bytes, embedding.peak_registered_bytes);
+  telemetry->peak_device_bytes = telemetry->activation_bytes + embedding.bytes;
+  const std::uint16_t* embedding_weight =
+      embedding.Find("model.language_model.embed_tokens.weight");
+  if (embedding_weight == nullptr) {
+    SetError(error, "loaded H3 embedding tensor is absent");
+    destroy_stream();
+    return false;
+  }
+
+  for (PreparedItem& prep : prepared) {
+    const std::size_t n_tok = prep.ids.size();
+    status = hipMemcpyAsync(activations.ids.data(), prep.ids.data(),
+                            n_tok * sizeof(std::uint32_t),
+                            hipMemcpyHostToDevice, compute_stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("hipMemcpyAsync(batch token IDs)", status));
+      destroy_stream();
+      return false;
+    }
+    ops::LaunchEmbedding(embedding_weight, activations.ids.As<std::uint32_t>(),
+                         activations.hidden.As<std::uint16_t>(),
+                         static_cast<std::uint32_t>(n_tok),
+                         kPromptEncoderVocabularySize, kPromptEncoderHiddenSize,
+                         compute_stream);
+    if (prep.multimodal && !prep.presentation.image_rows.empty()) {
+      const std::uint32_t row_count =
+          static_cast<std::uint32_t>(prep.presentation.image_rows.size());
+      if (hipMemcpyAsync(rows_device.data(),
+                         prep.presentation.image_rows.data(),
+                         row_count * sizeof(std::uint32_t),
+                         hipMemcpyHostToDevice, compute_stream) != hipSuccess ||
+          hipMemcpyAsync(emb_device.data(), prep.all_embeddings.data(),
+                         prep.all_embeddings.size() * sizeof(std::uint16_t),
+                         hipMemcpyHostToDevice, compute_stream) != hipSuccess) {
+        SetError(error, "MiniMax H3 batch vision staging failed");
+        destroy_stream();
+        return false;
+      }
+      ops::LaunchReplaceRows(rows_device.As<std::uint32_t>(),
+                             emb_device.As<std::uint16_t>(),
+                             activations.hidden.As<std::uint16_t>(), row_count,
+                             kPromptEncoderHiddenSize, compute_stream);
+    }
+    prep.hidden_host.resize(n_tok * kPromptEncoderHiddenSize);
+    status = hipMemcpyAsync(prep.hidden_host.data(), activations.hidden.data(),
+                            prep.hidden_host.size() * sizeof(std::uint16_t),
+                            hipMemcpyDeviceToHost, compute_stream);
+    if (status == hipSuccess) {
+      status = hipStreamSynchronize(compute_stream);
+    }
+    if (status != hipSuccess) {
+      SetError(error, HipError("H3 batch initial embedding sync", status));
+      destroy_stream();
+      return false;
+    }
+  }
+  embedding = {};
+  emb_device.Reset();
+
+  // Step 2: Stream Qwen3-VL layers 0..49 ONCE across all items.
+  Bf16Gemm gemm;
+  DeviceBuffer dequant_scratch;
+  std::string descriptor_error;
+  auto current_descriptors = LayerDescriptors(inventory, 0, &descriptor_error);
+  if (current_descriptors.empty()) {
+    SetError(error, std::move(descriptor_error));
+    destroy_stream();
+    return false;
+  }
+  auto load_start = Clock::now();
+  BatchLoadResult current_result =
+      LoadBatch(inventory, std::move(current_descriptors), device, &pinned_pool,
+                cancellation);
+  double current_wait_ms = Milliseconds(load_start, Clock::now());
+  if (!current_result.batch.has_value()) {
+    SetError(error, std::move(current_result.error));
+    destroy_stream();
+    return false;
+  }
+  std::optional<LoadedBatch> current = std::move(*current_result.batch);
+
+  for (std::size_t layer = 0; layer < kPromptEncoderLayers; ++layer) {
+    if (IsCancelled(cancellation)) {
+      SetError(error, "MiniMax H3 batch prompt encoder cancelled");
+      destroy_stream();
+      return false;
+    }
+    std::future<BatchLoadResult> next_future;
+    bool future_valid = false;
+    if (layer + 1 < kPromptEncoderLayers) {
+      auto next_descriptors =
+          LayerDescriptors(inventory, layer + 1, &descriptor_error);
+      if (next_descriptors.empty()) {
+        SetError(error, std::move(descriptor_error));
+        destroy_stream();
+        return false;
+      }
+      next_future =
+          std::async(std::launch::async,
+                     [&inventory, descriptors = std::move(next_descriptors),
+                      device, &pinned_pool, cancellation]() mutable {
+                       return LoadBatch(inventory, std::move(descriptors),
+                                        device, &pinned_pool, cancellation);
+                     });
+      future_valid = true;
+    }
+
+    PromptEncoderLayerTelemetry agg_layer{};
+    agg_layer.layer = layer;
+    agg_layer.weight_bytes = current->bytes;
+    agg_layer.load_ms = current->load_ms;
+    agg_layer.prefetch_wait_ms = current_wait_ms;
+    telemetry->peak_registered_host_bytes = std::max(
+        telemetry->peak_registered_host_bytes, current->peak_registered_bytes);
+    telemetry->peak_device_bytes = std::max<std::uint64_t>(
+        telemetry->peak_device_bytes,
+        telemetry->activation_bytes + gemm.workspace_bytes() + current->bytes);
+
+    for (PreparedItem& prep : prepared) {
+      if (IsCancelled(cancellation)) {
+        if (future_valid) {
+          (void)next_future.get();
+        }
+        SetError(error, "MiniMax H3 batch prompt encoder cancelled");
+        destroy_stream();
+        return false;
+      }
+      const std::size_t n_tok = prep.ids.size();
+      const std::size_t hidden_bytes =
+          prep.hidden_host.size() * sizeof(std::uint16_t);
+      if (hipMemcpyAsync(activations.hidden.data(), prep.hidden_host.data(),
+                         hidden_bytes, hipMemcpyHostToDevice,
+                         compute_stream) != hipSuccess) {
+        if (future_valid) {
+          (void)next_future.get();
+        }
+        SetError(error, "H3 batch hidden upload failed");
+        destroy_stream();
+        return false;
+      }
+      if (!prep.multimodal) {
+        ops::LaunchPrepareRope(activations.rope_cosine.As<float>(),
+                               activations.rope_sine.As<float>(),
+                               static_cast<std::uint32_t>(n_tok),
+                               kPromptEncoderHeadDimension, kRopeTheta,
+                               compute_stream);
+      } else {
+        if (hipMemcpyAsync(
+                pos_device.data(), prep.presentation.rope_positions.data(),
+                prep.presentation.rope_positions.size() * sizeof(std::int32_t),
+                hipMemcpyHostToDevice, compute_stream) != hipSuccess) {
+          if (future_valid) {
+            (void)next_future.get();
+          }
+          SetError(error, "H3 batch mRoPE upload failed");
+          destroy_stream();
+          return false;
+        }
+        ops::LaunchPrepareRopeMulti(
+            activations.rope_cosine.As<float>(),
+            activations.rope_sine.As<float>(), pos_device.As<std::int32_t>(),
+            static_cast<std::uint32_t>(n_tok), kPromptEncoderHeadDimension,
+            kRopeTheta, compute_stream);
+      }
+      PromptEncoderLayerTelemetry item_tel{};
+      LayerEvents item_events{};
+      if (!RunLayer(*current, layer, n_tok, &gemm, &dequant_scratch,
+                    &activations, compute_stream, &item_tel, &item_events,
+                    error)) {
+        item_events.Destroy();
+        if (future_valid) {
+          (void)next_future.get();
+        }
+        destroy_stream();
+        return false;
+      }
+      if (prep.multimodal && layer < 3U &&
+          !prep.presentation.image_rows.empty()) {
+        const std::uint32_t row_count =
+            static_cast<std::uint32_t>(prep.presentation.image_rows.size());
+        const std::size_t tap_elems =
+            static_cast<std::size_t>(row_count) * kPromptEncoderHiddenSize;
+        if (hipMemcpyAsync(
+                rows_device.data(), prep.presentation.image_rows.data(),
+                row_count * sizeof(std::uint32_t), hipMemcpyHostToDevice,
+                compute_stream) != hipSuccess ||
+            hipMemcpyAsync(
+                deep_device.data(), prep.all_deep.data() + layer * tap_elems,
+                tap_elems * sizeof(std::uint16_t), hipMemcpyHostToDevice,
+                compute_stream) != hipSuccess) {
+          item_events.Destroy();
+          if (future_valid) {
+            (void)next_future.get();
+          }
+          SetError(error, "H3 batch deepstack upload failed");
+          destroy_stream();
+          return false;
+        }
+        ops::LaunchAddRows(rows_device.As<std::uint32_t>(),
+                           deep_device.As<std::uint16_t>(),
+                           activations.hidden.As<std::uint16_t>(), row_count,
+                           kPromptEncoderHiddenSize, compute_stream);
+      }
+      if (hipMemcpyAsync(prep.hidden_host.data(), activations.hidden.data(),
+                         hidden_bytes, hipMemcpyDeviceToHost,
+                         compute_stream) != hipSuccess ||
+          !CollectLayerTiming(&item_events, &item_tel, error) ||
+          hipStreamSynchronize(compute_stream) != hipSuccess) {
+        item_events.Destroy();
+        if (future_valid) {
+          (void)next_future.get();
+        }
+        if (error != nullptr && error->empty()) {
+          SetError(error, "H3 batch hidden download failed");
+        }
+        destroy_stream();
+        return false;
+      }
+      agg_layer.submit_ms += item_tel.submit_ms;
+      agg_layer.gpu_ms += item_tel.gpu_ms;
+      agg_layer.dispatches += item_tel.dispatches;
+    }
+
+    telemetry->total_dispatches += agg_layer.dispatches;
+    telemetry->layers.push_back(agg_layer);
+    if (layer + 1 >= kPromptEncoderLayers) {
+      break;
+    }
+    const auto wait_begin = Clock::now();
+    BatchLoadResult next_result = next_future.get();
+    current_wait_ms = Milliseconds(wait_begin, Clock::now());
+    if (!next_result.batch.has_value()) {
+      SetError(error, std::move(next_result.error));
+      destroy_stream();
+      return false;
+    }
+    current = std::move(*next_result.batch);
+  }
+
+  outputs->resize(prepared.size());
+  for (std::size_t idx = 0; idx < prepared.size(); ++idx) {
+    (*outputs)[idx].tokens = prepared[idx].ids.size();
+    (*outputs)[idx].width = kPromptEncoderHiddenSize;
+    (*outputs)[idx].values = std::move(prepared[idx].hidden_host);
+    (*outputs)[idx].tags = std::move(prepared[idx].tags);
+  }
+
+  current.reset();
+  pinned_pool.ReleaseAll();
+  destroy_stream();
+  telemetry->live_registered_host_bytes_after =
+      PromptEncoderLiveRegisteredHostBytes();
+  if (telemetry->live_registered_host_bytes_after != 0) {
+    outputs->clear();
+    SetError(error, "MiniMax H3 batch prompt encoder leaked registered pages");
+    return false;
+  }
+  return true;
 }
 
 namespace {
@@ -1827,9 +2294,9 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
                  kPromptEncoderHiddenSize, stream, error)) {
     return false;
   }
-  ops::LaunchHeadRmsNorm(activations->query.As<std::uint16_t>(), query_norm,
-                         1U, kPromptEncoderQueryHeads,
-                         kPromptEncoderHeadDimension, kRmsEpsilon, stream);
+  ops::LaunchHeadRmsNorm(activations->query.As<std::uint16_t>(), query_norm, 1U,
+                         kPromptEncoderQueryHeads, kPromptEncoderHeadDimension,
+                         kRmsEpsilon, stream);
   ops::LaunchHeadRmsNorm(activations->key.As<std::uint16_t>(), key_norm, 1U,
                          kPromptEncoderKeyValueHeads,
                          kPromptEncoderHeadDimension, kRmsEpsilon, stream);
@@ -1843,9 +2310,8 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
   const std::size_t kv_offset =
       static_cast<std::size_t>(kv_len - 1U) * kKvWidth;
   if (hipMemcpyAsync(kv_cache->key.As<std::uint16_t>() + kv_offset,
-                     activations->key.data(),
-                     kKvWidth * sizeof(std::uint16_t), hipMemcpyDeviceToDevice,
-                     stream) != hipSuccess ||
+                     activations->key.data(), kKvWidth * sizeof(std::uint16_t),
+                     hipMemcpyDeviceToDevice, stream) != hipSuccess ||
       hipMemcpyAsync(kv_cache->value.As<std::uint16_t>() + kv_offset,
                      activations->value.data(),
                      kKvWidth * sizeof(std::uint16_t), hipMemcpyDeviceToDevice,
@@ -1855,8 +2321,8 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
   }
 
   ops::LaunchDecodeGqa(
-      activations->query.As<std::uint16_t>(),
-      kv_cache->key.As<std::uint16_t>(), kv_cache->value.As<std::uint16_t>(),
+      activations->query.As<std::uint16_t>(), kv_cache->key.As<std::uint16_t>(),
+      kv_cache->value.As<std::uint16_t>(),
       activations->attention.As<std::uint16_t>(), kv_len,
       kPromptEncoderQueryHeads, kPromptEncoderKeyValueHeads,
       kPromptEncoderHeadDimension,
@@ -1879,9 +2345,9 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
                      activations->norm.As<std::uint16_t>(), 1U,
                      kPromptEncoderHiddenSize, kRmsEpsilon, stream);
 
-  const std::uint16_t* gate_w = proj_bf16(
-      "mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
-      kPromptEncoderHiddenSize);
+  const std::uint16_t* gate_w =
+      proj_bf16("mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
+                kPromptEncoderHiddenSize);
   if (gate_w == nullptr ||
       !gemm->Run(gate_w, activations->norm.As<std::uint16_t>(),
                  activations->gate.As<std::uint16_t>(), 1U,
@@ -1889,23 +2355,22 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
                  stream, error)) {
     return false;
   }
-  const std::uint16_t* up_w = proj_bf16(
-      "mlp.up_proj.weight", kPromptEncoderIntermediateSize,
-      kPromptEncoderHiddenSize);
-  if (up_w == nullptr ||
-      !gemm->Run(up_w, activations->norm.As<std::uint16_t>(),
-                 activations->up.As<std::uint16_t>(), 1U,
-                 kPromptEncoderIntermediateSize, kPromptEncoderHiddenSize,
-                 stream, error)) {
+  const std::uint16_t* up_w =
+      proj_bf16("mlp.up_proj.weight", kPromptEncoderIntermediateSize,
+                kPromptEncoderHiddenSize);
+  if (up_w == nullptr || !gemm->Run(up_w, activations->norm.As<std::uint16_t>(),
+                                    activations->up.As<std::uint16_t>(), 1U,
+                                    kPromptEncoderIntermediateSize,
+                                    kPromptEncoderHiddenSize, stream, error)) {
     return false;
   }
   ops::LaunchSwiGlu(activations->gate.As<std::uint16_t>(),
                     activations->up.As<std::uint16_t>(),
                     activations->gate.As<std::uint16_t>(),
                     kPromptEncoderIntermediateSize, stream);
-  const std::uint16_t* down_w = proj_bf16(
-      "mlp.down_proj.weight", kPromptEncoderHiddenSize,
-      kPromptEncoderIntermediateSize);
+  const std::uint16_t* down_w =
+      proj_bf16("mlp.down_proj.weight", kPromptEncoderHiddenSize,
+                kPromptEncoderIntermediateSize);
   if (down_w == nullptr ||
       !gemm->Run(down_w, activations->gate.As<std::uint16_t>(),
                  activations->mlp.As<std::uint16_t>(), 1U,
@@ -1989,10 +2454,9 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
     if (!image_processor::BuildKeyframeVision(rgb, w32, h32, &vision, error)) {
       return false;
     }
-    std::string prefix = i == 0
-                             ? std::string(tokenization::kImStart) +
-                                   "user\nFrame 0: "
-                             : "\nFrame " + std::to_string(i) + ": ";
+    std::string prefix =
+        i == 0 ? std::string(tokenization::kImStart) + "user\nFrame 0: "
+               : "\nFrame " + std::to_string(i) + ": ";
     blocks.push_back({.prefix_label = std::move(prefix),
                       .is_video = false,
                       .grid_h = vision.grid_h,
@@ -2009,8 +2473,8 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
     return false;
   }
   const std::size_t prompt_len = presentation.ids.size();
-  const std::size_t max_new_tokens =
-      std::max<std::size_t>(1U, std::min<std::size_t>(request.max_new_tokens, 1024U));
+  const std::size_t max_new_tokens = std::max<std::size_t>(
+      1U, std::min<std::size_t>(request.max_new_tokens, 1024U));
   const std::size_t max_seq_len = prompt_len + max_new_tokens;
   if (max_seq_len > kMaximumPromptTokens) {
     SetError(error, "H3 VLM sequence exceeds token limit");
@@ -2052,8 +2516,8 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
                          error) ||
       !emb_dev.Allocate(all_embeddings.size() * sizeof(std::uint16_t), error) ||
       !deep_dev.Allocate(all_deep.size() * sizeof(std::uint16_t), error) ||
-      !pos_dev.Allocate(presentation.rope_positions.size() * sizeof(std::int32_t),
-                        error) ||
+      !pos_dev.Allocate(
+          presentation.rope_positions.size() * sizeof(std::int32_t), error) ||
       hipMemcpy(rows_dev.data(), presentation.image_rows.data(),
                 rows_dev.bytes(), hipMemcpyHostToDevice) != hipSuccess ||
       hipMemcpy(emb_dev.data(), all_embeddings.data(), emb_dev.bytes(),
@@ -2080,25 +2544,25 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
     destroy_stream();
     return false;
   }
-  ops::LaunchPrepareRopeMulti(prefill_act.rope_cosine.As<float>(),
-                              prefill_act.rope_sine.As<float>(),
-                              pos_dev.As<std::int32_t>(),
-                              static_cast<std::uint32_t>(prompt_len),
-                              kPromptEncoderHeadDimension, kRopeTheta, stream);
+  ops::LaunchPrepareRopeMulti(
+      prefill_act.rope_cosine.As<float>(), prefill_act.rope_sine.As<float>(),
+      pos_dev.As<std::int32_t>(), static_cast<std::uint32_t>(prompt_len),
+      kPromptEncoderHeadDimension, kRopeTheta, stream);
 
   const TensorDescriptor* embed_desc = RequireTensor(
       inventory, "model.language_model.embed_tokens.weight",
       {kPromptEncoderVocabularySize, kPromptEncoderHiddenSize}, error);
-  const TensorDescriptor* norm_desc = RequireTensor(
-      inventory, "model.language_model.norm.weight",
-      {kPromptEncoderHiddenSize}, error);
+  const TensorDescriptor* norm_desc =
+      RequireTensor(inventory, "model.language_model.norm.weight",
+                    {kPromptEncoderHiddenSize}, error);
   const TensorDescriptor* lm_head_desc =
       FindPromptTensor(inventory, "lm_head.weight");
   const bool tied_lm_head = (lm_head_desc == nullptr);
   if (tied_lm_head) {
     lm_head_desc = embed_desc;
   }
-  if (embed_desc == nullptr || norm_desc == nullptr || lm_head_desc == nullptr) {
+  if (embed_desc == nullptr || norm_desc == nullptr ||
+      lm_head_desc == nullptr) {
     destroy_stream();
     return false;
   }
@@ -2108,9 +2572,8 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
   if (!tied_lm_head) {
     head_descs.push_back(lm_head_desc);
   }
-  BatchLoadResult head_res = LoadBatch(
-      inventory, std::move(head_descs), device, &pinned_pool,
-      cancellation);
+  BatchLoadResult head_res = LoadBatch(inventory, std::move(head_descs), device,
+                                       &pinned_pool, cancellation);
   if (!head_res.batch.has_value()) {
     SetError(error, std::move(head_res.error));
     destroy_stream();
@@ -2135,19 +2598,19 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
                        kPromptEncoderVocabularySize, kPromptEncoderHiddenSize,
                        stream);
   if (!presentation.image_rows.empty()) {
-    ops::LaunchReplaceRows(rows_dev.As<std::uint32_t>(),
-                           emb_dev.As<std::uint16_t>(),
-                           prefill_act.hidden.As<std::uint16_t>(),
-                           static_cast<std::uint32_t>(presentation.image_rows.size()),
-                           kPromptEncoderHiddenSize, stream);
+    ops::LaunchReplaceRows(
+        rows_dev.As<std::uint32_t>(), emb_dev.As<std::uint16_t>(),
+        prefill_act.hidden.As<std::uint16_t>(),
+        static_cast<std::uint32_t>(presentation.image_rows.size()),
+        kPromptEncoderHiddenSize, stream);
   }
 
   constexpr std::size_t kKvWidth =
       kPromptEncoderKeyValueHeads * kPromptEncoderHeadDimension;
   std::vector<LayerKvCache> kv_caches(kPromptEncoderFullLayers);
   for (std::size_t l = 0; l < kPromptEncoderFullLayers; ++l) {
-    if (!kv_caches[l].key.Allocate(max_seq_len * kKvWidth * sizeof(std::uint16_t),
-                                   error) ||
+    if (!kv_caches[l].key.Allocate(
+            max_seq_len * kKvWidth * sizeof(std::uint16_t), error) ||
         !kv_caches[l].value.Allocate(
             max_seq_len * kKvWidth * sizeof(std::uint16_t), error)) {
       destroy_stream();
@@ -2155,7 +2618,8 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
     }
   }
 
-  // Stream layers one at a time so peak host/device memory stays bounded (~3-4 GiB).
+  // Stream layers one at a time so peak host/device memory stays bounded (~3-4
+  // GiB).
   const bool all_resident = false;
   std::vector<LoadedBatch> resident_layers;
   std::string desc_err;
@@ -2169,8 +2633,9 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
     return false;
   }
 
-  const auto get_layer = [&](std::size_t l,
-                             std::optional<LoadedBatch>* owned) -> const LoadedBatch* {
+  const auto get_layer =
+      [&](std::size_t l,
+          std::optional<LoadedBatch>* owned) -> const LoadedBatch* {
     if (all_resident) {
       return &resident_layers[l];
     }
@@ -2179,8 +2644,8 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
       SetError(error, std::move(desc_err));
       return nullptr;
     }
-    BatchLoadResult lr =
-        LoadBatch(inventory, std::move(descs), device, &pinned_pool, cancellation);
+    BatchLoadResult lr = LoadBatch(inventory, std::move(descs), device,
+                                   &pinned_pool, cancellation);
     if (!lr.batch.has_value()) {
       SetError(error, std::move(lr.error));
       return nullptr;
@@ -2285,7 +2750,9 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
   const std::int32_t rope_base =
       presentation.rope_positions.empty()
           ? static_cast<std::int32_t>(prompt_len)
-          : presentation.rope_positions[presentation.rope_positions.size() - 3U] + 1;
+          : presentation
+                    .rope_positions[presentation.rope_positions.size() - 3U] +
+                1;
 
   for (std::size_t step = 0; step < max_new_tokens; ++step) {
     const auto next_opt = sample_next();
@@ -2316,10 +2783,9 @@ bool GenerateVlmText(const ModelInventory& inventory, const VlmRequest& request,
                          decode_act.hidden.As<std::uint16_t>(), 1U,
                          kPromptEncoderVocabularySize, kPromptEncoderHiddenSize,
                          stream);
-    ops::LaunchPrepareRopeAtPosition(decode_act.rope_cosine.As<float>(),
-                                     decode_act.rope_sine.As<float>(),
-                                     rope_pos, kPromptEncoderHeadDimension,
-                                     kRopeTheta, stream);
+    ops::LaunchPrepareRopeAtPosition(
+        decode_act.rope_cosine.As<float>(), decode_act.rope_sine.As<float>(),
+        rope_pos, kPromptEncoderHeadDimension, kRopeTheta, stream);
     for (std::size_t l = 0; l < kPromptEncoderFullLayers; ++l) {
       std::optional<LoadedBatch> owned_layer;
       const LoadedBatch* layer_w = get_layer(l, &owned_layer);

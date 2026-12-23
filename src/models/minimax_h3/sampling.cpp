@@ -443,9 +443,8 @@ std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
     if (has_audio_condition) {
       // Reference: audio reference rows carry max(audio timestep, 1.0) == 1.0
       // (clean, unnoised), deduplicated per forward by exact float equality.
-      const float condition = audio > kH3AudioConditionTimestep
-                                  ? audio
-                                  : kH3AudioConditionTimestep;
+      const float condition =
+          audio > kH3AudioConditionTimestep ? audio : kH3AudioConditionTimestep;
       if (condition == video) {
         rows->audio_condition_rows[index] = rows->video_rows[index];
       } else if (condition == audio) {
@@ -1288,6 +1287,23 @@ bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
   (void)stream;
   SetError(error,
            "MiniMax H3 GPU-state HF velocity boost requires ENGINE_ENABLE_HIP");
+  return false;
+}
+
+bool HipMixDrivenAudio(void* audio_sample_f32, const void* clean_rows_f32,
+                       const void* noise_rows_f32, int total_latent_frames,
+                       int clamp_latent_frames, int channels, float sigma,
+                       void* stream, std::string* error) {
+  (void)audio_sample_f32;
+  (void)clean_rows_f32;
+  (void)noise_rows_f32;
+  (void)total_latent_frames;
+  (void)clamp_latent_frames;
+  (void)channels;
+  (void)sigma;
+  (void)stream;
+  SetError(error,
+           "MiniMax H3 GPU-state driven audio mix requires ENGINE_ENABLE_HIP");
   return false;
 }
 #endif

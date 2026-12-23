@@ -96,11 +96,11 @@ __global__ void CfgNormAccumKernel(const float* cond, const float* uncond,
   __shared__ float s_cond[256];
   __shared__ float s_guided[256];
   const std::size_t tid = threadIdx.x;
-  const std::size_t stride =
-      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   float local_c = 0.0F;
   float local_g = 0.0F;
-  for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + tid;
+  for (std::size_t idx =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + tid;
        idx < elements; idx += stride) {
     const float c = cond[idx];
     const float u = uncond[idx];
@@ -126,8 +126,7 @@ __global__ void CfgNormAccumKernel(const float* cond, const float* uncond,
 
 __global__ void CfgCombineRescaledKernel(float* cond, const float* uncond,
                                          std::size_t elements, float cfg_scale,
-                                         float rescale_phi,
-                                         const float* sums) {
+                                         float rescale_phi, const float* sums) {
   const std::size_t index =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= elements) {
@@ -191,6 +190,35 @@ __global__ void BoostHighFreqVelocityKernel(const float* src, float* dst,
   const float max_delta = 0.5F * fmaxf(1.0F, fabsf(low));
   const float clamped_high = fmaxf(-max_delta, fminf(max_delta, high));
   dst[idx] = center + boost * clamped_high;
+}
+
+__global__ void MixDrivenAudioKernel(float* audio_sample,
+                                     const float* clean_rows,
+                                     const float* noise_rows,
+                                     int total_latent_frames,
+                                     int clamp_latent_frames, int channels,
+                                     float sigma) {
+  const std::size_t total =
+      static_cast<std::size_t>(2) * clamp_latent_frames * channels;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int c = static_cast<int>(idx % channels);
+  const std::size_t row = idx / channels;
+  const int t = static_cast<int>(row % clamp_latent_frames);
+  const int stream = static_cast<int>(row / clamp_latent_frames);
+  const std::size_t dst_idx =
+      (static_cast<std::size_t>(stream) * total_latent_frames + t) * channels +
+      c;
+  const float clean_val = clean_rows[idx];
+  if (sigma <= 0.0F || noise_rows == nullptr) {
+    audio_sample[dst_idx] = clean_val;
+  } else {
+    audio_sample[dst_idx] =
+        (1.0F - sigma) * clean_val + sigma * noise_rows[idx];
+  }
 }
 
 }  // namespace
@@ -272,8 +300,7 @@ bool HipCfgCombineRescaled(void* cond_f32, const void* uncond_f32,
           static_cast<std::size_t>(std::numeric_limits<unsigned int>::max()) *
               256ULL ||
       !std::isfinite(cfg_scale) || cfg_scale < 1.0F || cfg_scale > 20.0F ||
-      !std::isfinite(rescale_phi) || rescale_phi < 0.0F ||
-      rescale_phi > 1.0F) {
+      !std::isfinite(rescale_phi) || rescale_phi < 0.0F || rescale_phi > 1.0F) {
     SetError(error, "invalid MiniMax H3 HIP rescaled CFG combine");
     return false;
   }
@@ -296,15 +323,14 @@ bool HipCfgCombineRescaled(void* cond_f32, const void* uncond_f32,
   const unsigned int raw_blocks =
       static_cast<unsigned int>((elements + kThreads - 1) / kThreads);
   const unsigned int norm_blocks = std::min(raw_blocks, 1024U);
-  hipLaunchKernelGGL(
-      CfgNormAccumKernel, dim3(norm_blocks), dim3(kThreads), 0, hip_stream,
-      static_cast<const float*>(cond_f32),
-      static_cast<const float*>(uncond_f32), elements, cfg_scale,
-      static_cast<float*>(scratch_f32));
-  hipLaunchKernelGGL(
-      CfgCombineRescaledKernel, dim3(raw_blocks), dim3(kThreads), 0, hip_stream,
-      static_cast<float*>(cond_f32), static_cast<const float*>(uncond_f32),
-      elements, cfg_scale, rescale_phi, static_cast<const float*>(scratch_f32));
+  hipLaunchKernelGGL(CfgNormAccumKernel, dim3(norm_blocks), dim3(kThreads), 0,
+                     hip_stream, static_cast<const float*>(cond_f32),
+                     static_cast<const float*>(uncond_f32), elements, cfg_scale,
+                     static_cast<float*>(scratch_f32));
+  hipLaunchKernelGGL(CfgCombineRescaledKernel, dim3(raw_blocks), dim3(kThreads),
+                     0, hip_stream, static_cast<float*>(cond_f32),
+                     static_cast<const float*>(uncond_f32), elements, cfg_scale,
+                     rescale_phi, static_cast<const float*>(scratch_f32));
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 rescaled CFG kernel launch: ") +
@@ -344,6 +370,40 @@ bool HipBoostHighFreqVelocity(const void* src_f32, void* dst_f32,
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 HF boost kernel launch: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
+bool HipMixDrivenAudio(void* audio_sample_f32, const void* clean_rows_f32,
+                       const void* noise_rows_f32, int total_latent_frames,
+                       int clamp_latent_frames, int channels, float sigma,
+                       void* stream, std::string* error) {
+  if (audio_sample_f32 == nullptr || clean_rows_f32 == nullptr ||
+      total_latent_frames < 1 || clamp_latent_frames < 1 ||
+      clamp_latent_frames > total_latent_frames || channels < 1 ||
+      !std::isfinite(sigma) || sigma < 0.0F || sigma > 1.0F) {
+    SetError(error, "invalid MiniMax H3 HIP driven audio mix arguments");
+    return false;
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  const std::size_t total =
+      static_cast<std::size_t>(2) * clamp_latent_frames * channels;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+      static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(MixDrivenAudioKernel, dim3(blocks), dim3(kThreads), 0,
+                     static_cast<hipStream_t>(stream),
+                     static_cast<float*>(audio_sample_f32),
+                     static_cast<const float*>(clean_rows_f32),
+                     static_cast<const float*>(noise_rows_f32),
+                     total_latent_frames, clamp_latent_frames, channels, sigma);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 driven audio mix kernel launch: ") +
                         hipGetErrorString(status));
     return false;
   }

@@ -336,6 +336,7 @@ public:
     const int spl = cfg_.decoder.samples_per_latent;
     const std::size_t out_samples = static_cast<std::size_t>(frames) * spl;
     std::vector<float> raw_mono;
+    std::vector<float> raw_stereo;
     if (has_continuation && cut_frame > 0) {
       const int redo = is_extend ? std::min(cut_frame, kRedoFrames) : 0;
       const int blend_start_frame = cut_frame - redo;
@@ -401,6 +402,7 @@ public:
       for (std::size_t i = 0; i < out_samples; ++i) {
         raw_mono[i] = 0.5f * (stereo[i * 2] + stereo[i * 2 + 1]);
       }
+      raw_stereo = std::move(stereo);
     }
     const auto t4 = std::chrono::steady_clock::now();
 
@@ -440,6 +442,7 @@ public:
     result->codes = rec->music_tokens;
     result->sample_count = out_samples;
     result->samples = std::move(raw_mono);
+    result->stereo_samples = std::move(raw_stereo);
     result->session_id = rec->id;
     result->metadata_json = BuildMetadataJson(
         rec->id, has_continuation ? src->id : std::string{}, rec->metadata,
@@ -448,9 +451,13 @@ public:
     float peak = 0.0f;
     for (float s : result->samples)
       peak = std::max(peak, std::abs(s));
+    for (float s : result->stereo_samples)
+      peak = std::max(peak, std::abs(s));
     if (peak > 1.0f) {
       const float inv = 1.0f / peak;
       for (float& s : result->samples)
+        s *= inv;
+      for (float& s : result->stereo_samples)
         s *= inv;
     }
 

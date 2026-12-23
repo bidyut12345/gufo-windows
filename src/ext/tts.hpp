@@ -138,6 +138,9 @@ struct SynthesisResult {
   std::uint32_t sample_rate{0};
   std::uint32_t code_groups{0};
   std::vector<float> samples;
+  /// Optional interleaved stereo waveform `[sample_count * 2]` when the model
+  /// natively decodes stereo (e.g. ACE-Music V1 Flash). Empty for mono models.
+  std::vector<float> stereo_samples;
   // Frame-major [frames, code_groups].
   std::vector<std::int32_t> codes;
   std::size_t sample_count{0};

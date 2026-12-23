@@ -98,11 +98,25 @@ public:
                             AudioVaeTelemetry* telemetry,
                             std::string* error = nullptr);
 
+  // Encodes long 32 kHz waveforms (up to 10 minutes) in sliding windows with
+  // left context so causal AudioVAE attention stays within its trained window
+  // and device scratch memory remains bounded. Outputs [2 * latent_frames, 32]
+  // in exact PackAudio order.
+  [[nodiscard]] bool EncodeChunked(
+      const AudioWaveform& waveform, int window_latent_frames,
+      int left_context_latent_frames, const CancellationToken* cancellation,
+      std::vector<float>* normalized_rows, int* out_latent_frames,
+      AudioVaeTelemetry* telemetry, std::string* error = nullptr);
+
 private:
   struct Impl;
   explicit AudioVaeEncoder(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
+
+// Returns true when the loaded H3 checkpoint includes AudioVAE encoder tensors.
+[[nodiscard]] bool HasAudioVaeEncoderWeights(
+    const ModelInventory& inventory) noexcept;
 
 }  // namespace gufo::minimax_h3
 

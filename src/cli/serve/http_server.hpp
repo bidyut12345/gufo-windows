@@ -21,6 +21,7 @@
 namespace gufo::server {
 
 class VideoJobService;
+class LongVideoJobService;
 class TtsService;
 class AsrService;
 class ImageService;
@@ -120,7 +121,8 @@ public:
              HttpServerOptions options = {},
              std::shared_ptr<ImageService> images = nullptr,
              std::shared_ptr<EmbeddingService> embeddings = nullptr,
-             std::shared_ptr<DecisionService> decisions = nullptr);
+             std::shared_ptr<DecisionService> decisions = nullptr,
+             std::shared_ptr<LongVideoJobService> long_video_jobs = nullptr);
   ~HttpServer();
 
   HttpServer(const HttpServer&) = delete;
@@ -154,6 +156,7 @@ private:
   int port_;
   std::shared_ptr<TextGenerationBackend> backend_;
   std::shared_ptr<VideoJobService> video_jobs_;
+  std::shared_ptr<LongVideoJobService> long_video_jobs_;
   std::shared_ptr<TtsService> tts_;
   std::shared_ptr<AsrService> asr_;
   std::shared_ptr<ImageService> images_;

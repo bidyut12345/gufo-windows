@@ -299,6 +299,20 @@ struct EulerStepPlan {
                                             float boost, void* stream,
                                             std::string* error = nullptr);
 
+// Overwrites the leading `clamp_latent_frames` audio latent frames on both
+// stereo tracks of `audio_sample_f32` (packed [2, total_latent_frames,
+// channels]) with `(1 - sigma) * clean_rows_f32 + sigma * noise_rows_f32`,
+// where `clean_rows_f32` and `noise_rows_f32` have shape
+// [2, clamp_latent_frames, channels]. Supports both partial overlap clamping
+// (audio continuation) and full-segment audio driving (lip-sync).
+[[nodiscard]] bool HipMixDrivenAudio(void* audio_sample_f32,
+                                     const void* clean_rows_f32,
+                                     const void* noise_rows_f32,
+                                     int total_latent_frames,
+                                     int clamp_latent_frames, int channels,
+                                     float sigma, void* stream,
+                                     std::string* error = nullptr);
+
 }  // namespace gufo::minimax_h3
 
 #endif  // GUFO_MODELS_MINIMAX_H3_SAMPLING_HPP_

@@ -82,8 +82,7 @@ bool BuildMultimodalPresentation(const Tokenizer& tokenizer,
     const auto half_w = static_cast<std::int32_t>(block.grid_w / 2);
     std::string label = block.prefix_label;
     if (inline_mention && !label.empty()) {
-      while (!label.empty() &&
-             (label.back() == ' ' || label.back() == ':')) {
+      while (!label.empty() && (label.back() == ' ' || label.back() == ':')) {
         label.pop_back();
       }
       if (!label.empty()) {
@@ -251,6 +250,27 @@ bool EncodePromptMultimodal(const ModelInventory&, const Tokenizer&,
                             const std::vector<KeyframeVision>&,
                             const CancellationToken*, PromptEmbedding*,
                             PromptEncoderTelemetry*, std::string* error) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 prompt encoder requires ENGINE_ENABLE_HIP";
+  }
+  return false;
+}
+
+bool EncodePromptWithVisions(const ModelInventory&, const Tokenizer&,
+                             std::string_view, std::span<const MultimodalBlock>,
+                             const std::vector<KeyframeVision>&,
+                             const CancellationToken*, PromptEmbedding*,
+                             PromptEncoderTelemetry*, std::string* error) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 prompt encoder requires ENGINE_ENABLE_HIP";
+  }
+  return false;
+}
+
+bool EncodePromptBatch(const ModelInventory&, const Tokenizer&,
+                       std::span<const PromptBatchItem>,
+                       const CancellationToken*, std::vector<PromptEmbedding>*,
+                       PromptEncoderTelemetry*, std::string* error) {
   if (error != nullptr) {
     *error = "MiniMax H3 prompt encoder requires ENGINE_ENABLE_HIP";
   }

@@ -551,6 +551,8 @@ add_library(gufo_http STATIC
   src/cli/serve/tts_service.cpp
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp
+  src/cli/serve/long_video_api.cpp
+  src/cli/serve/long_video_jobs.cpp
   src/cli/serve/http_server.cpp
   src/cli/serve/multipart.cpp
   src/cli/serve/websocket.cpp
@@ -1338,6 +1340,18 @@ endfunction()
     add_test(NAME video_api_test COMMAND video_api_test)
     set_tests_properties(video_api_test PROPERTIES
       LABELS "cpu;server;api;video;minimax-h3;quality")
+
+    add_executable(long_video_test
+      tests/cli/long_video_test.cpp
+      src/cli/serve/multipart.cpp
+      src/cli/serve/long_video_api.cpp
+      src/cli/serve/long_video_jobs.cpp
+    )
+    target_link_libraries(long_video_test PRIVATE gufo_logging gufo_core
+      ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
+    add_test(NAME long_video_test COMMAND long_video_test)
+    set_tests_properties(long_video_test PROPERTIES
+      LABELS "cpu;server;api;video;minimax-h3;long-video;quality")
   endif()
 
   add_test(NAME h3_profile_test

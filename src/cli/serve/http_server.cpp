@@ -39,6 +39,8 @@
 #include "src/cli/serve/embeddings_api.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/long_video_api.hpp"
+#include "src/cli/serve/long_video_jobs.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/responses_logprobs.hpp"
 #include "src/cli/serve/sampling_request.hpp"
@@ -1961,11 +1963,13 @@ HttpServer::HttpServer(std::string host, int port,
                        HttpServerOptions options,
                        std::shared_ptr<ImageService> images,
                        std::shared_ptr<EmbeddingService> embeddings,
-                       std::shared_ptr<DecisionService> decisions)
+                       std::shared_ptr<DecisionService> decisions,
+                       std::shared_ptr<LongVideoJobService> long_video_jobs)
     : host_(std::move(host)),
       port_(port),
       backend_(std::move(backend)),
       video_jobs_(std::move(video_jobs)),
+      long_video_jobs_(std::move(long_video_jobs)),
       tts_(std::move(tts)),
       asr_(std::move(asr)),
       images_(std::move(images)),
@@ -2301,12 +2305,14 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
                               req.path == "/readyz")) {
     if (device_lost())
       return DeviceLost();
-    const bool ready = (backend_ != nullptr && backend_->ready()) ||
-                       (video_jobs_ != nullptr && video_jobs_->ready()) ||
-                       (tts_ != nullptr && tts_->ready()) ||
-                       (asr_ != nullptr && asr_->ready()) ||
-                       (embeddings_ != nullptr && embeddings_->ready()) ||
-                       images_ != nullptr || decisions_ != nullptr;
+    const bool ready =
+        (backend_ != nullptr && backend_->ready()) ||
+        (video_jobs_ != nullptr && video_jobs_->ready()) ||
+        (long_video_jobs_ != nullptr && long_video_jobs_->ready()) ||
+        (tts_ != nullptr && tts_->ready()) ||
+        (asr_ != nullptr && asr_->ready()) ||
+        (embeddings_ != nullptr && embeddings_->ready()) ||
+        images_ != nullptr || decisions_ != nullptr;
     if (!ready) {
       return Err(503, "Service Unavailable", "model service is not ready",
                  "server_error", "not_ready");
@@ -2388,6 +2394,14 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       return Err(503, "Service Unavailable", "ASR is not configured",
                  "server_error", "asr_service_unavailable");
     return HandleAsrWebSocket(req, *asr_);
+  }
+  if (IsLongVideoApiPath(req.path)) {
+    if (long_video_jobs_ == nullptr || !long_video_jobs_->ready()) {
+      return Err(503, "Service Unavailable",
+                 "MiniMax H3 long-video service is not configured",
+                 "server_error", "long_video_service_unavailable");
+    }
+    return HandleLongVideoApiRequest(req, *long_video_jobs_);
   }
   if (IsVideoApiPath(req.path)) {
     if (video_jobs_ == nullptr || !video_jobs_->ready()) {

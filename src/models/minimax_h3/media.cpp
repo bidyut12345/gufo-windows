@@ -327,8 +327,8 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
 bool DecodeReferenceAudio(const std::filesystem::path& path, double max_seconds,
                           DecodedReferenceAudio* out, std::string* error) {
   static std::atomic_uint64_t temp_nonce{0};
-  if (path.empty() || out == nullptr ||
-      !std::isfinite(max_seconds) || max_seconds <= 0.0) {
+  if (path.empty() || out == nullptr || !std::isfinite(max_seconds) ||
+      max_seconds <= 0.0) {
     return SetError(error,
                     "invalid MiniMax H3 reference audio decode arguments");
   }
@@ -413,7 +413,8 @@ bool DecodeReferenceAudio(const std::filesystem::path& path, double max_seconds,
                     "FFmpeg reference audio decode returned empty or truncated "
                     "PCM");
   }
-  const std::size_t sample_count = static_cast<std::size_t>(raw_size / kFrameBytes);
+  const std::size_t sample_count =
+      static_cast<std::size_t>(raw_size / kFrameBytes);
   std::vector<float> interleaved(sample_count * kStereoChannels);
   {
     std::ifstream in(raw_path, std::ios::binary);
@@ -434,8 +435,7 @@ bool DecodeReferenceAudio(const std::filesystem::path& path, double max_seconds,
     const float right = interleaved[s * 2U + 1U];
     if (!std::isfinite(left) || !std::isfinite(right)) {
       *out = {};
-      return SetError(error,
-                      "reference audio contains non-finite PCM samples");
+      return SetError(error, "reference audio contains non-finite PCM samples");
     }
     out->pcm[s] = left;
     out->pcm[sample_count + s] = right;
@@ -680,6 +680,452 @@ bool ProbeMediaFile(const std::filesystem::path& path, MediaProbe* probe,
                     "FFprobe returned malformed MiniMax H3 audio metadata");
   }
   probe->audio_codec = *audio_codec;
+  return true;
+}
+
+bool DecodeAudioFileAtRate(const std::filesystem::path& path,
+                           int target_sample_rate, double max_seconds,
+                           DecodedReferenceAudio* out, std::string* error) {
+  static std::atomic_uint64_t temp_nonce{0};
+  if (path.empty() || out == nullptr || target_sample_rate < 8000 ||
+      target_sample_rate > 192000 ||
+      (max_seconds > 0.0 && !std::isfinite(max_seconds))) {
+    return SetError(error, "invalid MiniMax H3 audio decode arguments");
+  }
+  *out = {};
+  const std::string path_text = path.string();
+  std::string probe_output;
+  std::vector<std::string> probe_args = {
+      "ffprobe",
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "stream=channels,sample_rate",
+      "-of",
+      "default=noprint_wrappers=1",
+      path_text,
+  };
+  if (!gufo::platform::RunCapture(gufo::platform::FfprobeProgram(), probe_args,
+                                  &probe_output, error)) {
+    return false;
+  }
+  const KeyValues kv = ParseKeyValues(probe_output);
+  const std::string* ch_str = FindValue(kv, "channels");
+  int src_channels = 0;
+  if (ch_str == nullptr || !ParseInteger(*ch_str, &src_channels) ||
+      src_channels <= 0) {
+    return SetError(error, "FFprobe could not find an audio stream");
+  }
+  constexpr int kStereoChannels = 2;
+  std::error_code fs_err;
+  const std::uint64_t nonce =
+      temp_nonce.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path raw_path =
+      std::filesystem::temp_directory_path(fs_err) /
+      ("gufo-drv-aud-" + std::to_string(gufo::platform::ProcessId()) + "-" +
+       std::to_string(nonce) + ".f32");
+  if (fs_err) {
+    return SetError(error, "cannot determine temporary directory for audio");
+  }
+  std::string ffmpeg_out;
+  std::vector<std::string> ffmpeg_args = {
+      "ffmpeg", "-y", "-v", "error", "-i", path_text, "-vn",
+  };
+  if (max_seconds > 0.0) {
+    ffmpeg_args.emplace_back("-t");
+    ffmpeg_args.push_back(std::to_string(max_seconds));
+  }
+  ffmpeg_args.emplace_back("-ar");
+  ffmpeg_args.push_back(std::to_string(target_sample_rate));
+  if (src_channels == 1) {
+    ffmpeg_args.emplace_back("-af");
+    ffmpeg_args.emplace_back("pan=stereo|c0=c0|c1=c0");
+  } else {
+    ffmpeg_args.emplace_back("-ac");
+    ffmpeg_args.push_back(std::to_string(kStereoChannels));
+  }
+  ffmpeg_args.emplace_back("-f");
+  ffmpeg_args.emplace_back("f32le");
+  ffmpeg_args.emplace_back("-acodec");
+  ffmpeg_args.emplace_back("pcm_f32le");
+  ffmpeg_args.push_back(raw_path.string());
+
+  if (!gufo::platform::RunCapture(gufo::platform::FfmpegProgram(), ffmpeg_args,
+                                  &ffmpeg_out, error)) {
+    std::filesystem::remove(raw_path, fs_err);
+    return false;
+  }
+  const std::uintmax_t raw_size = std::filesystem::file_size(raw_path, fs_err);
+  constexpr std::size_t kFrameBytes = kStereoChannels * sizeof(float);
+  if (fs_err || raw_size == 0 || raw_size % kFrameBytes != 0) {
+    std::filesystem::remove(raw_path, fs_err);
+    return SetError(error,
+                    "FFmpeg audio decode returned empty or truncated PCM");
+  }
+  const std::size_t sample_count =
+      static_cast<std::size_t>(raw_size / kFrameBytes);
+  std::vector<float> interleaved(sample_count * kStereoChannels);
+  {
+    std::ifstream in(raw_path, std::ios::binary);
+    in.read(reinterpret_cast<char*>(interleaved.data()),
+            static_cast<std::streamsize>(raw_size));
+    if (!in) {
+      std::filesystem::remove(raw_path, fs_err);
+      return SetError(error, "cannot read decoded audio PCM");
+    }
+  }
+  std::filesystem::remove(raw_path, fs_err);
+  out->sample_rate = target_sample_rate;
+  out->channels = kStereoChannels;
+  out->samples = static_cast<int>(sample_count);
+  out->pcm.resize(sample_count * kStereoChannels);
+  for (std::size_t s = 0; s < sample_count; ++s) {
+    const float left = interleaved[s * 2U];
+    const float right = interleaved[s * 2U + 1U];
+    if (!std::isfinite(left) || !std::isfinite(right)) {
+      *out = {};
+      return SetError(error, "decoded audio contains non-finite PCM samples");
+    }
+    out->pcm[s] = left;
+    out->pcm[sample_count + s] = right;
+  }
+  return true;
+}
+
+bool ResampleStereoPcm(std::span<const float> src_channel_major,
+                       int src_samples, int src_sample_rate,
+                       int dst_sample_rate, DecodedReferenceAudio* out,
+                       std::string* error) {
+  static std::atomic_uint64_t resample_nonce{0};
+  if (out == nullptr || src_samples < 1 || src_sample_rate < 8000 ||
+      dst_sample_rate < 8000 ||
+      src_channel_major.size() != static_cast<std::size_t>(src_samples) * 2U) {
+    return SetError(error, "invalid stereo PCM resample arguments");
+  }
+  if (src_sample_rate == dst_sample_rate) {
+    out->sample_rate = dst_sample_rate;
+    out->channels = 2;
+    out->samples = src_samples;
+    out->pcm.assign(src_channel_major.begin(), src_channel_major.end());
+    return true;
+  }
+  std::error_code fs_err;
+  const std::uint64_t nonce =
+      resample_nonce.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path(fs_err);
+  if (fs_err) {
+    return SetError(error, "cannot access temp directory for audio resampling");
+  }
+  const std::filesystem::path in_raw =
+      tmp_dir / ("gufo-rs-in-" + std::to_string(gufo::platform::ProcessId()) +
+                 "-" + std::to_string(nonce) + ".f32");
+  const std::filesystem::path out_raw =
+      tmp_dir / ("gufo-rs-out-" + std::to_string(gufo::platform::ProcessId()) +
+                 "-" + std::to_string(nonce) + ".f32");
+  {
+    std::vector<float> interleaved(static_cast<std::size_t>(src_samples) * 2U);
+    for (int s = 0; s < src_samples; ++s) {
+      interleaved[static_cast<std::size_t>(s) * 2U] = src_channel_major[s];
+      interleaved[static_cast<std::size_t>(s) * 2U + 1U] =
+          src_channel_major[static_cast<std::size_t>(src_samples) + s];
+    }
+    std::ofstream wf(in_raw, std::ios::binary | std::ios::trunc);
+    wf.write(reinterpret_cast<const char*>(interleaved.data()),
+             static_cast<std::streamsize>(interleaved.size() * sizeof(float)));
+    if (!wf) {
+      std::filesystem::remove(in_raw, fs_err);
+      return SetError(error, "cannot write temporary stereo PCM for resample");
+    }
+  }
+  std::string ffmpeg_out;
+  std::vector<std::string> args = {
+      "ffmpeg",
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "f32le",
+      "-ar",
+      std::to_string(src_sample_rate),
+      "-ac",
+      "2",
+      "-i",
+      in_raw.string(),
+      "-ar",
+      std::to_string(dst_sample_rate),
+      "-ac",
+      "2",
+      "-f",
+      "f32le",
+      "-acodec",
+      "pcm_f32le",
+      out_raw.string(),
+  };
+  const bool ran = gufo::platform::RunCapture(gufo::platform::FfmpegProgram(),
+                                              args, &ffmpeg_out, error);
+  std::filesystem::remove(in_raw, fs_err);
+  if (!ran) {
+    std::filesystem::remove(out_raw, fs_err);
+    return false;
+  }
+  const std::uintmax_t raw_size = std::filesystem::file_size(out_raw, fs_err);
+  constexpr std::size_t kFrameBytes = 2U * sizeof(float);
+  if (fs_err || raw_size == 0 || raw_size % kFrameBytes != 0) {
+    std::filesystem::remove(out_raw, fs_err);
+    return SetError(error, "FFmpeg resample returned empty or truncated PCM");
+  }
+  const std::size_t dst_samples =
+      static_cast<std::size_t>(raw_size / kFrameBytes);
+  std::vector<float> interleaved(dst_samples * 2U);
+  {
+    std::ifstream in(out_raw, std::ios::binary);
+    in.read(reinterpret_cast<char*>(interleaved.data()),
+            static_cast<std::streamsize>(raw_size));
+    if (!in) {
+      std::filesystem::remove(out_raw, fs_err);
+      return SetError(error, "cannot read resampled stereo PCM");
+    }
+  }
+  std::filesystem::remove(out_raw, fs_err);
+  out->sample_rate = dst_sample_rate;
+  out->channels = 2;
+  out->samples = static_cast<int>(dst_samples);
+  out->pcm.resize(dst_samples * 2U);
+  for (std::size_t s = 0; s < dst_samples; ++s) {
+    out->pcm[s] = interleaved[s * 2U];
+    out->pcm[dst_samples + s] = interleaved[s * 2U + 1U];
+  }
+  return true;
+}
+
+bool WriteVideoOnlySegmentMp4(const std::filesystem::path& path,
+                              std::span<const std::uint8_t> rgb24,
+                              int frame_count, const MediaVideoOptions& video,
+                              const CancellationToken* cancellation,
+                              std::string* error) {
+  static std::atomic_uint64_t seg_nonce{0};
+  if (path.empty() || frame_count <= 0 || video.input_width <= 0 ||
+      video.input_height <= 0 || video.output_width <= 0 ||
+      video.output_height <= 0 || video.fps <= 0) {
+    return SetError(error, "invalid MiniMax H3 video segment encode arguments");
+  }
+  const std::size_t expected_bytes = static_cast<std::size_t>(frame_count) *
+                                     video.input_width * video.input_height *
+                                     3U;
+  if (rgb24.size() != expected_bytes) {
+    return SetError(error, "MiniMax H3 video segment RGB24 byte size mismatch");
+  }
+  if (IsCancelled(cancellation)) {
+    return SetError(error, "MiniMax H3 video segment encode cancelled");
+  }
+  std::error_code fs_err;
+  if (!path.parent_path().empty()) {
+    std::filesystem::create_directories(path.parent_path(), fs_err);
+    if (fs_err) {
+      return SetError(
+          error, "cannot create segment output directory: " + fs_err.message());
+    }
+  }
+  const std::uint64_t nonce = seg_nonce.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path raw_path =
+      path.parent_path() / (path.filename().string() + ".gufo-raw-" +
+                            std::to_string(gufo::platform::ProcessId()) + "-" +
+                            std::to_string(nonce) + ".rgb24");
+  const std::filesystem::path partial_mp4 =
+      gufo::platform::PartialMediaPath(path);
+  {
+    std::ofstream out(raw_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(rgb24.data()),
+              static_cast<std::streamsize>(rgb24.size()));
+    if (!out) {
+      std::filesystem::remove(raw_path, fs_err);
+      return SetError(error, "cannot stage segment RGB24 frames to disk");
+    }
+  }
+  std::vector<std::string> args = {
+      "ffmpeg",
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgb24",
+      "-s",
+      std::to_string(video.input_width) + "x" +
+          std::to_string(video.input_height),
+      "-r",
+      std::to_string(video.fps),
+      "-i",
+      raw_path.string(),
+      "-an",
+  };
+  if (video.output_width != video.input_width ||
+      video.output_height != video.input_height) {
+    args.emplace_back("-vf");
+    args.push_back("scale=" + std::to_string(video.output_width) + ":" +
+                   std::to_string(video.output_height) + ":flags=lanczos");
+  }
+  args.emplace_back("-c:v");
+  args.emplace_back("libx264");
+  args.emplace_back("-preset");
+  args.emplace_back("medium");
+  args.emplace_back("-crf");
+  args.emplace_back("16");
+  args.emplace_back("-pix_fmt");
+  args.emplace_back("yuv420p");
+  args.emplace_back("-r");
+  args.push_back(std::to_string(video.fps));
+  args.emplace_back("-movflags");
+  args.emplace_back("+faststart");
+  args.push_back(partial_mp4.string());
+
+  std::string ffmpeg_out;
+  const bool ran = gufo::platform::RunCapture(gufo::platform::FfmpegProgram(),
+                                              args, &ffmpeg_out, error);
+  std::filesystem::remove(raw_path, fs_err);
+  if (!ran || IsCancelled(cancellation)) {
+    std::filesystem::remove(partial_mp4, fs_err);
+    if (IsCancelled(cancellation)) {
+      return SetError(error, "MiniMax H3 video segment encode cancelled");
+    }
+    return false;
+  }
+  std::filesystem::rename(partial_mp4, path, fs_err);
+  if (fs_err) {
+    const std::string msg = fs_err.message();
+    std::filesystem::remove(partial_mp4, fs_err);
+    return SetError(error, "cannot publish video segment MP4: " + msg);
+  }
+  return true;
+}
+
+bool ConcatVideoSegmentsAndMuxAudioMp4(
+    const std::filesystem::path& output_path,
+    std::span<const std::filesystem::path> segment_mp4s,
+    std::span<const float> channel_major_pcm, int samples, int channels,
+    int sample_rate, const CancellationToken* cancellation,
+    MediaMuxTelemetry* telemetry, std::string* error) {
+  static std::atomic_uint64_t mux_nonce{0};
+  if (output_path.empty() || segment_mp4s.empty() || samples <= 0 ||
+      (channels != 1 && channels != 2) || sample_rate <= 0 ||
+      channel_major_pcm.size() !=
+          static_cast<std::size_t>(samples) * channels) {
+    return SetError(error, "invalid MiniMax H3 long-video mux arguments");
+  }
+  if (IsCancelled(cancellation)) {
+    return SetError(error, "MiniMax H3 long-video mux cancelled");
+  }
+  std::error_code fs_err;
+  if (!output_path.parent_path().empty()) {
+    std::filesystem::create_directories(output_path.parent_path(), fs_err);
+  }
+  const std::uint64_t nonce = mux_nonce.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path parent = output_path.parent_path().empty()
+                                           ? std::filesystem::path(".")
+                                           : output_path.parent_path();
+  const std::filesystem::path concat_list =
+      parent / ("gufo-concat-" + std::to_string(gufo::platform::ProcessId()) +
+                "-" + std::to_string(nonce) + ".txt");
+  const std::filesystem::path audio_raw =
+      parent / ("gufo-audio-" + std::to_string(gufo::platform::ProcessId()) +
+                "-" + std::to_string(nonce) + ".f32");
+  const std::filesystem::path partial_mp4 =
+      gufo::platform::PartialMediaPath(output_path);
+
+  const auto cleanup = [&]() {
+    std::error_code ignored;
+    std::filesystem::remove(concat_list, ignored);
+    std::filesystem::remove(audio_raw, ignored);
+  };
+
+  {
+    std::ofstream list(concat_list, std::ios::binary | std::ios::trunc);
+    for (const std::filesystem::path& seg : segment_mp4s) {
+      std::string p = std::filesystem::absolute(seg, fs_err).generic_string();
+      // Escape single quotes for FFmpeg concat demuxer syntax.
+      std::string escaped;
+      escaped.reserve(p.size() + 8);
+      for (char ch : p) {
+        if (ch == '\'') {
+          escaped += "'\\''";
+        } else {
+          escaped.push_back(ch);
+        }
+      }
+      list << "file '" << escaped << "'\n";
+    }
+    if (!list) {
+      cleanup();
+      return SetError(error, "cannot write FFmpeg segment concat list");
+    }
+  }
+  {
+    std::vector<float> interleaved(static_cast<std::size_t>(samples) *
+                                   static_cast<std::size_t>(channels));
+    for (int s = 0; s < samples; ++s) {
+      for (int c = 0; c < channels; ++c) {
+        interleaved[static_cast<std::size_t>(s) * channels + c] =
+            channel_major_pcm[static_cast<std::size_t>(c) * samples + s];
+      }
+    }
+    std::ofstream af(audio_raw, std::ios::binary | std::ios::trunc);
+    af.write(reinterpret_cast<const char*>(interleaved.data()),
+             static_cast<std::streamsize>(interleaved.size() * sizeof(float)));
+    if (!af) {
+      cleanup();
+      return SetError(error, "cannot write continuous audio PCM for mux");
+    }
+  }
+
+  std::vector<std::string> args = {
+      "ffmpeg",     "-y",
+      "-v",         "error",
+      "-f",         "concat",
+      "-safe",      "0",
+      "-i",         concat_list.string(),
+      "-f",         "f32le",
+      "-ar",        std::to_string(sample_rate),
+      "-ac",        std::to_string(channels),
+      "-i",         audio_raw.string(),
+      "-map",       "0:v:0",
+      "-map",       "1:a:0",
+      "-c:v",       "copy",
+      "-c:a",       "aac",
+      "-b:a",       "192k",
+      "-shortest",  "-movflags",
+      "+faststart", partial_mp4.string(),
+  };
+
+  std::string ffmpeg_out;
+  const bool ran = gufo::platform::RunCapture(gufo::platform::FfmpegProgram(),
+                                              args, &ffmpeg_out, error);
+  cleanup();
+  if (!ran || IsCancelled(cancellation)) {
+    std::filesystem::remove(partial_mp4, fs_err);
+    if (IsCancelled(cancellation)) {
+      if (telemetry != nullptr) {
+        telemetry->cancelled = true;
+      }
+      return SetError(error, "MiniMax H3 long-video mux cancelled");
+    }
+    return false;
+  }
+  if (telemetry != nullptr) {
+    telemetry->child_status = 0;
+    telemetry->audio_bytes =
+        static_cast<std::uint64_t>(samples) * channels * sizeof(float);
+    telemetry->video_bytes = std::filesystem::file_size(partial_mp4, fs_err);
+  }
+  std::filesystem::rename(partial_mp4, output_path, fs_err);
+  if (fs_err) {
+    const std::string msg = fs_err.message();
+    std::filesystem::remove(partial_mp4, fs_err);
+    return SetError(error, "cannot publish long-video MP4: " + msg);
+  }
   return true;
 }
 

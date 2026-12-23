@@ -123,6 +123,20 @@ struct DenoiserCheckpointState {
   std::vector<float> previous_audio_velocity;
 };
 
+struct DrivenAudioConfig {
+  // Packed [2 * clamp_latent_frames, kH3AudioLatentChannels] F32 normalized
+  // AudioVAE rows in PackAudio order.
+  std::span<const float> clean_rows;
+  // Number of leading audio latent frames to clamp:
+  // - < audio_latent_frames: partial overlap clamping for audio continuation
+  // - == audio_latent_frames: full-segment driving audio for lip-sync
+  int clamp_latent_frames{0};
+  // When true (with full-segment driving), pins audio cleanly at sigma=0
+  // instead of flow-matching trajectory clamping `(1 - sigma) * clean + sigma *
+  // eps`.
+  bool pin_clean{false};
+};
+
 using DenoiserStepCheckpoint = bool (*)(const DenoiserCheckpointState& state,
                                         void* opaque, std::string* error);
 
@@ -168,7 +182,8 @@ public:
       const CancellationToken* cancellation, DenoiserProgress progress,
       void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
       void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-      std::string* error = nullptr);
+      std::string* error = nullptr,
+      const DrivenAudioConfig* driven_audio = nullptr);
 
   [[nodiscard]] bool UpdateConditioning(
       std::size_t text_rows, std::size_t condition_video_rows,

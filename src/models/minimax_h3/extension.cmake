@@ -13,6 +13,7 @@ gufo_extension_target(
     generation.cpp
     image_processor.cpp
     json.cpp
+    long_video.cpp
     lora.cpp
     media.cpp
     prompt_encoder.cpp

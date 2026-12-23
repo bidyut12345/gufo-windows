@@ -44,6 +44,7 @@
 #include <hip/hip_runtime_api.h>
 #endif
 #include "src/cli/serve/audio_buffer.hpp"
+#include "src/cli/serve/long_video_jobs.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/video_jobs.hpp"
@@ -692,6 +693,7 @@ void PrintServeHelp(std::string_view program_name,
     std::uint64_t video_ttl_seconds = 3600;
     bool video_no_s3_corrector = false;
     std::filesystem::path video_s3_corrector_path;
+    std::filesystem::path video_music_model;
 
     gufo::cli::ArgParser parser(
         std::string(program_name) + " serve video",
@@ -716,11 +718,98 @@ void PrintServeHelp(std::string_view program_name,
                      "Path to s3_corrector.safetensors (auto-detected from "
                      "model/manifest directories when omitted)",
                      "Model", &video_s3_corrector_path);
+    parser.AddOption("", "--music-model", "DIR",
+                     "Optional ACE-Music V1 Flash model directory for "
+                     "/v1/long-videos audio replacement",
+                     "Model", &video_music_model);
     std::vector<std::string> video_names;
     AddServedModelNamesOption(parser, &video_names);
     ServerOptionHelpTargets server_help;
     AddServerOptionsForHelp(parser, &server_help);
     parser.PrintHelp();
+    std::cout << R"(
+Long Video API (/v1/long-videos, separate from /v1/videos):
+  POST   /v1/long-videos              Create a multi-segment long video job (max 10 min / 600 s / 14,400 frames)
+  GET    /v1/long-videos/{id}         Query job status and per-segment progress
+  GET    /v1/long-videos/{id}/content Download finished MP4 (supports HTTP Range)
+  POST   /v1/long-videos/{id}/pause   Pause and checkpoint completed segments
+  POST   /v1/long-videos/{id}/resume  Resume from completed segment checkpoints
+  DELETE /v1/long-videos/{id}         Cancel and remove job and staged assets
+
+Long Video Parameters (application/json or multipart/form-data):
+  model                  string   Required. "minimax-h3" (or preset alias)
+  size                   string   Optional. "512x512", "1344x768", or WxH (multiples of 32)
+  negative_prompt        string   Optional. Shared fallback negative prompt
+  audio_continuation     bool     Optional. Native H3 continuous audio across segments (default: true)
+  overlap_frames         int      Optional. Overlap frames for audio continuation: 0, 17, or 34 (default: 17)
+  first_frame            string   Optional. Shared segment-0 start keyframe (base64 data: URL or multipart file)
+  last_frame             string   Optional. Shared final-segment end keyframe (base64 data: URL or multipart file)
+  reference_images       array    Optional. Shared image references (up to 9 data: URLs or reference_image_0..8)
+  reference_audios       array    Optional. Shared audio references (up to 3 data: URLs or reference_audio_0..2)
+  driving_audio          string   Optional. External driving audio for lip-sync (data: URL or multipart file)
+  ace_music              object   Optional. ACE-Music V1 Flash replacement (default: { "enabled": false }; requires --music-model)
+    .enabled             bool     Enable ACE-Music audio generation with H3 lip-sync (default: false)
+    .lyrics              string   Vocals/lyrics text or "[Instrumental]"
+    .caption             string   Music genre, instruments, mood, vocal style
+    .language            string   Optional language hint (default: "auto")
+    .seed                uint32   Optional ACE-Music seed
+  loras                  array    Optional. [{ "name": "...", "scale": 1.0 }]
+  segments               array    Required. 1..120 segments; summed duration <= 600 s (14,400 frames)
+    [].prompt            string   Required. Per-segment prompt (encoded in one batched Qwen3-VL pass)
+    [].seconds           number   Required. Per-segment duration: 5..14.375 (or 1 for dev preset)
+    [].negative_prompt   string   Optional. Per-segment negative prompt override
+    [].seed              uint64   Optional. Per-segment seed (default: base_seed + segment_index)
+    [].cut_transition    bool     Optional. Skip chaining previous segment's last frame (default: false)
+    [].first_frame       string   Optional. Per-segment start keyframe (or multipart seg_<k>_first_frame)
+    [].last_frame        string   Optional. Per-segment end keyframe (or multipart seg_<k>_last_frame)
+    [].reference_images  array    Optional. Additional per-segment image refs (or seg_<k>_reference_image_0..8; combined <= 9)
+    [].reference_audios  array    Optional. Additional per-segment audio refs (or seg_<k>_reference_audio_0..2; combined <= 3)
+  gufo                   object   Optional. Generation controls (no s3_corrector):
+    .preset, .seed, .steps, .cfg_scale, .lock_resolution, .step_reuse,
+    .active_blocks, .reuse_interval, .vae_fp32, .ref_token_upscale,
+    .ref_min_long_edge, .ref_max_vision_tokens, .disable_teacache,
+    .dense_attention, .hf_detail_boost, .hf_detail_start_ratio,
+    .pin_driven_audio_clean
+
+Long Video JSON Example:
+  {
+    "model": "minimax-h3",
+    "size": "1344x768",
+    "negative_prompt": "blurry, deformed face",
+    "audio_continuation": true,
+    "overlap_frames": 17,
+    "ace_music": {
+      "enabled": false,
+      "lyrics": "[Verse]\nSinging under neon lights",
+      "caption": "pop ballad, clear female vocals",
+      "language": "en",
+      "seed": 42
+    },
+    "reference_images": ["data:image/png;base64,..."],
+    "reference_audios": ["data:audio/wav;base64,..."],
+    "segments": [
+      {
+        "prompt": "Wide shot of singer stepping onto a dimly lit stage",
+        "negative_prompt": "empty stage, harsh glare",
+        "seconds": 10,
+        "reference_images": ["data:image/png;base64,..."]
+      },
+      {
+        "prompt": "Slow close-up as she sings the chorus under warm lights",
+        "negative_prompt": "static mouth, blurry eyes",
+        "seconds": 14.375,
+        "cut_transition": false,
+        "reference_audios": ["data:audio/wav;base64,..."]
+      }
+    ],
+    "gufo": {
+      "preset": "exact-1344x768",
+      "seed": 42,
+      "steps": 50,
+      "cfg_scale": 1.0
+    }
+  }
+)";
     return;
   }
 
@@ -1125,6 +1214,7 @@ int RunServe(std::span<const char* const> args) {
 
   std::shared_ptr<server::InferenceBackend> backend;
   std::shared_ptr<server::VideoJobService> video_jobs;
+  std::shared_ptr<server::LongVideoJobService> long_video_jobs;
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
@@ -1332,6 +1422,7 @@ int RunServe(std::span<const char* const> args) {
     std::uint64_t video_ttl_seconds = 3600;
     bool video_no_s3_corrector = false;
     std::filesystem::path video_s3_corrector_path;
+    std::filesystem::path video_music_model;
 
     gufo::cli::ArgParser video_parser(
         "gufo serve video", "Start the MiniMax H3 video generation server.");
@@ -1355,6 +1446,10 @@ int RunServe(std::span<const char* const> args) {
                            "Path to s3_corrector.safetensors (auto-detected "
                            "from model/manifest directories when omitted)",
                            "Model", &video_s3_corrector_path);
+    video_parser.AddOption("", "--music-model", "DIR",
+                           "Optional ACE-Music V1 Flash model directory for "
+                           "/v1/long-videos audio replacement",
+                           "Model", &video_music_model);
     std::vector<std::string> video_names;
     AddServedModelNamesOption(video_parser, &video_names);
     std::vector<std::pair<std::string, std::filesystem::path>> video_lora_files;
@@ -1448,6 +1543,8 @@ int RunServe(std::span<const char* const> args) {
           {.name = name, .path = *found, .scale = scale});
     }
 
+    const auto lora_files_for_long = video_lora_files;
+    const auto default_loras_for_long = resolved_video_defaults;
     ModelLoadLog load_log("video_inventory", video_model);
     video_jobs = std::make_shared<server::VideoJobService>(
         server::VideoJobServiceOptions{
@@ -1473,6 +1570,31 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error enabling video service: "
                 << video_jobs->initialization_error() << '\n';
       return 1;
+    }
+    if (video_jobs->provider_id() == "minimax-h3") {
+      long_video_jobs = std::make_shared<server::LongVideoJobService>(
+          server::LongVideoJobServiceOptions{
+              .model_root = video_model,
+              .source_manifest = video_manifest,
+              .storage_root = video_root / "long-jobs",
+              .music_model_root = video_music_model,
+              .queue_capacity = 1,
+              .artifact_ttl = std::chrono::seconds(
+                  static_cast<std::chrono::seconds::rep>(video_ttl_seconds)),
+              .model_aliases = video_names,
+              .lora_files = lora_files_for_long,
+              .default_loras = default_loras_for_long,
+              .validate_model_inventory = true,
+              .gpu_mutex = std::make_shared<std::mutex>(),
+              .id_factory = {},
+              .now = {},
+              .runner = {},
+          });
+      if (!long_video_jobs->ready()) {
+        std::cerr << "Error enabling long-video service: "
+                  << long_video_jobs->initialization_error() << '\n';
+        return 1;
+      }
     }
     const std::string loaded_model =
         video_jobs->provider_id() == "ltx-25" ? "ltx-2.5" : "minimax-h3";
@@ -2010,7 +2132,7 @@ int RunServe(std::span<const char* const> args) {
           .enable_webui = !no_webui,
           .tools_enabled = tools_enabled,
       },
-      images, embeddings, decisions);
+      images, embeddings, decisions, long_video_jobs);
   std::string err;
   if (!server.start(&err)) {
     std::cerr << "Error starting HTTP server: " << err << "\n";

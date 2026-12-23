@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "src/models/minimax_h3/generation.hpp"
+#include "src/models/minimax_h3/long_video.hpp"
 #include "src/models/minimax_h3/probe.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
@@ -141,6 +142,147 @@ public:
     (void)telemetry;
     if (error != nullptr) {
       *error = "MiniMax H3 generation requires HIP support";
+    }
+    return false;
+#endif
+  }
+
+  bool GenerateLongVideo(const gufo::ext::LongVideoRequest& request,
+                         const gufo::ext::CancellationCheck& is_cancelled,
+                         gufo::ext::VideoProgress progress,
+                         void* progress_opaque,
+                         gufo::ext::VideoTelemetry* telemetry,
+                         std::string* error) override {
+#if defined(ENGINE_ENABLE_HIP)
+    gufo::minimax_h3::LongVideoRequest req{
+        .model_root =
+            request.model_root.empty() ? model_root_ : request.model_root,
+        .source_manifest = request.source_manifest,
+        .output_path = request.output_path,
+        .negative_prompt = request.negative_prompt,
+        .seed = request.seed,
+        .parameters =
+            {
+                .preset = request.parameters.preset,
+                .internal_width = request.parameters.internal_width,
+                .internal_height = request.parameters.internal_height,
+                .output_width = request.parameters.output_width,
+                .output_height = request.parameters.output_height,
+                .frames = request.parameters.frames,
+                .evaluations = request.parameters.evaluations,
+                .active_blocks = request.parameters.active_blocks,
+                .reuse_interval = request.parameters.reuse_interval,
+                .row_parallel_attention =
+                    request.parameters.row_parallel_attention,
+                .decode_audio = request.parameters.decode_audio,
+                .mux = true,
+                .cfg_scale = request.parameters.cfg_scale,
+                .vae_fp32 = request.parameters.vae_fp32,
+                .ref_token_upscale = request.parameters.ref_token_upscale,
+                .ref_min_long_edge = request.parameters.ref_min_long_edge,
+                .ref_max_vision_tokens =
+                    request.parameters.ref_max_vision_tokens,
+                .disable_teacache = request.parameters.disable_teacache,
+                .dense_attention = request.parameters.dense_attention,
+                .hf_detail_boost = request.parameters.hf_detail_boost,
+                .hf_detail_start_ratio =
+                    request.parameters.hf_detail_start_ratio,
+                .face_refine = false,
+                .s3_corrector = false,
+            },
+        .first_frame_path = request.first_frame_path,
+        .last_frame_path = request.last_frame_path,
+        .reference_images = request.reference_images,
+        .reference_audios = request.reference_audios,
+        .lock_canvas_to_preset = request.lock_canvas_to_preset,
+        .checkpoint_directory = request.checkpoint_directory,
+        .resume_from_checkpoint = request.resume_from_checkpoint,
+        .audio_continuation = request.audio_continuation,
+        .overlap_frames = request.overlap_frames,
+        .ace_music =
+            {
+                .enabled = request.ace_music.enabled,
+                .model_root = request.ace_music.model_root,
+                .lyrics = request.ace_music.lyrics,
+                .caption = request.ace_music.caption,
+                .language = request.ace_music.language,
+                .seed = request.ace_music.seed,
+            },
+        .driving_audio_path = request.driving_audio_path,
+        .pin_driven_audio_clean = request.pin_driven_audio_clean,
+    };
+    req.loras.reserve(request.loras.size());
+    for (const auto& lora : request.loras) {
+      req.loras.push_back({
+          .name = lora.name,
+          .path = lora.path,
+          .scale = lora.scale,
+      });
+    }
+    req.segments.reserve(request.segments.size());
+    for (const auto& seg : request.segments) {
+      req.segments.push_back({
+          .prompt = seg.prompt,
+          .negative_prompt = seg.negative_prompt,
+          .frames = seg.frames,
+          .seed = seg.seed,
+          .first_frame_path = seg.first_frame_path,
+          .last_frame_path = seg.last_frame_path,
+          .reference_images = seg.reference_images,
+          .reference_audios = seg.reference_audios,
+          .cut_transition = seg.cut_transition,
+      });
+    }
+    gufo::minimax_h3::CancellationToken token;
+    std::jthread watcher;
+    if (is_cancelled) {
+      watcher =
+          std::jthread([&token, &is_cancelled](const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+              if (is_cancelled()) {
+                token.Cancel();
+                break;
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+          });
+    }
+    gufo::minimax_h3::LongVideoTelemetry internal_telem;
+    const bool ok = gufo::minimax_h3::GenerateLongVideo(
+        req, &token,
+        reinterpret_cast<gufo::minimax_h3::GenerationProgress>(progress),
+        progress_opaque, &internal_telem, error);
+    if (is_cancelled) {
+      watcher.request_stop();
+      if (watcher.joinable()) {
+        watcher.join();
+      }
+    }
+    if (telemetry != nullptr) {
+      telemetry->inventory_ms = internal_telem.inventory_ms;
+      telemetry->prompt_ms = internal_telem.prompt_batch_ms;
+      telemetry->denoise_ms = internal_telem.denoiser_ms;
+      telemetry->video_vae_ms = internal_telem.video_vae_ms;
+      telemetry->audio_vae_ms = internal_telem.audio_vae_ms;
+      telemetry->media_ms = internal_telem.media_ms;
+      telemetry->total_ms = internal_telem.total_ms;
+      std::size_t total_tok = 0;
+      for (const auto& s : internal_telem.segments) {
+        total_tok += s.prompt_tokens;
+      }
+      telemetry->prompt_tokens = total_tok;
+      telemetry->extra_json =
+          gufo::minimax_h3::LongVideoTelemetryJson(internal_telem);
+    }
+    return ok;
+#else
+    (void)request;
+    (void)is_cancelled;
+    (void)progress;
+    (void)progress_opaque;
+    (void)telemetry;
+    if (error != nullptr) {
+      *error = "MiniMax H3 long video generation requires HIP support";
     }
     return false;
 #endif

@@ -106,6 +106,38 @@ struct DecodedInputVideo {
                                   MediaProbe* probe,
                                   std::string* error = nullptr);
 
+// Decodes any FFmpeg-readable audio file to channel-major stereo F32 PCM at
+// `target_sample_rate` Hz, optionally capped to `max_seconds` (<= 0 = full).
+[[nodiscard]] bool DecodeAudioFileAtRate(const std::filesystem::path& path,
+                                         int target_sample_rate,
+                                         double max_seconds,
+                                         DecodedReferenceAudio* out,
+                                         std::string* error = nullptr);
+
+// Resamples channel-major stereo F32 PCM from `src_sample_rate` to
+// `dst_sample_rate` via FFmpeg.
+[[nodiscard]] bool ResampleStereoPcm(std::span<const float> src_channel_major,
+                                     int src_samples, int src_sample_rate,
+                                     int dst_sample_rate,
+                                     DecodedReferenceAudio* out,
+                                     std::string* error = nullptr);
+
+// Encodes one video-only MP4 segment to disk (streaming out of RAM) so long
+// multi-segment videos never buffer uncompressed RGB24 across all segments.
+[[nodiscard]] bool WriteVideoOnlySegmentMp4(
+    const std::filesystem::path& path, std::span<const std::uint8_t> rgb24,
+    int frame_count, const MediaVideoOptions& video,
+    const CancellationToken* cancellation, std::string* error = nullptr);
+
+// Concatenates video-only MP4 segment files (stream-copied) and muxes a single
+// continuous channel-major F32 PCM audio stream into `output_path` atomically.
+[[nodiscard]] bool ConcatVideoSegmentsAndMuxAudioMp4(
+    const std::filesystem::path& output_path,
+    std::span<const std::filesystem::path> segment_mp4s,
+    std::span<const float> channel_major_pcm, int samples, int channels,
+    int sample_rate, const CancellationToken* cancellation,
+    MediaMuxTelemetry* telemetry, std::string* error = nullptr);
+
 }  // namespace gufo::minimax_h3
 
 #endif  // GUFO_MODELS_MINIMAX_H3_MEDIA_HPP_

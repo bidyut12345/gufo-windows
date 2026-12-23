@@ -126,6 +126,65 @@ struct VideoAnalyzeRequest {
   std::size_t max_new_tokens{512};
 };
 
+struct LongVideoSegmentSpec {
+  std::string prompt;
+  std::string negative_prompt;
+  /// Requested output frames for this segment (aligned to provider grid).
+  int frames{0};
+  std::optional<std::uint64_t> seed;
+  std::filesystem::path first_frame_path;
+  std::filesystem::path last_frame_path;
+  /// Additional per-segment Ref2VA image references (merged after shared).
+  std::vector<std::filesystem::path> reference_images;
+  /// Additional per-segment Ref2VA audio references (merged after shared).
+  std::vector<std::filesystem::path> reference_audios;
+  /// When true, do not chain the previous segment's final frame as first_frame.
+  bool cut_transition{false};
+};
+
+struct LongVideoAceMusicSpec {
+  /// Disabled by default. When true, generates continuous music/vocals via
+  /// ACE-Music V1 Flash and drives video lip-sync from its audio latents.
+  bool enabled{false};
+  std::filesystem::path model_root;
+  std::string lyrics;
+  std::string caption;
+  std::string language;
+  std::uint32_t seed{42};
+};
+
+struct LongVideoRequest {
+  std::filesystem::path model_root;
+  std::filesystem::path source_manifest;
+  std::filesystem::path output_path;
+  std::string negative_prompt;
+  std::uint64_t seed{42};
+  VideoParameters parameters;
+  /// Optional start keyframe for segment 0 and end keyframe for final segment.
+  std::filesystem::path first_frame_path;
+  std::filesystem::path last_frame_path;
+  /// Shared Ref2VA image references (applied to every segment).
+  std::vector<std::filesystem::path> reference_images;
+  /// Shared Ref2VA audio references (applied to every segment).
+  std::vector<std::filesystem::path> reference_audios;
+  bool lock_canvas_to_preset{false};
+  std::filesystem::path checkpoint_directory;
+  bool resume_from_checkpoint{false};
+  std::vector<VideoLora> loras;
+  /// Ordered multi-segment specifications (total output duration up to 600 s).
+  std::vector<LongVideoSegmentSpec> segments;
+  /// Continuity of native H3 audio across segment boundaries (on by default).
+  bool audio_continuation{true};
+  /// Overlap frame count aligned to 17-frame cadence (0, 17, or 34).
+  int overlap_frames{17};
+  /// Optional ACE-Music V1 Flash audio replacement (off by default).
+  LongVideoAceMusicSpec ace_music;
+  /// Optional pre-generated driving audio file for lip-synced video generation.
+  std::filesystem::path driving_audio_path;
+  /// Pin driven audio cleanly at sigma=0 instead of flow-matching trajectory.
+  bool pin_driven_audio_clean{false};
+};
+
 using VideoProgress = void (*)(std::string_view phase, int completed, int total,
                                void* opaque);
 using CancellationCheck = std::function<bool()>;
@@ -141,6 +200,19 @@ public:
                                       void* progress_opaque,
                                       VideoTelemetry* telemetry,
                                       std::string* error) = 0;
+
+  [[nodiscard]] virtual bool GenerateLongVideo(
+      const LongVideoRequest& /*request*/,
+      const CancellationCheck& /*is_cancelled*/, VideoProgress /*progress*/,
+      void* /*progress_opaque*/, VideoTelemetry* /*telemetry*/,
+      std::string* error) {
+    if (error != nullptr) {
+      *error =
+          "long multi-segment video generation is not supported by this "
+          "video provider";
+    }
+    return false;
+  }
 };
 
 using VideoProbe = bool (*)(std::string_view model_root);
