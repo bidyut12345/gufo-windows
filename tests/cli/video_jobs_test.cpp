@@ -853,9 +853,9 @@ void TestSulphurS3CorrectorDefaults(const std::filesystem::path& base) {
         .id_factory = NextId,
         .runner = make_runner(),
     });
-    Check(svc.ready() && svc.is_sulphur() && svc.s3_corrector_default() &&
+    Check(svc.ready() && svc.is_sulphur() && !svc.s3_corrector_default() &&
               !svc.s3_corrector_disabled_by_cli(),
-          "Sulphur model defaults S3 corrector enabled");
+          "Sulphur model defaults S3 corrector disabled");
     VideoJobRequest req = Mp4Request("A calm ocean wave");
     const auto created = svc.Create(req);
     Check(created.result == VideoJobResult::kOk && created.job.has_value(),
@@ -868,7 +868,34 @@ void TestSulphurS3CorrectorDefaults(const std::filesystem::path& base) {
         "Sulphur default job did not complete");
   }
 
-  // 2) --no-s3-corrector disables default even on Sulphur.
+  // 2) Explicit --s3-corrector enables default; --no-s3-corrector overrides.
+  {
+    const std::filesystem::path sulphur_root = base / "Sulphur-3-Ref2VA";
+    VideoJobService svc(VideoJobServiceOptions{
+        .model_root = sulphur_root,
+        .source_manifest = base / "manifest.json",
+        .storage_root = base / "jobs_explicit",
+        .s3_corrector_path = base / "s3_corrector.safetensors",
+        .validate_model_inventory = false,
+        .id_factory = NextId,
+        .runner = make_runner(),
+    });
+    Check(svc.ready() && svc.is_sulphur() && svc.s3_corrector_default() &&
+              !svc.s3_corrector_disabled_by_cli(),
+          "explicit --s3-corrector enables default");
+    VideoJobRequest req = Mp4Request("A calm ocean wave");
+    const auto created = svc.Create(req);
+    Check(created.result == VideoJobResult::kOk && created.job.has_value(),
+          "Sulphur explicit-corrector job admitted");
+    WaitUntil(
+        [&] {
+          const auto l = svc.Get(created.job->id);
+          return l.job.has_value() && l.job->status == VideoJobStatus::kCompleted;
+        },
+        "Sulphur explicit-corrector job did not complete");
+  }
+
+  // 3) --no-s3-corrector disables default even when --s3-corrector is passed.
   {
     const std::filesystem::path sulphur_root = base / "Sulphur-3-Ref2VA";
     VideoJobService svc(VideoJobServiceOptions{
@@ -876,13 +903,14 @@ void TestSulphurS3CorrectorDefaults(const std::filesystem::path& base) {
         .source_manifest = base / "manifest.json",
         .storage_root = base / "jobs_off",
         .no_s3_corrector = true,
+        .s3_corrector_path = base / "s3_corrector.safetensors",
         .validate_model_inventory = false,
         .id_factory = NextId,
         .runner = make_runner(),
     });
     Check(svc.ready() && svc.is_sulphur() && !svc.s3_corrector_default() &&
               svc.s3_corrector_disabled_by_cli(),
-          "--no-s3-corrector disables Sulphur default");
+          "--no-s3-corrector disables default even with --s3-corrector");
     VideoJobRequest req = Mp4Request("A calm ocean wave");
     const auto created = svc.Create(req);
     Check(created.result == VideoJobResult::kOk && created.job.has_value(),
@@ -896,9 +924,10 @@ void TestSulphurS3CorrectorDefaults(const std::filesystem::path& base) {
   }
 
   const std::lock_guard<std::mutex> lock(mutex);
-  Check(captured.size() == 2U &&
-            captured[0].parameters.s3_corrector == true &&
-            captured[1].parameters.s3_corrector == false,
+  Check(captured.size() == 3U &&
+            captured[0].parameters.s3_corrector == false &&
+            captured[1].parameters.s3_corrector == true &&
+            captured[2].parameters.s3_corrector == false,
         "runner receives resolved s3_corrector default states");
 }
 

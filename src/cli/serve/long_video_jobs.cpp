@@ -303,6 +303,36 @@ double LongProgressFraction(std::string_view phase, int completed, int total) {
   return 0.01;
 }
 
+std::string FormatDuration(double seconds) {
+  if (!std::isfinite(seconds) || seconds < 0.0) {
+    return "--";
+  }
+  if (seconds < 60.0) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << seconds << 's';
+    return out.str();
+  }
+  const long long total_sec = static_cast<long long>(std::llround(seconds));
+  const long long hours = total_sec / 3600;
+  const long long mins = (total_sec % 3600) / 60;
+  const long long secs = total_sec % 60;
+  std::ostringstream out;
+  if (hours > 0) {
+    out << hours << 'h' << std::setw(2) << std::setfill('0') << mins << 'm'
+        << std::setw(2) << std::setfill('0') << secs << 's';
+  } else {
+    out << mins << 'm' << std::setw(2) << std::setfill('0') << secs << 's';
+  }
+  return out.str();
+}
+
+std::string FormatPercent1(double pct) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(1) << std::clamp(pct, 0.0, 100.0)
+      << '%';
+  return out.str();
+}
+
 }  // namespace
 
 std::string_view ToString(LongVideoJobStatus status) noexcept {
@@ -347,6 +377,10 @@ struct LongVideoJobService::Impl {
     bool resume_from_checkpoint{false};
     bool deleted{false};
     double progress_frac{0.0};
+    std::chrono::steady_clock::time_point started_at{};
+    std::chrono::steady_clock::time_point last_step_at{};
+    std::string logged_phase;
+    int logged_bucket{-1};
   };
 
   explicit Impl(LongVideoJobServiceOptions supplied)
@@ -465,17 +499,22 @@ struct LongVideoJobService::Impl {
         return;
       }
       const std::string dir_id = entry.path().filename().string();
-      const auto st = entry.symlink_status(fs_err);
-      if (fs_err || std::filesystem::is_symlink(st) ||
+      std::error_code status_err;
+      const auto st = entry.symlink_status(status_err);
+      if (status_err || std::filesystem::is_symlink(st) ||
           !std::filesystem::is_directory(st) || !IsLongVideoId(dir_id)) {
         continue;
       }
       const std::filesystem::path meta_path = entry.path() / "job.json";
-      std::ifstream in(meta_path, std::ios::binary);
-      const std::string text((std::istreambuf_iterator<char>(in)),
-                             std::istreambuf_iterator<char>());
+      std::string text;
+      {
+        std::ifstream in(meta_path, std::ios::binary);
+        text.assign((std::istreambuf_iterator<char>(in)),
+                    std::istreambuf_iterator<char>());
+      }
+      std::error_code remove_err;
       if (text.empty()) {
-        std::filesystem::remove_all(entry.path(), fs_err);
+        std::filesystem::remove_all(entry.path(), remove_err);
         continue;
       }
       try {
@@ -488,7 +527,7 @@ struct LongVideoJobService::Impl {
             v.member_str("id") != dir_id || status != "completed" ||
             expires_at <= static_cast<double>(now_val) ||
             !IsSafeRegularContent(canonical_storage_root, mp4)) {
-          std::filesystem::remove_all(entry.path(), fs_err);
+          std::filesystem::remove_all(entry.path(), remove_err);
           continue;
         }
         auto job = std::make_shared<Job>();
@@ -520,7 +559,7 @@ struct LongVideoJobService::Impl {
             read_bool("driving_audio_enabled", false);
         jobs.emplace(dir_id, std::move(job));
       } catch (...) {
-        std::filesystem::remove_all(entry.path(), fs_err);
+        std::filesystem::remove_all(entry.path(), remove_err);
       }
     }
   }
@@ -558,6 +597,64 @@ struct LongVideoJobService::Impl {
         job->snapshot.progress,
         std::clamp(static_cast<int>(std::lround(job->progress_frac * 100.0)), 1,
                    99));
+
+    int seg_index = 1;
+    int seg_count = 1;
+    std::string_view subphase = phase;
+    const bool multi_seg =
+        ParseSegmentPhase(phase, &seg_index, &seg_count, &subphase);
+    if (job->logged_phase != phase) {
+      job->logged_bucket = -1;
+      job->last_step_at = {};
+    }
+    const bool is_denoiser = (subphase == "denoiser");
+    const int step_marker =
+        is_denoiser
+            ? completed
+            : (total > 0 ? static_cast<int>(10LL * completed / total) : 0);
+    if (job->logged_phase != phase || step_marker > job->logged_bucket) {
+      const auto now = std::chrono::steady_clock::now();
+      std::string step_tag;
+      if (is_denoiser) {
+        if (completed > 0 && job->last_step_at.time_since_epoch().count() > 0) {
+          const double step_sec =
+              std::chrono::duration<double>(now - job->last_step_at).count();
+          step_tag = " step=" + FormatDuration(step_sec);
+          if (step_sec < 2.0) {
+            step_tag += " cached=1";
+          }
+        }
+        job->last_step_at = now;
+      }
+      job->logged_phase = std::string(phase);
+      job->logged_bucket = step_marker;
+      const double elapsed_sec =
+          job->started_at.time_since_epoch().count() > 0
+              ? std::chrono::duration<double>(now - job->started_at).count()
+              : 0.0;
+      const double done_pct = job->progress_frac * 100.0;
+      const double rem_pct = std::max(0.0, 100.0 - done_pct);
+      const std::string eta_str =
+          (job->progress_frac >= 0.015 && elapsed_sec >= 0.5)
+              ? FormatDuration(elapsed_sec * (1.0 - job->progress_frac) /
+                               job->progress_frac)
+              : "--";
+      std::string seg_tag;
+      if (multi_seg) {
+        seg_tag = " seg=" + std::to_string(seg_index) + "/" +
+                  std::to_string(seg_count);
+      }
+      Logger::Info("long_video",
+                   "job=" + job->snapshot.id + " event=progress" + seg_tag +
+                       " phase=" + std::string(subphase) +
+                       " completed=" + std::to_string(completed) +
+                       " total=" + std::to_string(total) +
+                       " done=" + FormatPercent1(done_pct) +
+                       " remaining=" + FormatPercent1(rem_pct) +
+                       " elapsed=" + FormatDuration(elapsed_sec) +
+                       " eta=" + eta_str + step_tag + " " +
+                       Logger::MemoryStatus());
+    }
   }
 
   struct ProgressContext {
@@ -592,6 +689,10 @@ struct LongVideoJobService::Impl {
         job->snapshot.status = LongVideoJobStatus::kInProgress;
         job->snapshot.progress = 1;
         job->progress_frac = 0.01;
+        job->started_at = std::chrono::steady_clock::now();
+        job->last_step_at = {};
+        job->logged_phase.clear();
+        job->logged_bucket = -1;
         if (!Persist(job->snapshot)) {
           active.reset();
           WipeRequestSecrets(&job->request);
@@ -606,6 +707,15 @@ struct LongVideoJobService::Impl {
           continue;
         }
       }
+      const auto start_time = job->started_at;
+      Logger::Info(
+          "long_video",
+          "job=" + job->snapshot.id + " event=started size=" +
+              job->request.size + " segments=" +
+              std::to_string(job->snapshot.segment_count) + " frames=" +
+              std::to_string(job->snapshot.total_frames) + " steps=" +
+              std::to_string(job->request.parameters.evaluations) + " seed=" +
+              std::to_string(job->request.seed) + " " + Logger::MemoryStatus());
 
       ext::LongVideoRequest gen_req{
           .model_root = options.model_root,
@@ -739,6 +849,20 @@ struct LongVideoJobService::Impl {
           }
         }
       }
+      Logger::Log(
+          snapshot.status == LongVideoJobStatus::kFailed ? LogLevel::kError
+                                                         : LogLevel::kInfo,
+          "long_video",
+          "job=" + job->snapshot.id + " event=finished state=" +
+              (deleted ? std::string("deleted")
+                       : std::string(ToString(snapshot.status))) +
+              " elapsed_ms=" +
+              std::to_string(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start_time)
+                      .count()) +
+              " error_code=" + snapshot.error_code + " " +
+              Logger::MemoryStatus());
       if (deleted) {
         std::error_code ignored;
         std::filesystem::remove_all(job->directory, ignored);
@@ -1022,6 +1146,11 @@ LongVideoJobCreateResult LongVideoJobService::Create(
   impl_->jobs.emplace(id, job);
   impl_->queue.push_back(std::move(job));
   lock.unlock();
+  Logger::Info("long_video",
+               "job=" + snap.id + " event=queued size=" + snap.size +
+                   " segments=" + std::to_string(snap.segment_count) +
+                   " frames=" + std::to_string(snap.total_frames) + " " +
+                   Logger::MemoryStatus());
   impl_->condition.notify_one();
   return {.result = LongVideoJobResult::kOk, .job = snap, .error = {}};
 }

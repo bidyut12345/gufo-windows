@@ -11,14 +11,6 @@ namespace {
 
 using core::GgmlType;
 
-constexpr auto kQ8 = GgmlType::kQ8_0;
-constexpr auto kF32 = GgmlType::kF32;
-constexpr auto kMx = static_cast<GgmlType>(39);
-
-std::string TypeName(GgmlType type) {
-  return type == kMx ? "MXFP4" : std::string(core::ToString(type));
-}
-
 class Binder {
 public:
   Binder(const core::GgufReader& r, std::string* reason)
@@ -39,8 +31,8 @@ public:
       return nullptr;
     }
     if (t->type != type)
-      return Fail(name + " is " + TypeName(t->type) + ", expected " +
-                  TypeName(type));
+      return Fail(name + " is " + std::string(core::ToString(t->type)) +
+                  ", expected " + std::string(core::ToString(type)));
     std::vector<std::uint64_t> d(t->dimensions);
     while (d.size() > dims.size() && d.back() == 1)
       d.pop_back();
@@ -71,6 +63,9 @@ private:
   bool ok_{true};
 };
 
+constexpr auto kQ8 = GgmlType::kQ8_0;
+constexpr auto kF32 = GgmlType::kF32;
+constexpr auto kMx = static_cast<GgmlType>(39);
 using C = Config;
 
 std::string N(std::uint32_t il, std::string_view leaf) {

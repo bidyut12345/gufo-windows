@@ -1148,9 +1148,25 @@ bool LoadDitLorasForRequest(const GenerationRequest& request,
           throw;
         }
       }
+      float effective_scale = req_lora.scale;
+      if (loaded->hyperflow.has_value()) {
+        if (dit_loras->hyperflow.has_value()) {
+          if (error != nullptr) {
+            *error = "failed to load MiniMax H3 LoRA '" + req_lora.name +
+                     "': at most one HyperFlow LoRA can be active per request";
+          }
+          return false;
+        }
+        if (loaded->hyperflow->lora_rank > 0 &&
+            loaded->hyperflow->lora_alpha > 0.0F) {
+          effective_scale *= loaded->hyperflow->lora_alpha /
+                             static_cast<float>(loaded->hyperflow->lora_rank);
+        }
+        dit_loras->hyperflow = loaded->hyperflow;
+      }
       if (loaded->lora) {
         for (const auto& patch : loaded->lora->patches()) {
-          dit_loras->terms[patch.target].push_back({&patch, req_lora.scale});
+          dit_loras->terms[patch.target].push_back({&patch, effective_scale});
         }
         dit_loras->adapters.push_back(std::move(loaded->lora));
       }
@@ -1543,6 +1559,11 @@ bool GenerateTextVideo(const GenerationRequest& request,
       (request.decode_latents_directory.empty() || parameters.face_refine)) {
     if (!LoadDitLorasForRequest(request, *inventory, &dit_loras, error)) {
       return false;
+    }
+    if (dit_loras != nullptr && dit_loras->hyperflow.has_value()) {
+      parameters.evaluations = dit_loras->hyperflow->evaluations();
+      parameters.reuse_interval = 1;
+      parameters.disable_teacache = true;
     }
   }
 
@@ -2368,8 +2389,8 @@ bool GenerateTextVideo(const GenerationRequest& request,
           }
         }
         std::filesystem::path resolved_s3_corrector;
-        const bool enable_s3_corrector = seg_params.s3_corrector.value_or(
-            inventory->is_sulphur() || !request.s3_corrector_path.empty());
+        const bool enable_s3_corrector =
+            seg_params.s3_corrector.value_or(!request.s3_corrector_path.empty());
         if (enable_s3_corrector) {
           auto found_corrector = ResolveS3CorrectorPath(
               inventory->model_root(), inventory->variant_dir(),

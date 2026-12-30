@@ -19,6 +19,7 @@ struct DitLoras {
   std::deque<LokrPatch> lokr_patches;
   LoraTargetMap terms;
   LokrTargetMap lokr_terms;
+  std::optional<HyperFlowConfig> hyperflow;
 };
 
 inline constexpr std::size_t kDitBlocks = 50;
@@ -143,6 +144,9 @@ public:
       std::span<const std::uint16_t> modulation,
       std::span<const float> rope_cos_f32, std::span<const float> rope_sin_f32,
       const CancellationToken* cancellation, std::string* error = nullptr);
+  [[nodiscard]] bool UpdateModulation(std::span<const std::uint16_t> modulation,
+                                      const CancellationToken* cancellation,
+                                      std::string* error = nullptr);
 
   [[nodiscard]] bool RunPrepared(const DitPreparedInput& input,
                                  const CancellationToken* cancellation,

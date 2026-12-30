@@ -66,6 +66,30 @@
       ]
     }
   ],
+  "options": [
+    {
+      "name": "--teacache",
+      "type": "boolean",
+      "commands": [
+        "serve image"
+      ],
+      "providers": [
+        "qwen-image-21"
+      ],
+      "help": "Enable First-Block TeaCache for multi-step denoising (default: true; automatic for >=10 steps)"
+    },
+    {
+      "name": "--teacache-threshold",
+      "type": "number",
+      "commands": [
+        "serve image"
+      ],
+      "providers": [
+        "qwen-image-21"
+      ],
+      "help": "TeaCache relative L1 threshold in [0, 1] for skipping blocks 1-31 (default: 0.12; 0 disables)"
+    }
+  ],
   "targets": {
     "gufo_qwen_image_21": {
       "requires": []

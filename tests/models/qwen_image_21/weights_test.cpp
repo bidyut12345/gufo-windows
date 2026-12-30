@@ -192,12 +192,14 @@ void Upload(Fixture& fixture) {
     assert(runtime.WeightBytes() == 24 + 3 * 4096ULL * 4096 * 2);
     assert(matrix.packed && matrix.rows == 4096 && matrix.cols == 4096);
     assert(runtime.Weight(key).data == matrix.data);
-    // Independent [K/16][row][16] layout and BF16 goldens.
+    // Independent [K/16][row/16][K%16/8][row%16][8] layout and BF16 goldens.
     for (int row : {0, 19, 4095})
       for (int col : {0, 1, 2, 3, 16, 2047, 4095}) {
         std::uint16_t bits = 0;
         const auto offset =
-            std::size_t(col / 16) * 4096 * 16 + row * 16 + col % 16;
+            (std::size_t(col / 16) * 4096 + row / 16 * 16 + col % 16 / 8 * 8) *
+                16 +
+            row % 16 * 8 + col % 8;
         gpu::Check(hipMemcpy(&bits, matrix.data + offset, sizeof(bits),
                              hipMemcpyDeviceToHost));
         const float actual = std::bit_cast<float>(std::uint32_t(bits) << 16);

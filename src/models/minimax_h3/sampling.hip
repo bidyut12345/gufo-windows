@@ -221,6 +221,23 @@ __global__ void MixDrivenAudioKernel(float* audio_sample,
   }
 }
 
+__global__ void MixDrivenVideoKernel(float* video_sample,
+                                     const float* clean_rows,
+                                     const float* noise_rows,
+                                     std::size_t clamp_elements, float sigma) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= clamp_elements) {
+    return;
+  }
+  const float clean_val = clean_rows[idx];
+  if (sigma <= 0.0F || noise_rows == nullptr) {
+    video_sample[idx] = clean_val;
+  } else {
+    video_sample[idx] = (1.0F - sigma) * clean_val + sigma * noise_rows[idx];
+  }
+}
+
 }  // namespace
 
 bool HipEulerUpdate(void* sample_f32, std::size_t sample_elements,
@@ -404,6 +421,38 @@ bool HipMixDrivenAudio(void* audio_sample_f32, const void* clean_rows_f32,
   const hipError_t status = hipGetLastError();
   if (status != hipSuccess) {
     SetError(error, std::string("MiniMax H3 driven audio mix kernel launch: ") +
+                        hipGetErrorString(status));
+    return false;
+  }
+  return true;
+}
+
+bool HipMixDrivenVideo(void* video_sample_f32, const void* clean_rows_f32,
+                       const void* noise_rows_f32, std::size_t clamp_elements,
+                       float sigma, void* stream, std::string* error) {
+  if (video_sample_f32 == nullptr || clean_rows_f32 == nullptr ||
+      clamp_elements == 0 ||
+      clamp_elements >
+          static_cast<std::size_t>(std::numeric_limits<unsigned int>::max()) *
+              256ULL ||
+      !std::isfinite(sigma) || sigma < 0.0F || sigma > 1.0F) {
+    SetError(error, "invalid MiniMax H3 HIP driven video mix arguments");
+    return false;
+  }
+  if (!ValidateTarget(error)) {
+    return false;
+  }
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks =
+      static_cast<unsigned int>((clamp_elements + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(
+      MixDrivenVideoKernel, dim3(blocks), dim3(kThreads), 0,
+      static_cast<hipStream_t>(stream), static_cast<float*>(video_sample_f32),
+      static_cast<const float*>(clean_rows_f32),
+      static_cast<const float*>(noise_rows_f32), clamp_elements, sigma);
+  const hipError_t status = hipGetLastError();
+  if (status != hipSuccess) {
+    SetError(error, std::string("MiniMax H3 driven video mix kernel launch: ") +
                         hipGetErrorString(status));
     return false;
   }

@@ -59,6 +59,8 @@ if(TARGET gufo_minimax_h3_hip)
       prompt_encoder.hip
       sampling.hip
       video_vae.hip
+      video_vae_conv.hip
+      video_vae_dense.hip
       video_vae_encoder.hip
       vision_tower.hip
       attention.hip

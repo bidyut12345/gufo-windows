@@ -26,14 +26,21 @@ param(
   [switch]$NoBrowser
 )
 
+$defaultRef2vaRoot = if (Test-Path "C:\AI\gufo-video-models-ref2va\models\MiniMax-H3") {
+  "C:\AI\gufo-video-models-ref2va"
+} elseif (Test-Path "C:\AI\gufo-video-ref2va-models-int8\models\MiniMax-H3") {
+  "C:\AI\gufo-video-ref2va-models-int8"
+} else {
+  "C:\AI\gufo-video-models-ref2va"
+}
 if (-not $ModelDir) {
-  $ModelDir = if ($Ref2VA) { "C:\AI\gufo-video-models-ref2va\models\MiniMax-H3" } else { "C:\AI\gufo-video-models\models\MiniMax-H3" }
+  $ModelDir = if ($Ref2VA) { Join-Path $defaultRef2vaRoot "models\MiniMax-H3" } else { "C:\AI\gufo-video-models\models\MiniMax-H3" }
 }
 if (-not $JobsRoot) {
-  $JobsRoot = if ($Ref2VA) { "C:\AI\gufo-video-models-ref2va\video-jobs" } else { "C:\AI\gufo-video-models\video-jobs" }
+  $JobsRoot = if ($Ref2VA) { Join-Path $defaultRef2vaRoot "video-jobs" } else { "C:\AI\gufo-video-models\video-jobs" }
 }
 if (-not $ManifestPath) {
-  $ManifestPath = if ($Ref2VA) { "C:\AI\gufo-video-models-ref2va\MINIMAX_H3_REF2VA_BF16.source-manifest.json" } else { "C:\AI\gufo-video-models\MINIMAX_H3_FL2VA_BF16.source-manifest.json" }
+  $ManifestPath = if ($Ref2VA) { Join-Path $defaultRef2vaRoot "MINIMAX_H3_REF2VA_BF16.source-manifest.json" } else { "C:\AI\gufo-video-models\MINIMAX_H3_FL2VA_BF16.source-manifest.json" }
 }
 
 $ErrorActionPreference = "Stop"

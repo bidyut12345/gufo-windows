@@ -4,12 +4,14 @@
 #   powershell -ExecutionPolicy Bypass -File tools\windows\run-mistral5.ps1 -Think off
 #   powershell -ExecutionPolicy Bypass -File tools\windows\run-mistral5.ps1 -NoMtp
 #   powershell -ExecutionPolicy Bypass -File tools\windows\run-mistral5.ps1 -NoVision
+#   powershell -ExecutionPolicy Bypass -File tools\windows\run-mistral5.ps1 -Lora path\to\adapter.gguf[:scale]
 #   powershell -ExecutionPolicy Bypass -File tools\windows\run-mistral5.ps1 -HostAddr 0.0.0.0
 param(
   [string]$ModelDir = "C:\AI\gufo-model-nemochok-95b-unsloth",
   [string]$Model = "",
   [string]$MtpModel = "",
   [string]$Mmproj = "",
+  [string]$Lora = "",
   [int]$Context = 262144,
   [int]$Sessions = 1,
   [ValidateSet("on", "off")]
@@ -17,10 +19,10 @@ param(
   [string]$HostAddr = "127.0.0.1",
   [int]$Port = 8080,
   [string]$ServedName = "GUFO-MODEL",
-  [double]$Temperature = 0.7,
-  [double]$TopP = 0.95,
+  [double]$Temperature = 1.0,
+  [double]$TopP = 1.0,
   [int]$TopK = 0,
-  [double]$MinP = 0.01,
+  [double]$MinP = 0.005,
   [double]$RepeatPenalty = 1.0,
   [int]$RepeatLastN = 64,
   [double]$FrequencyPenalty = 0.0,
@@ -55,7 +57,7 @@ if (-not $Model) {
     $Model = $preferred
   } else {
     $found = Get-ChildItem -LiteralPath $ModelDir -Filter "*.gguf" -File |
-      Where-Object { $_.Name -notmatch "(?i)(^mmproj-|^mtp-|-mtp-|0000[2-9]-of-)" } |
+      Where-Object { $_.Name -notmatch "(?i)(^mmproj-|^mtp-|-mtp-|0000[2-9]-of-|openuncensored|lora)" } |
       Select-Object -First 1
     if ($found) { $Model = $found.FullName }
   }
@@ -122,11 +124,27 @@ if (-not $NoVision) {
 if (-not $NoMtp) {
   $gufoArgs += @("--speculative", "mtp", "--mtp-model", $MtpModel)
 }
+if ($Lora) {
+  $loraPath = $Lora
+  $lastSlash = [Math]::Max($Lora.LastIndexOf('\'), $Lora.LastIndexOf('/'))
+  $searchStart = [Math]::Max(2, $lastSlash + 1)
+  if ($searchStart -lt $Lora.Length) {
+    $colon = $Lora.IndexOf(':', $searchStart)
+    if ($colon -ge $searchStart) {
+      $loraPath = $Lora.Substring(0, $colon)
+    }
+  }
+  if (-not (Test-Path $loraPath)) {
+    throw "LoRA adapter GGUF not found: $loraPath"
+  }
+  $gufoArgs += @("--lora", $Lora)
+}
 
 $mtpDesc = if ($NoMtp) { "MTP off" } else { "MTP on" }
 $visDesc = if ($NoVision) { "Vision off" } else { "Vision on" }
+$loraDesc = if ($Lora) { ", LoRA on" } else { "" }
 $shown = ($gufoArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " "
-Write-Host "Starting Mistral 5 / Unsloth NemoChonk-Nano server ($Context context, $Sessions session, $mtpDesc, $visDesc):" -ForegroundColor Cyan
+Write-Host "Starting Mistral 5 / Unsloth NemoChonk-Nano server ($Context context, $Sessions session, $mtpDesc, $visDesc$loraDesc):" -ForegroundColor Cyan
 Write-Host "`"$gufoExe`" $shown" -ForegroundColor DarkGray
 if ($DryRun) { return }
 

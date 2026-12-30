@@ -4,7 +4,7 @@
 
 namespace gufo::models::qwen_image_21 {
 struct Model::Impl {};
-Model::Model(const std::filesystem::path&) {
+Model::Model(const std::filesystem::path&, TeaCacheConfig) {
   throw std::runtime_error("Qwen-Image requires HIP");
 }
 Model::~Model() = default;

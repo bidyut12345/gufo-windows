@@ -1,5 +1,3 @@
-#include "src/models/nemochonk_nano/hip/nemochonk_head_screen.hpp"
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -7,39 +5,70 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "src/models/nemochonk_nano/hip/nemochonk_head_screen.hpp"
 
 namespace gufo::models::nemochonk::hipk {
 
 namespace {
 
 constexpr int kWave = 32;
-constexpr int kScreenWaves = 8;
-constexpr int kScreenRowsPerWave = 4;
-constexpr int kScreenTokens = 8;  // rows of one screen (verification rows)
+constexpr int kThreads = 256;
+constexpr int kScreenTokens = kScreenRows;
 constexpr int kExactBlocks = 256;
-constexpr int kScreenBlockRows = kScreenWaves * kScreenRowsPerWave;  // 16
+constexpr int kScreenBlockRows = kThreads;  // a lane a row
 /// Screen blocks per shard: each shard's best screened row is computed
 /// exactly, and the largest of those logits is the row's threshold.
-constexpr int kShardBlocks = 32;
+constexpr int kShardBlocks = 4;
 
-/// The rounding margin of both dot products, relative to |w| |x|: their
-/// sums are about 30 operations deep (2^-24 each), the screen's on nibbles
-/// q in [0, 15] with the offset folded into the half sums (up to ~3x |w4|).
-constexpr double kRoundingMargin = 4e-5;
-/// The margin of the bound arithmetic itself, relative to the logit.
-constexpr float kBoundMargin = 1e-4f;
+constexpr int kCols = 3072;
+constexpr int kWords = kCols / 32;  // sign words of a row
+constexpr int kSteps = kWords / 4;  // uint4 of a row
+/// Of them in the first sketch: half leave 7 to 84 thousand rows of three
+/// texts, two thirds 1 to 26 thousand.
+constexpr int kPrefixSteps = 16;
+constexpr int kPrefixWords = 4 * kPrefixSteps;
+constexpr int kSignWords = kWords - kPrefixWords;  // a row's other signs
+constexpr int kRestWords = kSignWords + kWords;    // and its second bits
+/// What the head's mean direction is scaled by.
+constexpr float kMeanScale = 0.3f;
+/// Blocks an input that take the rows the first sketch leaves.
+constexpr int kRestBlocks = 64;
+/// Bits of a rotated input value (two's complement).
+constexpr int kPlanes = 5;
+constexpr int kInputMax = (1 << (kPlanes - 1)) - 1;
+/// The code error's bound in standard deviations: exp(-z^2 / 2) = 2^-50 a
+/// row and input (z = sqrt(100 ln 2)).
+constexpr float kSigmas = 8.3256f;
+/// The rounding of the rotations, the scales and the bound's own arithmetic,
+/// relative to |w| |x| (each some 1e-6).
+constexpr float kRounding = 2e-5f;
+/// Codes 2 c - 3 with |v| in units of this many root mean squares.
+constexpr float kStep = 0.996f;
 
-__device__ inline float WaveSum(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-    v += __shfl_xor(v, o, kWave);
-  return v;
+/// Lane i receives lane (i ^ kOffset)'s value, as __shfl_xor does: a DPP
+/// row_xmask or v_permlanex16 register move instead of an LDS round trip.
+template<int kOffset, class T>
+__device__ inline T XorLane(T x) {
+  const int v = __builtin_bit_cast(int, x);
+  if constexpr (kOffset < 16)
+    return __builtin_bit_cast(
+        T, __builtin_amdgcn_update_dpp(0, v, 0x160 | kOffset, 0xF, 0xF, false));
+  else
+    return __builtin_bit_cast(
+        T, __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, false,
+                                        false));
 }
 
-__device__ inline double WaveSumD(double v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
-    v += __shfl_xor(v, o, kWave);
+template<class T>
+__device__ inline T WaveSum(T v) {
+  v += XorLane<16>(v);
+  v += XorLane<8>(v);
+  v += XorLane<4>(v);
+  v += XorLane<2>(v);
+  v += XorLane<1>(v);
   return v;
 }
 
@@ -53,19 +82,123 @@ __device__ inline float Unkey(std::uint32_t k) {
   return __uint_as_float((k & 0x80000000u) != 0 ? (k & 0x7FFFFFFFu) : ~k);
 }
 
-struct Scratch {
-  float nx[kScreenTokens];
-  std::uint32_t lmax[kScreenTokens];  // key of the threshold
-  int count;
-  int pad[15];
-  float hsum[kScreenTokens][256];  // input sums of each 16-value half
+/// Random bits of position i of round r (a mixed counter: MurmurHash3's
+/// finalizer).
+__device__ inline std::uint32_t Random(int r, int i) {
+  auto h = static_cast<std::uint32_t>(r * kCols + i + 1) * 0x9E3779B9u;
+  h ^= h >> 16;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return h;
+}
+/// The random sign of rotation round r, as a float's sign bit.
+__device__ inline std::uint32_t SignBit(int r, int i) {
+  return Random(r, i) & 0x80000000u;
+}
+/// The rotated value v, in units of the input's step, rounded up with a
+/// probability of its fraction: an error of mean 0 for every v.
+__device__ inline int Dither(float v, int i) {
+  const float u = static_cast<float>(Random(2, i) >> 8) * 0x1p-24f;
+  return min(static_cast<int>(floorf(v + u)), kInputMax);
+}
+__device__ inline float Flip(float v, std::uint32_t sign) {
+  return __uint_as_float(__float_as_uint(v) ^ sign);
+}
+
+/// Rotates a row of kCols values with a block of kThreads: two rounds of
+/// random signs and an orthonormal 1,024-point Walsh-Hadamard transform of
+/// each third, the thirds shuffled into each other in between. `load(i)`
+/// gives value i; the result is in `a` (behind a barrier).
+template<class Load>
+__device__ __forceinline__ void Rotate(float (&a)[kCols], const Load& load) {
+  constexpr int kPoints = 1024, kThirds = kCols / kPoints;
+  static_assert(kThreads == kPoints / 4 && kThirds == 3);
+  const int tid = threadIdx.x;
+  // The thread's i-th value of a radix-4 step over base-4 digit p.
+  const auto at = [&](int p, int i) {
+    const int low = tid & ((1 << (2 * p)) - 1);
+    return ((tid >> (2 * p)) << (2 * p + 2)) | (i << (2 * p)) | low;
+  };
+  float v[kThirds][4];
+#pragma unroll
+  for (int round = 0; round < 2; ++round) {
+#pragma unroll
+    for (int p = 4; p >= 0; --p) {
+#pragma unroll
+      for (int c = 0; c < kThirds; ++c)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int j = c * kPoints + at(p, i);
+          if (p == 4)
+            v[c][i] = Flip(round == 0 ? load(j) : a[j % 3 * kPoints + j / 3],
+                           SignBit(round, j));
+          else
+            v[c][i] = a[j];
+        }
+      if (p == 4 && round > 0)
+        __syncthreads();
+#pragma unroll
+      for (int c = 0; c < kThirds; ++c) {
+        const float s0 = v[c][0] + v[c][1], d0 = v[c][0] - v[c][1];
+        const float s1 = v[c][2] + v[c][3], d1 = v[c][2] - v[c][3];
+        a[c * kPoints + at(p, 0)] = 0.5f * (s0 + s1);
+        a[c * kPoints + at(p, 1)] = 0.5f * (d0 + d1);
+        a[c * kPoints + at(p, 2)] = 0.5f * (s0 - s1);
+        a[c * kPoints + at(p, 3)] = 0.5f * (d0 - d1);
+      }
+      __syncthreads();
+    }
+  }
+}
+
+/// The sum over a block's waves of v (one value a thread).
+__device__ inline float BlockSum(float v, float (&part)[kThreads / kWave][3]) {
+  v = WaveSum(v);
+  if (threadIdx.x % kWave == 0)
+    part[threadIdx.x / kWave][0] = v;
+  __syncthreads();
+  v = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kThreads / kWave; ++w)
+    v += part[w][0];
+  __syncthreads();
+  return v;
+}
+
+/// A rotated input in kPlanes-bit integers k (value: k * delta) and what the
+/// bounds add to the sums over its values before a row's scale.
+struct Query {
+  std::uint32_t planes[kSteps][kPlanes][4];  // bit b of the values 128 c + ...
+  float delta;
+  int prefix_sum;  // of k over the first sketch's values
+  int sum;       // of k
+  float add[3];  // slack of the prefix, the one-bit and the two-bit estimate
+  // The same values for the first bits' sums, k = 2 h + l: of word 4 j + c,
+  // [j][0][c] the bits l and [j][1 + g][c] the four-bit h of values g, g + 4,
+  // ..., g + 28.
+  std::uint32_t halves[kSteps][5][4];
 };
+
+struct Scratch {
+  Query query[kScreenTokens];
+  std::uint32_t lmax[kScreenTokens];  // key of the threshold
+  int left[kScreenTokens];            // rows the first sketch leaves
+  int count;                          // rows the one-bit sketch leaves
+  int pad[15];
+};
+
+/// Bit b's weight.
+__device__ inline int PlaneWeight(int b) {
+  return b == kPlanes - 1 ? -(1 << b) : 1 << b;
+}
 
 /// GemvQ8's logit of `row` for x (one wave; lane 0 holds the result).
 __device__ inline float ExactLogit(const std::int8_t* __restrict__ qs,
-                                   const __half* __restrict__ d, int k,
-                                   int ldq, int row,
-                                   const float* __restrict__ x, int lane) {
+                                   const __half* __restrict__ d, int k, int ldq,
+                                   int row, const float* __restrict__ x,
+                                   int lane) {
   const int kb = k / 32;
   float acc = 0.0f;
   for (int off = lane * 16; off < k; off += 512) {
@@ -96,281 +229,322 @@ __device__ inline float ExactLogit(const std::int8_t* __restrict__ qs,
   return WaveSum(acc);
 }
 
-/// Squared error of a group of 32 values w quantized to [-8, 7] with the
-/// scale `ds` (by its reciprocal: only the search uses it), and the
-/// least-squares scale for that rounding (0 when every value rounds to 0).
-__device__ inline float GroupFit(const float* w, float ds, float* ls) {
-  const float inv = 1.0f / ds;
-  float e = 0.0f, sv = 0.0f, vv = 0.0f;
-  for (int i = 0; i < 32; ++i) {
-    const float v = fminf(7.0f, fmaxf(-8.0f, rintf(w[i] * inv)));
-    const float r = w[i] - ds * v;
-    e = fmaf(r, r, e);
-    sv = fmaf(w[i], v, sv);
-    vv = fmaf(v, v, vv);
+/// Rotates each row of the head (a block a row) and writes its codes, its
+/// scales, and the largest slacks of all rows (peaks: the bits of
+/// ScreenMatrix::slack).
+__global__ __launch_bounds__(kThreads) void ScreenBuildKernel(
+    const std::int8_t* __restrict__ qs8, const __half* __restrict__ d8, int ldq,
+    const float* __restrict__ columns, const float* __restrict__ mean,
+    std::uint32_t* __restrict__ prefix,
+    std::uint32_t* __restrict__ rest, float* __restrict__ prefix_scales,
+    float2* __restrict__ scales, std::uint32_t* __restrict__ peaks) {
+  __shared__ float a[kCols];
+  __shared__ float part[kThreads / kWave][3];
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int lane = tid % kWave, wave = tid / kWave;
+  const auto scaled = [&](int i) {
+    return static_cast<float>(qs8[static_cast<std::size_t>(row) * ldq + i]) *
+           __half2float(d8[static_cast<std::size_t>(row) * kWords + i / 32]) *
+           columns[i];
+  };
+  float along = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads)
+    along = fmaf(scaled(i), mean[i], along);
+  along = (kMeanScale - 1.0f) * BlockSum(along, part);
+  Rotate(a, [&](int i) { return fmaf(along, mean[i], scaled(i)); });
+  const auto total = [&](float x, float y, float (&out)[2]) {
+    part[wave][0] = 0.0f;
+    x = WaveSum(x);
+    y = WaveSum(y);
+    if (lane == 0) {
+      part[wave][0] = x;
+      part[wave][1] = y;
+    }
+    __syncthreads();
+    out[0] = out[1] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kThreads / kWave; ++w) {
+      out[0] += part[w][0];
+      out[1] += part[w][1];
+    }
+    __syncthreads();
+  };
+  float square = 0.0f, one = 0.0f, first = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads) {
+    square = fmaf(a[i], a[i], square);
+    one += fabsf(a[i]);
+    if (i < 32 * kPrefixWords)
+      first += fabsf(a[i]);
   }
-  *ls = vv > 0.0f ? sv / vv : 0.0f;
-  return e;
-}
-
-/// One wave per row: lane l takes the row's 32-value groups l, l + 32, ...
-/// Each group's scale is the half value of least squared error among the
-/// abs-max scale and candidates m / t (m the group's largest-magnitude
-/// value, t from -8.6 to +7.6, so either sign of the grid's asymmetric end
-/// can take it), each refined once by least squares. c[row] bounds the
-/// chosen rounding's residual, whatever the scale.
-__global__ __launch_bounds__(256) void BuildScreenKernel(
-    const std::int8_t* __restrict__ qs8, const __half* __restrict__ d8, int n,
-    int k, int ldq, std::uint8_t* __restrict__ qs4, __half* __restrict__ d4,
-    float* __restrict__ c) {
-  const int lane = threadIdx.x % kWave;
-  const int row = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
-  if (row >= n)
-    return;
-  const int groups = k / 32;
-  double e2 = 0.0, n8 = 0.0, n4 = 0.0;
-  for (int g = lane; g < groups; g += kWave) {
-    const std::int8_t* q = qs8 + static_cast<std::size_t>(row) * ldq + g * 32;
-    const float dv =
-        __half2float(d8[static_cast<std::size_t>(row) * groups + g]);
-    int mx = 0, qm = 0;
-    float w[32];
+  float s[2], t[2], h[2];
+  total(square, one, s);
+  total(first, 0.0f, h);
+  const float step = kStep * sqrtf(s[0] / kCols);
+  // The two-bit code of v is 2 c - 3: +-1 below the step, +-3 above.
+  float dot = 0.0f, codes = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads) {
+    const float m = fabsf(a[i]) >= step ? 3.0f : 1.0f;
+    dot = fmaf(m, fabsf(a[i]), dot);
+    codes += m * m;
+  }
+  total(dot, codes, t);
+  if (tid < kWords) {
+    std::uint32_t b1 = 0, b0 = 0;
+#pragma unroll 4
     for (int i = 0; i < 32; ++i) {
-      const int a = abs(static_cast<int>(q[i]));
-      if (a > mx) {
-        mx = a;
-        qm = q[i];
-      }
-      w[i] = static_cast<float>(q[i]) * dv;
+      const float v = a[32 * tid + i];
+      const std::uint32_t up = v >= 0.0f ? 1u : 0u;
+      const std::uint32_t far = fabsf(v) >= step ? 1u : 0u;
+      b1 |= up << i;
+      b0 |= (far == up ? 1u : 0u) << i;  // -3 0, -1 1, +1 2, +3 3
     }
-    __half dh = __float2half(dv * static_cast<float>(mx) / 7.5f);
-    float ds = __half2float(dh);
-    float ls = 0.0f;
-    float best = ds != 0.0f ? GroupFit(w, ds, &ls) : 0.0f;
-    const float m = static_cast<float>(qm) * dv;
-    for (int ci = 0; ci <= 32 && best > 0.0f; ++ci) {
-      const float t = -8.6f + 0.05f * static_cast<float>(ci % 17);
-      const float tt = ci < 17 ? t : -t - 1.0f;  // -8.6..-7.8, 7.6..6.8
-      float cand = __half2float(__float2half(m / tt));
-      for (int it = 0; it < 2 && cand != 0.0f; ++it) {
-        const float e = GroupFit(w, cand, &ls);
-        if (e < best) {
-          best = e;
-          dh = __float2half(cand);
-          ds = cand;
-        }
-        cand = __half2float(__float2half(ls));
-      }
-    }
-    std::uint8_t* out = qs4 + static_cast<std::size_t>(row) * (k / 2) + g * 16;
-    for (int j = 0; j < 16; ++j) {
-      int qq[2];
-      for (int h = 0; h < 2; ++h) {
-        const float wv = w[2 * j + h];
-        int v = ds != 0.0f ? static_cast<int>(rintf(wv / ds)) : 0;
-        v = min(7, max(-8, v));
-        qq[h] = v;
-        const double w8 = static_cast<double>(wv);
-        const double w4 = static_cast<double>(ds) * v;
-        e2 += (w8 - w4) * (w8 - w4);
-        n8 += w8 * w8;
-        n4 += w4 * w4;
-      }
-      out[j] = static_cast<std::uint8_t>((qq[0] + 8) | ((qq[1] + 8) << 4));
-    }
-    d4[static_cast<std::size_t>(row) * groups + g] = dh;
+    const std::size_t block = row / kThreads;
+    std::uint32_t* others = rest + static_cast<std::size_t>(row) * kRestWords;
+    if (tid < kPrefixWords)
+      prefix[((block * kPrefixSteps + tid / 4) * kThreads + row % kThreads) * 4 +
+             tid % 4] = b1;
+    else
+      others[tid - kPrefixWords] = b1;
+    others[kSignWords + tid] = b0;
   }
-  e2 = WaveSumD(e2);
-  n8 = WaveSumD(n8);
-  n4 = WaveSumD(n4);
-  if (lane == 0)
-    c[row] = static_cast<float>(
-        (sqrt(e2) + kRoundingMargin * (sqrt(n8) + sqrt(n4))) * 1.0001);
+  if (tid == 0) {
+    // f = |v|^2 / (c . v): f c - v is orthogonal to v.
+    const bool some = s[0] > 0.0f;
+    const float f0 = some ? s[0] / h[0] : 0.0f;
+    const float f1 = some ? s[0] / s[1] : 0.0f;
+    const float f2 = some ? s[0] / t[0] : 0.0f;
+    prefix_scales[row] = f0;
+    scales[row] = make_float2(f1, f2);
+    if (some) {
+      const auto peak = [&](int code, float f, float squares) {
+        const float v = s[0] / (f * f);
+        atomicMax(&peaks[2 * code],
+                  __float_as_uint(sqrtf(fmaxf(squares - v, 0.0f))));
+        atomicMax(&peaks[2 * code + 1], __float_as_uint(sqrtf(v)));
+      };
+      peak(0, f0, static_cast<float>(32 * kPrefixWords));
+      peak(1, f1, static_cast<float>(kCols));
+      peak(2, f2, t[1]);
+    }
+    if (!(s[0] < 1e30f) || (some && !(s[0] >= 1e-30f && h[0] > 0.0f)))
+      atomicMax(&peaks[0], 0x7F800000u);  // no screen for such a head
+  }
 }
 
-/// |x[t]| (rounded up) and the reset of the maxima and the candidate count.
-__global__ __launch_bounds__(256) void ScreenNormKernel(
-    const float* __restrict__ x, int ldx, int k, Scratch* __restrict__ sc) {
-  __shared__ float red[256 / kWave];
-  const int t = blockIdx.x;
-  for (int h = threadIdx.x; h < k / 16; h += blockDim.x) {
-    float hs = 0.0f;
-    for (int i = 0; i < 16; ++i)
-      hs += x[static_cast<std::size_t>(t) * ldx + h * 16 + i];
-    sc->hsum[t][h] = hs;
-  }
-  float v = 0.0f;
-  for (int i = threadIdx.x; i < k; i += blockDim.x) {
-    const float xv = x[static_cast<std::size_t>(t) * ldx + i];
-    v = fmaf(xv, xv, v);
-  }
-  v = WaveSum(v);
-  if (threadIdx.x % kWave == 0)
-    red[threadIdx.x / kWave] = v;
+/// Rotates the inputs, rounds them, and resets the maxima and the candidate
+/// count. A block an input.
+__global__ __launch_bounds__(kThreads) void ScreenPrepareKernel(
+    const float* __restrict__ x, int ldx, const float* __restrict__ columns,
+    const float* __restrict__ mean, float2 slack0, float2 slack1, float2 slack2, Scratch* __restrict__ sc) {
+  __shared__ float a[kCols];
+  __shared__ float part[kThreads / kWave][3];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const int lane = tid % kWave, wave = tid / kWave;
+  const float* in = x + static_cast<std::size_t>(t) * ldx;
+  float along = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads)
+    along = fmaf(in[i] * columns[i], mean[i], along);
+  along = (1.0f / kMeanScale - 1.0f) * BlockSum(along, part);
+  Rotate(a, [&](int i) { return fmaf(along, mean[i], in[i] * columns[i]); });
+  float top = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads)
+    top = fmaxf(top, fabsf(a[i]));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    top = fmaxf(top, __shfl_xor(top, o, kWave));
+  if (lane == 0)
+    part[wave][0] = top;
   __syncthreads();
-  if (threadIdx.x == 0) {
-    float s = 0.0f;
-    for (int w = 0; w < 256 / kWave; ++w)
-      s += red[w];
-    sc->nx[t] = sqrtf(s) * 1.0001f;
+  top = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kThreads / kWave; ++w)
+    top = fmaxf(top, part[w][0]);
+  __syncthreads();
+  const float delta = top / static_cast<float>(kInputMax);
+  const float inv = delta > 0.0f ? 1.0f / delta : 0.0f;
+  int sum = 0, prefix_sum = 0;
+  float square = 0.0f;
+#pragma unroll
+  for (int i = tid; i < kCols; i += kThreads) {
+    const int k = Dither(a[i] * inv, i);
+    sum += k;
+    if (i < 32 * kPrefixWords)
+      prefix_sum += k;
+    square = fmaf(a[i], a[i], square);
+  }
+  sum = WaveSum(sum);
+  prefix_sum = WaveSum(prefix_sum);
+  square = WaveSum(square);
+  if (lane == 0) {
+    part[wave][0] = __int_as_float(sum);
+    part[wave][1] = square;
+    part[wave][2] = __int_as_float(prefix_sum);
+  }
+  __syncthreads();
+  Query& q = sc->query[t];
+  if (tid < kWords) {
+    std::uint32_t planes[kPlanes] = {};
+    std::uint32_t high[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < 32; ++i) {
+      const int k = Dither(a[32 * tid + i] * inv, 32 * tid + i);
+#pragma unroll
+      for (int b = 0; b < kPlanes; ++b)
+        planes[b] |= (static_cast<std::uint32_t>(k >> b) & 1u) << i;
+      high[i % 4] |= (static_cast<std::uint32_t>(k >> 1) & 15u) << (i / 4 * 4);
+    }
+#pragma unroll
+    for (int b = 0; b < kPlanes; ++b)
+      q.planes[tid / 4][b][tid % 4] = planes[b];
+    q.halves[tid / 4][0][tid % 4] = planes[0];
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+      q.halves[tid / 4][1 + g][tid % 4] = high[g];
+  }
+  if (tid == 0) {
+    sum = prefix_sum = 0;
+    square = 0.0f;
+    for (int w = 0; w < kThreads / kWave; ++w) {
+      sum += __float_as_int(part[w][0]);
+      square += part[w][1];
+      prefix_sum += __float_as_int(part[w][2]);
+    }
+    // A NaN or infinite value leaves a NaN bound: no row is a candidate.
+    const float norm = sqrtf(square);
+    q.delta = delta;
+    q.prefix_sum = prefix_sum;
+    q.sum = sum;
+    // Two independent errors of mean 0. The code's is orthogonal to the row,
+    // in a direction the random rotation makes uniform. The input's rounding
+    // is a sum of independent terms, each within an interval of |code| delta
+    // (Hoeffding); |code|^2 = |v / f|^2 + |v / f - code|^2.
+    const auto add = [&](float2 slack) {
+      const float error = slack.x, scaled = slack.y;
+      const float code = error * norm / sqrtf(static_cast<float>(kCols - 1));
+      const float input = 0.5f * delta * sqrtf(error * error + scaled * scaled);
+      return kSigmas * sqrtf(code * code + input * input) +
+             kRounding * scaled * norm;
+    };
+    q.add[0] = add(slack0);
+    q.add[1] = add(slack1);
+    q.add[2] = add(slack2);
     sc->lmax[t] = Key(-INFINITY);
+    sc->left[t] = 0;
     if (t == 0)
       sc->count = 0;
   }
 }
 
-/// Screened values of the block's rows for every token, and the block's
-/// best row of each token (best[t][b]). Lane l takes the 16-value halves l,
-/// l + 32, ... of a row (8 nibble bytes each); a value q - 8 is summed as q
-/// with -8 times the half's input sum. kK > 0: k is kK, and the stripe loop
-/// unrolls (later stripes' loads in flight before earlier FMAs; same sums).
-template<int kT, int kK = 0>
-__global__ __launch_bounds__(256) void ScreenKernel(
-    const std::uint8_t* __restrict__ qs, const __half* __restrict__ d, int n,
-    int k_arg, const float* __restrict__ x, int ldx, float* __restrict__ y,
-    int ldy, int rows, const Scratch* __restrict__ sc,
+/// n += the set bits of x & plane. One unit the compiler cannot take apart:
+/// from the expression it schedules every AND before the counts and spills.
+__device__ __forceinline__ void CountBits(std::uint32_t x, std::uint32_t plane,
+                                          int& n) {
+  std::uint32_t both;
+  asm("v_and_b32_e32 %1, %2, %3\n\tv_bcnt_u32_b32 %0, %1, %0"
+      : "+v"(n), "=&v"(both)
+      : "s"(plane), "v"(x));
+}
+
+/// n += the products of x's eight four-bit values (unsigned) and y's
+/// (signed). One unit, as CountBits.
+__device__ __forceinline__ void DotNibbles(std::uint32_t x, std::uint32_t y,
+                                           int& n) {
+  asm("v_dot8_i32_iu4 %0, %1, %2, %0 neg_lo:[0,1,0]"
+      : "+v"(n)
+      : "v"(x), "s"(y));
+}
+
+/// Upper bounds y[t] of the block's rows for every input from the first of their
+/// sign bits (a lane a row: the input's low bits are counted, its high halves summed by
+/// four-bit dot products; both are the same for the whole wave), and the
+/// block's best row of each input by its estimate (best[t][b]).
+template<int kT>
+__global__ __launch_bounds__(kThreads) void ScreenKernel(
+    const uint4* __restrict__ signs, const float* __restrict__ scales,
+    float* __restrict__ y, int ldy, const Scratch* __restrict__ sc,
     int2* __restrict__ best) {
-  __shared__ float bv[kScreenWaves][kT];
-  __shared__ int bi[kScreenWaves][kT];
-  __shared__ float4 sx[kT >= 3 ? kT : 1][4][kWave];
+  __shared__ float2 top[kThreads / kWave][kT];
   const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const int row0 = (blockIdx.x * kScreenWaves + wave) * kScreenRowsPerWave;
-  const int k = kK > 0 ? kK : k_arg;
-  const int groups = k / 32;
-  float acc[kScreenRowsPerWave][kT] = {};
-  constexpr int kUnroll = kK > 0 ? kK / 512 : 1;
-#pragma unroll kUnroll
-  for (int off0 = 0; off0 < k; off0 += 512) {
-    const int off = off0 + lane * 16;
-    if constexpr (kT >= 3) {
-      if (wave < kT) {
-        const float4* xp = reinterpret_cast<const float4*>(
-            x + static_cast<std::size_t>(wave) * ldx + off);
+  const int row = blockIdx.x * kThreads + threadIdx.x;
+  // The block's waves read neighbouring addresses together.
+  const uint4* at = signs +
+                    static_cast<std::size_t>(blockIdx.x) * kPrefixSteps * kThreads +
+                    threadIdx.x;
+  const float f = scales[row];
+  // The loop's body stays below the 32 KB instruction cache (44 bytes a word
+  // and input).
+  constexpr int kChunk = kT <= 4   ? kPrefixSteps
+                         : kT <= 8 ? kPrefixSteps / 2
+                                   : kPrefixSteps / 4;
+  static_assert(kPrefixSteps % kChunk == 0);
+  int low[kT] = {}, high[kT] = {};
+#pragma nounroll
+  for (int from = 0; from < kPrefixSteps; from += kChunk) {
+    uint4 c[kChunk];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-          sx[wave][i][lane] = xp[i];
-      }
-      __syncthreads();
-    }
-    uint2 q[kScreenRowsPerWave];
-    float ds[kScreenRowsPerWave];
+    for (int j = 0; j < kChunk; ++j)
+      c[j] = at[(from + j) * kThreads];
 #pragma unroll
-    for (int r = 0; r < kScreenRowsPerWave; ++r) {
-      const int row = min(row0 + r, n - 1);
-      q[r] = *reinterpret_cast<const uint2*>(
-          qs + static_cast<std::size_t>(row) * (k / 2) + off / 2);
-      ds[r] = __half2float(d[static_cast<std::size_t>(row) * groups + off / 32]);
-    }
-    if constexpr (kT >= 3) {
-      float qw[kScreenRowsPerWave][16];
+    for (int j = 0; j < kChunk; ++j) {
+      const std::uint32_t bits[4] = {c[j].x, c[j].y, c[j].z, c[j].w};
+      // Bits g, g + 4, ... of each word as eight four-bit values.
+      std::uint32_t ones[4][4];
 #pragma unroll
-      for (int r = 0; r < kScreenRowsPerWave; ++r) {
-        const std::uint32_t w2[2] = {q[r].x, q[r].y};
+      for (int g = 0; g < 4; ++g)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const std::uint32_t lo = w2[h] & 0x0F0F0F0Fu;
-          const std::uint32_t hi = (w2[h] >> 4) & 0x0F0F0F0Fu;
+        for (int w = 0; w < 4; ++w)
+          ones[g][w] = (bits[w] >> g) & 0x11111111u;
 #pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            qw[r][8 * h + 2 * j] = static_cast<float>((lo >> (8 * j)) & 0xFFu);
-            qw[r][8 * h + 2 * j + 1] =
-                static_cast<float>((hi >> (8 * j)) & 0xFFu);
-          }
-        }
-      }
+      for (int t = 0; t < kT; ++t) {
+        // Constant for the launch: scalar loads.
+        const auto* half =
+            (const __attribute__((address_space(4))) std::uint32_t*)sc->query[t]
+                .halves[from + j];
 #pragma unroll
-      for (int tt = 0; tt < kT; ++tt) {
-        const float hs = sc->hsum[tt][off / 16];
-        float s[kScreenRowsPerWave];
+        for (int w = 0; w < 4; ++w)
+          CountBits(bits[w], half[w], low[t]);
 #pragma unroll
-        for (int r = 0; r < kScreenRowsPerWave; ++r)
-          s[r] = -8.0f * hs;
+        for (int g = 0; g < 4; ++g)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float4 v = sx[tt][i][lane];
-#pragma unroll
-          for (int r = 0; r < kScreenRowsPerWave; ++r) {
-            s[r] = fmaf(qw[r][4 * i + 0], v.x, s[r]);
-            s[r] = fmaf(qw[r][4 * i + 1], v.y, s[r]);
-            s[r] = fmaf(qw[r][4 * i + 2], v.z, s[r]);
-            s[r] = fmaf(qw[r][4 * i + 3], v.w, s[r]);
-          }
-        }
-#pragma unroll
-        for (int r = 0; r < kScreenRowsPerWave; ++r)
-          acc[r][tt] = fmaf(ds[r], s[r], acc[r][tt]);
-      }
-      __syncthreads();
-    } else {
-#pragma unroll
-      for (int tt = 0; tt < kT; ++tt) {
-        const float4* xp = reinterpret_cast<const float4*>(
-            x + static_cast<std::size_t>(tt) * ldx + off);
-        float xv[16];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float4 v = xp[i];
-          xv[4 * i] = v.x;
-          xv[4 * i + 1] = v.y;
-          xv[4 * i + 2] = v.z;
-          xv[4 * i + 3] = v.w;
-        }
-        const float hs = sc->hsum[tt][off / 16];
-#pragma unroll
-        for (int r = 0; r < kScreenRowsPerWave; ++r) {
-          const std::uint32_t w2[2] = {q[r].x, q[r].y};
-          float s = -8.0f * hs;
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            const std::uint32_t lo = w2[h] & 0x0F0F0F0Fu;
-            const std::uint32_t hi = (w2[h] >> 4) & 0x0F0F0F0Fu;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-              s = fmaf(static_cast<float>((lo >> (8 * j)) & 0xFFu),
-                       xv[8 * h + 2 * j], s);
-              s = fmaf(static_cast<float>((hi >> (8 * j)) & 0xFFu),
-                       xv[8 * h + 2 * j + 1], s);
-            }
-          }
-          acc[r][tt] = fmaf(ds[r], s, acc[r][tt]);
-        }
+          for (int w = 0; w < 4; ++w)
+            DotNibbles(ones[g][w], half[4 * (1 + g) + w], high[t]);
       }
     }
   }
 #pragma unroll
-  for (int tt = 0; tt < kT; ++tt) {
-    float v = -INFINITY;
-    int vi = -1;
+  for (int t = 0; t < kT; ++t) {
+    const int s = 2 * (2 * high[t] + low[t]) - sc->query[t].prefix_sum;
+    const float dot = sc->query[t].delta * static_cast<float>(s);
+    y[static_cast<std::size_t>(t) * ldy + row] =
+        f * (dot + sc->query[t].add[0]);
+    float v = f * dot;
+    int vi = lane;
 #pragma unroll
-    for (int r = 0; r < kScreenRowsPerWave; ++r) {
-      const float a = WaveSum(acc[r][tt]);
-      const int row = row0 + r;
-      if (row < n && tt < rows) {
-        if (lane == 0)
-          y[static_cast<std::size_t>(tt) * ldy + row] = a;
-        if (a > v || vi < 0) {
-          v = a;
-          vi = row;
-        }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(v, o, kWave);
+      const int oi = __shfl_xor(vi, o, kWave);
+      if (ov > v || (ov == v && oi < vi)) {
+        v = ov;
+        vi = oi;
       }
     }
-    if (lane == 0) {
-      bv[wave][tt] = v;
-      bi[wave][tt] = vi;
-    }
+    if (lane == 0)
+      top[wave][t] = make_float2(v, __int_as_float(row + vi));
   }
   __syncthreads();
-  if (threadIdx.x < rows && threadIdx.x < kT) {
-    const int tt = threadIdx.x;
-    float v = -INFINITY;
-    int vi = -1;
-    for (int w = 0; w < kScreenWaves; ++w)
-      if (bi[w][tt] >= 0 && (vi < 0 || bv[w][tt] > v)) {
-        v = bv[w][tt];
-        vi = bi[w][tt];
-      }
-    best[static_cast<std::size_t>(tt) * gridDim.x + blockIdx.x] =
-        make_int2(__float_as_int(v), vi);
+  if (threadIdx.x < kT) {
+    const int t = threadIdx.x;
+    float2 v = top[0][t];
+    for (int w = 1; w < kThreads / kWave; ++w)
+      if (top[w][t].x > v.x)
+        v = top[w][t];
+    best[static_cast<std::size_t>(t) * gridDim.x + blockIdx.x] =
+        make_int2(__float_as_int(v.x), __float_as_int(v.y));
   }
 }
 
@@ -409,69 +583,228 @@ __global__ __launch_bounds__(256) void ScreenPeakKernel(
     atomicMax(&sc->lmax[t], Key(exact));
 }
 
-/// Rows whose upper bound reaches their token's largest lower bound become
-/// candidates; every other logit is -inf.
+/// Rows whose first upper bound reaches their input's threshold go to the
+/// input's list (list[t]); every other logit is -inf. The threshold is an exact logit: the
+/// input's maximum is at least that, and a row whose upper bound stays below
+/// it cannot win. The inputs' blocks of the same rows run next to each other.
 __global__ __launch_bounds__(256) void ScreenSelectKernel(
-    const float* __restrict__ c, int n, float* __restrict__ y, int ldy,
-    Scratch* __restrict__ sc, std::int32_t* __restrict__ list, float margin) {
-  // The threshold is an exact logit of the row: the row's maximum is at
-  // least that, and a row whose upper bound stays below it cannot win.
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int t = blockIdx.y;
-  if (i >= n)
-    return;
+    int n, float* __restrict__ y, int ldy, Scratch* __restrict__ sc,
+    std::int32_t* __restrict__ list, float margin) {
+  const int lane = threadIdx.x % kWave;
+  const int i = blockIdx.y * blockDim.x + threadIdx.x;
+  const int t = blockIdx.x;
   float* p = y + static_cast<std::size_t>(t) * ldy + i;
-  const float a = *p;
-  const float hi = a + c[i] * sc->nx[t] + kBoundMargin * (1.0f + fabsf(a));
-  if (hi >= Unkey(sc->lmax[t]) + margin)
-    list[atomicAdd(&sc->count, 1)] = t * n + i;
-  else
+  const bool keep = i < n && *p >= Unkey(sc->lmax[t]) + margin;
+  if (i < n && !keep)
     *p = -INFINITY;
+  // One reservation a wave.
+  const std::uint32_t mask = __ballot(keep);
+  if (mask == 0)
+    return;
+  int at = 0;
+  if (lane == 0)
+    at = atomicAdd(&sc->left[t], __popc(mask));
+  at = __builtin_amdgcn_readfirstlane(WaveSum(at));
+  if (keep)
+    list[static_cast<std::size_t>(t) * n + at +
+         __popc(mask & ((1u << lane) - 1u))] = i;
 }
 
-/// The candidates' logits in GemvQ8's arithmetic (one wave per candidate:
-/// lane l takes the 16-value halves l, l + 32, ... of the row, the same
-/// fused sums, and WaveSum).
+/// The rows the first sketch leaves (a lane a row, as ScreenKernel): their
+/// other sign bits, the one-bit bound in y, and the rows that
+/// still reach the threshold on the list of all inputs, else -inf.
+__global__ __launch_bounds__(kThreads) void ScreenRestKernel(
+    int n, const std::uint32_t* __restrict__ rest,
+    const float* __restrict__ prefix_scales, const float2* __restrict__ scales,
+    float* __restrict__ y, int ldy, Scratch* __restrict__ sc,
+    const std::int32_t* __restrict__ left, std::int32_t* __restrict__ list,
+    float margin) {
+  constexpr int kRest = kSteps - kPrefixSteps;
+  const int lane = threadIdx.x % kWave;
+  const int t = blockIdx.x;
+  const int m = sc->left[t];
+  const float threshold = Unkey(sc->lmax[t]) + margin;
+  const Query& q = sc->query[t];
+  left += static_cast<std::size_t>(t) * n;
+  y += static_cast<std::size_t>(t) * ldy;
+  for (int j = blockIdx.y * kThreads + threadIdx.x; j - lane < m;
+       j += gridDim.y * kThreads) {
+    const bool valid = j < m;
+    const int row = left[valid ? j : j - lane];
+    const uint4* at = reinterpret_cast<const uint4*>(
+        rest + static_cast<std::size_t>(row) * kRestWords);
+    uint4 c[kRest];
+#pragma unroll
+    for (int i = 0; i < kRest; ++i)
+      c[i] = at[i];
+    int low = 0, high = 0;
+#pragma unroll
+    for (int i = 0; i < kRest; ++i) {
+      const std::uint32_t bits[4] = {c[i].x, c[i].y, c[i].z, c[i].w};
+      const auto* half =
+          (const __attribute__((address_space(4))) std::uint32_t*)
+              q.halves[kPrefixSteps + i];
+#pragma unroll
+      for (int w = 0; w < 4; ++w)
+        CountBits(bits[w], half[w], low);
+#pragma unroll
+      for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int w = 0; w < 4; ++w)
+          DotNibbles((bits[w] >> g) & 0x11111111u, half[4 * (1 + g) + w],
+                     high);
+    }
+    const int s = 2 * (2 * high + low) - (q.sum - q.prefix_sum);
+    const float f0 = prefix_scales[row];
+    const float first = f0 > 0.0f ? y[row] / f0 - q.add[0] : 0.0f;
+    const float bound =
+        scales[row].x * (first + q.delta * static_cast<float>(s) + q.add[1]);
+    const bool keep = valid && bound >= threshold;
+    if (valid)
+      y[row] = keep ? bound : -INFINITY;
+    const std::uint32_t mask = __ballot(keep);
+    if (mask == 0)
+      continue;
+    int to = 0;
+    if (lane == 0)
+      to = atomicAdd(&sc->count, __popc(mask));
+    to = __builtin_amdgcn_readfirstlane(WaveSum(to));
+    if (keep)
+      list[to + __popc(mask & ((1u << lane) - 1u))] = t * n + row;
+  }
+}
+
+/// A wave a listed row: its two-bit bound (the one-bit sum, taken back from
+/// y, and the second bits), and when that reaches the threshold as well the
+/// logit in GemvQ8's arithmetic (ExactLogit), else -inf.
 __global__ __launch_bounds__(256) void ScreenExactKernel(
     const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n,
-    int k, int ldq, const float* __restrict__ x, int ldx, float* __restrict__ y,
-    int ldy, const Scratch* __restrict__ sc,
-    const std::int32_t* __restrict__ list) {
+    int k, int ldq, const std::uint32_t* __restrict__ rest,
+    const float2* __restrict__ scales, const float* __restrict__ x, int ldx,
+    float* __restrict__ y, int ldy, const Scratch* __restrict__ sc,
+    const std::int32_t* __restrict__ list, float margin) {
+  constexpr int kLaneWords = kWords / kWave;
   const int lane = threadIdx.x % kWave;
   const int waves = gridDim.x * (blockDim.x / kWave);
   const int m = sc->count;
+  int held = -1;
+  std::uint32_t planes[kLaneWords][kPlanes];
   for (int j = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave; j < m;
        j += waves) {
     const int code = list[j];
     const int t = code / n, row = code % n;
-    const float v = ExactLogit(qs, d, k, ldq, row,
-                               x + static_cast<std::size_t>(t) * ldx, lane);
+    const Query& q = sc->query[t];
+    if (t != held) {
+#pragma unroll
+      for (int i = 0; i < kLaneWords; ++i) {
+        const int w = lane + kWave * i;
+#pragma unroll
+        for (int b = 0; b < kPlanes; ++b)
+          planes[i][b] = q.planes[w / 4][b][w % 4];
+      }
+      held = t;
+    }
+    int s = 0;
+    const std::uint32_t* bits =
+        rest + static_cast<std::size_t>(row) * kRestWords + kSignWords;
+#pragma unroll
+    for (int i = 0; i < kLaneWords; ++i) {
+      const std::uint32_t c = bits[lane + kWave * i];
+#pragma unroll
+      for (int b = 0; b < kPlanes; ++b)
+        s += PlaneWeight(b) * __builtin_popcount(c & planes[i][b]);
+    }
+    s = 2 * WaveSum(s) - q.sum;
+    float* out = y + static_cast<std::size_t>(t) * ldy + row;
+    const float2 f = scales[row];
+    const float one = f.x > 0.0f ? *out / f.x - q.add[1] : 0.0f;
+    const float bound =
+        f.y * (2.0f * one + q.delta * static_cast<float>(s) + q.add[2]);
+    float v = -INFINITY;
+    if (__builtin_amdgcn_readfirstlane(
+            bound >= Unkey(sc->lmax[t]) + margin ? 1 : 0) != 0)
+      v = ExactLogit(qs, d, k, ldq, row, x + static_cast<std::size_t>(t) * ldx,
+                     lane);
     if (lane == 0)
-      y[static_cast<std::size_t>(t) * ldy + row] = v;
+      *out = v;
   }
 }
 
-int Blocks(int n, int per) { return (n + per - 1) / per; }
+int Blocks(int n, int per) {
+  return (n + per - 1) / per;
+}
 
 }  // namespace
 
 std::size_t ScreenBytes(int n, int k) {
-  return static_cast<std::size_t>(n) * (k / 2) +
-         static_cast<std::size_t>(n) * (k / 32) * sizeof(__half) +
-         static_cast<std::size_t>(n) * sizeof(float);
+  return static_cast<std::size_t>(n) *
+             (k / 4 + sizeof(float) + sizeof(float2)) +
+         2 * static_cast<std::size_t>(k) * sizeof(float);
 }
 
-void BuildScreen(hipStream_t s, const Q8Matrix& src, std::uint8_t* qs,
-                 __half* d, float* c) {
-  if (src.k % 1024 != 0 || src.k > 4096)
-    throw std::invalid_argument("nemochonk: screen needs k % 1024 == 0");
-  BuildScreenKernel<<<Blocks(src.n, 256 / kWave), 256, 0, s>>>(
-      src.qs, src.d, src.n, src.k, src.ldq, qs, d, c);
+ScreenMatrix BuildScreen(hipStream_t s, const Q8Matrix& src,
+                         const float* columns, const float* mean,
+                         void* memory) {
+  if (src.k != kCols || src.n % kScreenBlockRows != 0)
+    throw std::invalid_argument("nemochonk: screen needs k 3072");
+  const auto n = static_cast<std::size_t>(src.n);
+  auto* prefix = static_cast<std::uint32_t*>(memory);
+  auto* rest = prefix + n * kPrefixWords;
+  auto* scales = reinterpret_cast<float2*>(rest + n * kRestWords);
+  auto* prefix_scales = reinterpret_cast<float*>(scales + n);
+  auto* factors = prefix_scales + n;
+  auto* direction = factors + kCols;
+  // A unit vector: the inputs' scaling is the exact inverse of the rows'.
+  std::vector<float> unit(mean, mean + kCols);
+  double square = 0.0;
+  for (const float v : unit)
+    square += static_cast<double>(v) * v;
+  for (float& v : unit)
+    v = square > 0.0 ? static_cast<float>(v / std::sqrt(square)) : 0.0f;
+  void* peaks = nullptr;
+  float2 slack[3] = {};
+  if (hipMalloc(&peaks, sizeof(slack)) != hipSuccess ||
+      hipMemsetAsync(peaks, 0, sizeof(slack), s) != hipSuccess ||
+      hipMemcpyAsync(factors, columns, kCols * sizeof(float),
+                     hipMemcpyHostToDevice, s) != hipSuccess ||
+      hipMemcpyAsync(direction, unit.data(), kCols * sizeof(float),
+                     hipMemcpyHostToDevice, s) != hipSuccess)
+    throw std::runtime_error("nemochonk: head screen");
+  ScreenBuildKernel<<<src.n, kThreads, 0, s>>>(
+      src.qs, src.d, src.ldq, factors, direction, prefix, rest, prefix_scales, scales,
+      static_cast<std::uint32_t*>(peaks));
+  bool ok = hipGetLastError() == hipSuccess &&
+            hipMemcpyAsync(slack, peaks, sizeof(slack), hipMemcpyDeviceToHost,
+                           s) == hipSuccess &&
+            hipStreamSynchronize(s) == hipSuccess;
+  (void)hipFree(peaks);
+  // The inputs take the inverse factors.
+  std::vector<float> inverse(kCols);
+  for (int i = 0; i < kCols; ++i)
+    inverse[i] = 1.0f / columns[i];
+  ok = ok &&
+       hipMemcpyAsync(factors, inverse.data(), kCols * sizeof(float),
+                      hipMemcpyHostToDevice, s) == hipSuccess &&
+       hipStreamSynchronize(s) == hipSuccess;
+  if (!ok)
+    throw std::runtime_error("nemochonk: head screen");
+  if (!std::isfinite(slack[0].x))
+    return {};
+  return {reinterpret_cast<const uint4*>(prefix),
+          rest,
+          prefix_scales,
+          scales,
+          factors,
+          direction,
+          {slack[0], slack[1], slack[2]},
+          src.n,
+          src.k};
 }
 
 std::size_t ScreenScratchBytes(int n, int rows) {
   const std::size_t blocks = (n + kScreenBlockRows - 1) / kScreenBlockRows;
-  return sizeof(Scratch) + static_cast<std::size_t>(n) * rows * sizeof(int) +
+  return sizeof(Scratch) +
+         2 * static_cast<std::size_t>(n) * rows * sizeof(std::int32_t) +
          blocks * rows * sizeof(int2);
 }
 
@@ -480,60 +813,34 @@ void ScreenHead(hipStream_t s, const Q8Matrix& w, const ScreenMatrix& screen,
                 void* scratch, float margin) {
   if (rows < 1 || rows > kScreenTokens || screen.n != w.n || screen.k != w.k)
     throw std::invalid_argument("nemochonk: screened head shape");
+  const std::size_t entries = static_cast<std::size_t>(w.n) * kScreenTokens;
   auto* sc = static_cast<Scratch*>(scratch);
-  auto* list = reinterpret_cast<std::int32_t*>(sc + 1);
-  auto* best = reinterpret_cast<int2*>(list + static_cast<std::size_t>(w.n) *
-                                                  kScreenTokens);
+  auto* left = reinterpret_cast<std::int32_t*>(sc + 1);
+  auto* list = left + entries;
+  auto* best = reinterpret_cast<int2*>(list + entries);
   const int blocks = Blocks(w.n, kScreenBlockRows);
-  ScreenNormKernel<<<rows, 256, 0, s>>>(x, ldx, w.k, sc);
-  switch (rows) {
-    case 1:
-      // One row: the unrolled stripe loop for the model's k (1.92 -> 1.83 ms
-      // at 262,144 rows; with more rows the LDS path is faster as it is).
-      if (w.k == 3072)
-        ScreenKernel<1, 3072><<<blocks, 256, 0, s>>>(
-            screen.qs, screen.d, w.n, w.k, x, ldx, logits, ldy, rows, sc, best);
-      else
-        ScreenKernel<1><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k,
-                                               x, ldx, logits, ldy, rows, sc,
-                                               best);
-      break;
-    case 2:
-      ScreenKernel<2><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    case 3:
-      ScreenKernel<3><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    case 4:
-      ScreenKernel<4><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    case 5:
-      ScreenKernel<5><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    case 6:
-      ScreenKernel<6><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    case 7:
-      ScreenKernel<7><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-    default:
-      ScreenKernel<8><<<blocks, 256, 0, s>>>(screen.qs, screen.d, w.n, w.k, x,
-                                             ldx, logits, ldy, rows, sc, best);
-      break;
-  }
+  ScreenPrepareKernel<<<rows, kThreads, 0, s>>>(
+      x, ldx, screen.columns, screen.mean, screen.slack[0], screen.slack[1],
+      screen.slack[2], sc);
+  const auto screen_rows = [&]<int kT>() {
+    ScreenKernel<kT><<<blocks, kThreads, 0, s>>>(
+        screen.prefix, screen.prefix_scales, logits, ldy, sc, best);
+  };
+  [&]<int... kI>(std::integer_sequence<int, kI...>) {
+    ((rows == kI + 1 ? screen_rows.template operator()<kI + 1>() : void()),
+     ...);
+  }(std::make_integer_sequence<int, kScreenTokens>());
   const int shards = Blocks(blocks, kShardBlocks);
   ScreenPeakKernel<<<dim3(Blocks(shards, 256 / kWave), rows), 256, 0, s>>>(
       w.qs, w.d, w.k, w.ldq, x, ldx, best, blocks, sc);
-  ScreenSelectKernel<<<dim3(Blocks(w.n, 256), rows), 256, 0, s>>>(
-      screen.c, w.n, logits, ldy, sc, list, margin);
-  ScreenExactKernel<<<kExactBlocks, 256, 0, s>>>(w.qs, w.d, w.n, w.k, w.ldq, x,
-                                                 ldx, logits, ldy, sc, list);
+  ScreenSelectKernel<<<dim3(rows, Blocks(w.n, 256)), 256, 0, s>>>(
+      w.n, logits, ldy, sc, left, margin);
+  ScreenRestKernel<<<dim3(rows, kRestBlocks), kThreads, 0, s>>>(
+      w.n, screen.rest, screen.prefix_scales, screen.scales, logits, ldy, sc,
+      left, list, margin);
+  ScreenExactKernel<<<kExactBlocks, 256, 0, s>>>(
+      w.qs, w.d, w.n, w.k, w.ldq, screen.rest, screen.scales, x, ldx, logits,
+      ldy, sc, list, margin);
 }
 
 }  // namespace gufo::models::nemochonk::hipk

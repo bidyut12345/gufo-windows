@@ -766,7 +766,8 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
     }
     indices.push_back(prepared_index);
     const auto& stats = requests[index].verifier.stats_;
-    if (stats.total_draft_tokens > 0 && stats.AcceptanceRate() < 0.5F)
+    if (!step.proposal.single_pass && stats.total_draft_tokens > 0 &&
+        stats.AcceptanceRate() < 0.5F)
       step.chunk_limit = 2;
   }
   // Proposals and all their RNG draws are already fixed. Verification can stop
@@ -787,7 +788,7 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
           {requests[index].verifier.target_executor_,
            tokens.first(std::min(tokens.size(), step.chunk_limit)),
            step.position + static_cast<std::uint32_t>(step.verified_rows),
-           step.capture_hidden, step.capture_logits});
+           step.capture_hidden, step.capture_logits, requests[index].failure});
     }
     auto verification = items.front().executor->ForwardVerificationBatch(items);
     if (verification.chunks.size() != items.size())
@@ -798,6 +799,8 @@ std::vector<SpeculativeVerifier::StepResult> SpeculativeVerifier::VerifyBatch(
       const auto prepared_index = indices[chunk];
       auto& step = prepared[prepared_index];
       const auto index = prepared_indices[prepared_index];
+      if (requests[index].failure && *requests[index].failure)
+        continue;
       step.physical_width =
           std::max(step.physical_width, verification.physical_width);
       auto finished = requests[index].verifier.ProcessVerificationChunk(

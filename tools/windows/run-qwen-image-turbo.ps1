@@ -15,6 +15,8 @@ param(
   [string]$SeedVr2Dir = "",
   [string]$UpscaleCacheDir = "",
   [string]$DefaultUpscaler = "quality",
+  [switch]$NoTeaCache,
+  [Nullable[double]]$TeaCacheThreshold = $null,
   [switch]$NoWebUi,
   [switch]$NoBrowser
 )
@@ -110,6 +112,11 @@ $gufoArgs = @(
   "--model", $modelDir,
   "--served-model-name", $ModelName
 )
+if ($NoTeaCache) {
+  $gufoArgs += @("--teacache=false")
+} elseif ($null -ne $TeaCacheThreshold) {
+  $gufoArgs += @("--teacache-threshold", ([string]$TeaCacheThreshold))
+}
 $loraDir = Join-Path $ModelLocation "loras"
 if (Test-Path $loraDir) {
   $seenLoras = @{}

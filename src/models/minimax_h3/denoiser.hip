@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/comfy_quant.hip.hpp"
 #include "src/models/minimax_h3/corrector.hpp"
 #include "src/models/minimax_h3/denoiser.hpp"
@@ -1127,6 +1128,205 @@ bool TryLoadSiblingTimeEmbedder(const ModelInventory& inventory,
   return false;
 }
 
+std::vector<float> BuildSinusoidalTimestepFeatures(
+    std::span<const float> times) {
+  std::vector<float> features(times.size() * kTimeInputWidth);
+  for (std::size_t row = 0; row < times.size(); ++row) {
+    for (std::size_t index = 0; index < kTimeInputWidth / 2U; ++index) {
+      const float frequency =
+          std::exp(-std::log(10000.0F) * static_cast<float>(index) /
+                   static_cast<float>(kTimeInputWidth / 2U));
+      const float angle = times[row] * frequency;
+      features[row * kTimeInputWidth + index] = std::cos(angle);
+      features[row * kTimeInputWidth + kTimeInputWidth / 2U + index] =
+          std::sin(angle);
+    }
+  }
+  return features;
+}
+
+bool SolveLinearSystemF64(std::size_t n, std::vector<double>& a,
+                          std::vector<double>& b, std::size_t rhs_cols) {
+  for (std::size_t col = 0; col < n; ++col) {
+    std::size_t pivot = col;
+    double best = std::abs(a[col * n + col]);
+    for (std::size_t r = col + 1U; r < n; ++r) {
+      const double candidate = std::abs(a[r * n + col]);
+      if (candidate > best) {
+        best = candidate;
+        pivot = r;
+      }
+    }
+    if (!(best > 1.0e-12)) {
+      return false;
+    }
+    if (pivot != col) {
+      for (std::size_t k = col; k < n; ++k) {
+        std::swap(a[col * n + k], a[pivot * n + k]);
+      }
+      for (std::size_t j = 0; j < rhs_cols; ++j) {
+        std::swap(b[col * rhs_cols + j], b[pivot * rhs_cols + j]);
+      }
+    }
+    const double inv_diag = 1.0 / a[col * n + col];
+    for (std::size_t k = col; k < n; ++k) {
+      a[col * n + k] *= inv_diag;
+    }
+    for (std::size_t j = 0; j < rhs_cols; ++j) {
+      b[col * rhs_cols + j] *= inv_diag;
+    }
+    for (std::size_t r = 0; r < n; ++r) {
+      if (r == col) {
+        continue;
+      }
+      const double factor = a[r * n + col];
+      if (factor == 0.0) {
+        continue;
+      }
+      for (std::size_t k = col; k < n; ++k) {
+        a[r * n + k] -= factor * a[col * n + k];
+      }
+      for (std::size_t j = 0; j < rhs_cols; ++j) {
+        b[r * rhs_cols + j] -= factor * b[col * rhs_cols + j];
+      }
+    }
+  }
+  return true;
+}
+
+bool HipCopyAsync(void* destination, const void* source, std::size_t bytes,
+                  hipMemcpyKind kind, hipStream_t stream,
+                  std::string_view context, std::string* error) {
+  const hipError_t status =
+      hipMemcpyAsync(destination, source, bytes, kind, stream);
+  if (status != hipSuccess) {
+    SetError(error, HipError(context, status));
+    return false;
+  }
+  return true;
+}
+
+bool RunTimeEmbedderMlpHost(std::span<const float> times,
+                            const DeviceBuffer& in_w, const DeviceBuffer& in_b,
+                            const DeviceBuffer& out_w,
+                            const DeviceBuffer& out_b, hipStream_t stream,
+                            std::vector<float>* out_host, std::string* error) {
+  const std::size_t rows = times.size();
+  const std::vector<float> features = BuildSinusoidalTimestepFeatures(times);
+  DeviceBuffer d_in;
+  DeviceBuffer d_hidden;
+  DeviceBuffer d_act;
+  DeviceBuffer d_proj;
+  if (!d_in.Allocate(features.size() * sizeof(float), error) ||
+      !d_hidden.Allocate(rows * kTimeHiddenWidth * sizeof(float), error) ||
+      !d_act.Allocate(d_hidden.bytes(), error) ||
+      !d_proj.Allocate(rows * kTimeOutputWidth * sizeof(float), error) ||
+      !HipCopyAsync(d_in.data(), features.data(), d_in.bytes(),
+                    hipMemcpyHostToDevice, stream, "copy H3 timestep features",
+                    error)) {
+    return false;
+  }
+  dit_ops::LaunchF32Projection(d_in.As<float>(), in_w.As<float>(),
+                               in_b.As<float>(), d_hidden.As<float>(), rows,
+                               kTimeInputWidth, kTimeHiddenWidth, stream);
+  dit_ops::LaunchSiluF32(d_hidden.As<float>(), d_act.As<float>(),
+                         rows * kTimeHiddenWidth, stream);
+  dit_ops::LaunchF32Projection(d_act.As<float>(), out_w.As<float>(),
+                               out_b.As<float>(), d_proj.As<float>(), rows,
+                               kTimeHiddenWidth, kTimeOutputWidth, stream);
+  if (!CheckLaunch("H3 timestep embedder MLP", error)) {
+    return false;
+  }
+  out_host->resize(rows * kTimeOutputWidth);
+  if (!HipCopyAsync(out_host->data(), d_proj.data(), d_proj.bytes(),
+                    hipMemcpyDeviceToHost, stream,
+                    "read H3 timestep embedder MLP", error)) {
+    return false;
+  }
+  const hipError_t status = hipStreamSynchronize(stream);
+  if (status != hipSuccess) {
+    SetError(error, HipError("synchronize H3 timestep embedder MLP", status));
+    return false;
+  }
+  return true;
+}
+
+bool ApplyFloat32Loras(const TensorDescriptor& desc, DeviceBuffer* buffer,
+                       const DitLoras* loras, hipStream_t stream,
+                       std::string* error);
+
+bool ApplyTimeEmbedderLoras(std::string_view prefix, DeviceBuffer* in_w,
+                            DeviceBuffer* out_w, const DitLoras* loras,
+                            hipStream_t stream, std::string* error) {
+  if (loras == nullptr) {
+    return true;
+  }
+  TensorDescriptor in_desc;
+  in_desc.name = std::string(prefix) + ".proj_in.weight";
+  in_desc.dtype = DType::kFloat32;
+  in_desc.shape = {kTimeHiddenWidth, kTimeInputWidth};
+  TensorDescriptor out_desc;
+  out_desc.name = std::string(prefix) + ".proj_out.weight";
+  out_desc.dtype = DType::kFloat32;
+  out_desc.shape = {kTimeOutputWidth, kTimeHiddenWidth};
+  return ApplyFloat32Loras(in_desc, in_w, loras, stream, error) &&
+         ApplyFloat32Loras(out_desc, out_w, loras, stream, error);
+}
+
+bool ComputeTwoTimeActivatedHost(
+    std::span<const float> row_t, std::span<const float> row_r, float gate,
+    const DeviceBuffer& orig_in_w, const DeviceBuffer& orig_in_b,
+    const DeviceBuffer& orig_out_w, const DeviceBuffer& orig_out_b,
+    const DitLoras* loras, hipStream_t stream, std::vector<float>* out_act,
+    std::string* error) {
+  if (row_t.size() != row_r.size() || row_t.empty()) {
+    SetError(error, "invalid HyperFlow two-time row arrays");
+    return false;
+  }
+  DeviceBuffer base_in_w;
+  DeviceBuffer base_out_w;
+  DeviceBuffer end_in_w;
+  DeviceBuffer end_out_w;
+  if (!base_in_w.Allocate(orig_in_w.bytes(), error) ||
+      !base_out_w.Allocate(orig_out_w.bytes(), error) ||
+      !end_in_w.Allocate(orig_in_w.bytes(), error) ||
+      !end_out_w.Allocate(orig_out_w.bytes(), error) ||
+      !HipCopyAsync(base_in_w.data(), orig_in_w.data(), orig_in_w.bytes(),
+                    hipMemcpyDeviceToDevice, stream,
+                    "clone base time_embedder in", error) ||
+      !HipCopyAsync(base_out_w.data(), orig_out_w.data(), orig_out_w.bytes(),
+                    hipMemcpyDeviceToDevice, stream,
+                    "clone base time_embedder out", error) ||
+      !HipCopyAsync(end_in_w.data(), orig_in_w.data(), orig_in_w.bytes(),
+                    hipMemcpyDeviceToDevice, stream,
+                    "clone endpoint time_embedder in", error) ||
+      !HipCopyAsync(end_out_w.data(), orig_out_w.data(), orig_out_w.bytes(),
+                    hipMemcpyDeviceToDevice, stream,
+                    "clone endpoint time_embedder out", error)) {
+    return false;
+  }
+  if (!ApplyTimeEmbedderLoras("time_embedder", &base_in_w, &base_out_w, loras,
+                              stream, error) ||
+      !ApplyTimeEmbedderLoras("endpoint_time_embedder", &end_in_w, &end_out_w,
+                              loras, stream, error)) {
+    return false;
+  }
+  std::vector<float> t_emb;
+  std::vector<float> r_emb;
+  if (!RunTimeEmbedderMlpHost(row_t, base_in_w, orig_in_b, base_out_w,
+                              orig_out_b, stream, &t_emb, error) ||
+      !RunTimeEmbedderMlpHost(row_r, end_in_w, orig_in_b, end_out_w, orig_out_b,
+                              stream, &r_emb, error)) {
+    return false;
+  }
+  out_act->resize(t_emb.size());
+  for (std::size_t i = 0; i < t_emb.size(); ++i) {
+    const float blended = t_emb[i] + gate * (r_emb[i] - t_emb[i]);
+    (*out_act)[i] = blended / (1.0F + std::exp(-blended));
+  }
+  return true;
+}
+
 struct RefinerWeights {
   DeviceBuffer norm1;
   DeviceBuffer norm2;
@@ -1235,12 +1435,16 @@ bool ApplyFloat32Loras(const TensorDescriptor& desc, DeviceBuffer* buffer,
           const auto down =
               LoraFloats(p.down, 0, static_cast<std::size_t>(p.rank) * cols);
           for (std::size_t r = 0; r < rows; ++r) {
-            for (std::size_t c = 0; c < cols; ++c) {
-              float acc = 0.0F;
-              for (int k = 0; k < p.rank; ++k) {
-                acc += up[r * p.rank + k] * down[k * cols + c];
+            float* dst_row = delta.data() + r * cols;
+            for (int k = 0; k < p.rank; ++k) {
+              const float u =
+                  p.scale * up[r * static_cast<std::size_t>(p.rank) +
+                               static_cast<std::size_t>(k)];
+              const float* down_row =
+                  down.data() + static_cast<std::size_t>(k) * cols;
+              for (std::size_t c = 0; c < cols; ++c) {
+                dst_row[c] += u * down_row[c];
               }
-              delta[r * cols + c] = p.scale * acc;
             }
           }
         }
@@ -1274,12 +1478,16 @@ bool ApplyFloat32Loras(const TensorDescriptor& desc, DeviceBuffer* buffer,
           LoraFloats(p.down, 0, static_cast<std::size_t>(p.rank) * cols);
       const float s = p.scale * term.strength;
       for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t c = 0; c < cols; ++c) {
-          float acc = 0.0F;
-          for (int k = 0; k < p.rank; ++k) {
-            acc += up[r * p.rank + k] * down[k * cols + c];
+        float* dst_row = host.data() + r * cols;
+        for (int k = 0; k < p.rank; ++k) {
+          const float u =
+              s * up[r * static_cast<std::size_t>(p.rank) +
+                     static_cast<std::size_t>(k)];
+          const float* down_row =
+              down.data() + static_cast<std::size_t>(k) * cols;
+          for (std::size_t c = 0; c < cols; ++c) {
+            dst_row[c] += u * down_row[c];
           }
-          host[r * cols + c] += s * acc;
         }
       }
     }
@@ -1366,8 +1574,14 @@ struct DenoiserSession::Impl {
   DeviceBuffer audio_sample;
   DeviceBuffer condition_sample;
   DeviceBuffer audio_condition_sample;
+  DeviceBuffer projected_video_condition;
+  DeviceBuffer projected_audio_condition;
+  std::size_t projected_video_condition_rows{0};
+  std::size_t projected_audio_condition_rows{0};
   DeviceBuffer driven_audio_clean;
   DeviceBuffer driven_audio_noise;
+  DeviceBuffer driven_video_clean;
+  DeviceBuffer driven_video_noise;
   DeviceBuffer projection_scratch_f32;
   DeviceBuffer hidden_device;
   DeviceBuffer block_row_map;
@@ -1409,11 +1623,29 @@ struct DenoiserSession::Impl {
   std::size_t max_rows_capacity{0};
   std::size_t max_condition_rows_capacity{0};
   std::size_t max_audio_condition_rows_capacity{0};
+  std::size_t max_video_elements_capacity{0};
+  std::size_t max_audio_elements_capacity{0};
   DitAttentionHints attention_hints;
   DitAttentionHints uncond_attention_hints;
   std::shared_ptr<const DitLoras> loras;
   std::unique_ptr<S3CorrectorSession> s3_corrector;
 
+  [[nodiscard]] std::size_t VideoElements() const noexcept {
+    return kH3VideoLatentChannels *
+           static_cast<std::size_t>(geometry.temporal.video_latent_frames) *
+           static_cast<std::size_t>(geometry.latent_height) *
+           static_cast<std::size_t>(geometry.latent_width);
+  }
+  [[nodiscard]] std::size_t VideoBytes() const noexcept {
+    return VideoElements() * sizeof(float);
+  }
+  [[nodiscard]] std::size_t AudioElements() const noexcept {
+    return kH3AudioLatentChannels * kH3AudioTracks *
+           static_cast<std::size_t>(geometry.temporal.audio_latent_frames);
+  }
+  [[nodiscard]] std::size_t AudioBytes() const noexcept {
+    return AudioElements() * sizeof(float);
+  }
   [[nodiscard]] std::size_t MaxLayoutRows() const noexcept {
     const std::size_t base_rows =
         cfg_scale > 1.0F ? std::max(layout.rows(), uncond_layout.rows())
@@ -1464,13 +1696,19 @@ struct DenoiserSession::Impl {
 
   bool RefineText(std::span<const std::uint16_t> conditioning, std::size_t rows,
                   std::vector<std::uint16_t>* out_refined_text,
-                  const CancellationToken* cancellation, std::string* error) {
+                  const CancellationToken* cancellation, std::string* error,
+                  bool has_references = false) {
     const auto begin = Clock::now();
     const std::size_t hidden_elements = rows * kDitHiddenSize;
     const std::size_t attention_elements = rows * kDitAttentionWidth;
     const std::size_t qkv_elements = attention_elements * 3U;
     const std::size_t fc1_elements = rows * kDitFeedForwardSize * 2U;
     const std::size_t activated_elements = rows * kDitFeedForwardSize;
+    // The kernel for prompts without references scores a row in shared memory.
+    // It keeps their output, but is slow for long prompts and ends at 16,384
+    // rows.
+    constexpr std::size_t kSharedAttentionRows = 4'096;
+    const bool native_attention = has_references || rows > kSharedAttentionRows;
 
     const TensorDescriptor* condition_weight =
         RequireTensor(*inventory, "condition_proj.weight", DType::kBFloat16,
@@ -1494,6 +1732,7 @@ struct DenoiserSession::Impl {
     DeviceBuffer key;
     DeviceBuffer value;
     DeviceBuffer heads;
+    DeviceBuffer attention_scratch;
     DeviceBuffer branch;
     DeviceBuffer fc1;
     DeviceBuffer activated;
@@ -1513,6 +1752,10 @@ struct DenoiserSession::Impl {
         !key.Allocate(bf16(attention_elements), error) ||
         !value.Allocate(bf16(attention_elements), error) ||
         !heads.Allocate(bf16(attention_elements), error) ||
+        (native_attention &&
+         !attention_scratch.Allocate(bf16(dit_ops::RefinerAttentionScratch(
+                                         static_cast<std::uint32_t>(rows))),
+                                     error)) ||
         !branch.Allocate(bf16(hidden_elements), error) ||
         !fc1.Allocate(bf16(fc1_elements), error) ||
         !activated.Allocate(bf16(activated_elements), error) ||
@@ -1528,7 +1771,8 @@ struct DenoiserSession::Impl {
     base_telemetry.cumulative_allocation_bytes +=
         source.bytes() + hidden.bytes() + norm.bytes() + qkv.bytes() +
         query.bytes() + key.bytes() + value.bytes() + heads.bytes() +
-        branch.bytes() + fc1.bytes() + activated.bytes();
+        attention_scratch.bytes() + branch.bytes() + fc1.bytes() +
+        activated.bytes();
 
     dit_ops::LaunchFillBf16Pattern(hidden.As<std::uint16_t>(), hidden_elements,
                                    0x170001U, stream);
@@ -1587,13 +1831,21 @@ struct DenoiserSession::Impl {
           key.As<std::uint16_t>(), value.As<std::uint16_t>(),
           static_cast<std::uint32_t>(rows), kDitAttentionHeads,
           kDitHeadDimension, 0, kDitNormEpsilon, stream);
-      dit_ops::LaunchFullAttention(
-          query.As<std::uint16_t>(), key.As<std::uint16_t>(),
-          value.As<std::uint16_t>(), heads.As<std::uint16_t>(),
-          static_cast<std::uint32_t>(rows), kDitAttentionHeads,
-          kDitHeadDimension,
-          1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), stream,
-          row_parallel_attention);
+      if (native_attention) {
+        dit_ops::LaunchRefinerWmmaAttention(
+            query.As<std::uint16_t>(), key.As<std::uint16_t>(),
+            value.As<std::uint16_t>(), heads.As<std::uint16_t>(),
+            attention_scratch.As<std::uint16_t>(),
+            static_cast<std::uint32_t>(rows), stream);
+      } else {
+        dit_ops::LaunchFullAttention(
+            query.As<std::uint16_t>(), key.As<std::uint16_t>(),
+            value.As<std::uint16_t>(), heads.As<std::uint16_t>(),
+            static_cast<std::uint32_t>(rows), kDitAttentionHeads,
+            kDitHeadDimension,
+            1.0F / std::sqrt(static_cast<float>(kDitHeadDimension)), stream,
+            row_parallel_attention);
+      }
       if (!CheckLaunch("H3 text refiner attention", error)) {
         return false;
       }
@@ -1718,21 +1970,29 @@ struct DenoiserSession::Impl {
   bool BuildTimeEmbedding(DeviceBuffer* output,
                           const CancellationToken* cancellation,
                           std::string* error) {
+    const bool has_hyperflow = loras != nullptr &&
+                               loras->hyperflow.has_value() &&
+                               time_rows.row_t.size() == time_rows.time_rows &&
+                               time_rows.row_r.size() == time_rows.time_rows;
     std::vector<float> times(time_rows.time_rows, 0.0F);
-    for (int step = 0; step < schedule.evaluations(); ++step) {
-      const std::size_t index = static_cast<std::size_t>(step);
-      times[time_rows.video_rows[index]] = 1.0F - schedule.video[index];
-      times[time_rows.audio_rows[index]] = 1.0F - schedule.audio[index];
-    }
-    for (std::size_t index = 0; index < time_rows.condition_rows.size();
-         ++index) {
-      times[time_rows.condition_rows[index]] =
-          std::max(1.0F - schedule.video[index], kH3KeyframeConditionTimestep);
-    }
-    for (std::size_t index = 0; index < time_rows.audio_condition_rows.size();
-         ++index) {
-      times[time_rows.audio_condition_rows[index]] =
-          std::max(1.0F - schedule.audio[index], kH3AudioConditionTimestep);
+    if (has_hyperflow) {
+      times = time_rows.row_t;
+    } else {
+      for (int step = 0; step < schedule.evaluations(); ++step) {
+        const std::size_t index = static_cast<std::size_t>(step);
+        times[time_rows.video_rows[index]] = 1.0F - schedule.video[index];
+        times[time_rows.audio_rows[index]] = 1.0F - schedule.audio[index];
+      }
+      for (std::size_t index = 0; index < time_rows.condition_rows.size();
+           ++index) {
+        times[time_rows.condition_rows[index]] =
+            std::max(1.0F - schedule.video[index], kH3KeyframeConditionTimestep);
+      }
+      for (std::size_t index = 0; index < time_rows.audio_condition_rows.size();
+           ++index) {
+        times[time_rows.audio_condition_rows[index]] =
+            std::max(1.0F - schedule.audio[index], kH3AudioConditionTimestep);
+      }
     }
     if (const TensorDescriptor* table_desc =
             inventory->FindTensor("adaln_t_table")) {
@@ -1753,17 +2013,118 @@ struct DenoiserSession::Impl {
                           table.size() * sizeof(float), error)) {
         return false;
       }
-      std::vector<float> embedded(time_rows.time_rows * dim);
-      for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
-        const float t = std::clamp(times[row], 0.0F, 1.0F);
+      const auto interp_table = [&](float raw_t, std::size_t d) -> float {
+        const float t = std::clamp(raw_t, 0.0F, 1.0F);
         const float pos = t * static_cast<float>(grid - 1U);
         const std::size_t i0 =
             std::min(static_cast<std::size_t>(std::floor(pos)), grid - 2U);
         const float frac = pos - static_cast<float>(i0);
-        for (std::size_t d = 0; d < dim; ++d) {
-          const float a = table[i0 * dim + d];
-          const float b = table[(i0 + 1U) * dim + d];
-          embedded[row * dim + d] = a + frac * (b - a);
+        const float a = table[i0 * dim + d];
+        const float b = table[(i0 + 1U) * dim + d];
+        return a + frac * (b - a);
+      };
+      std::vector<float> embedded(time_rows.time_rows * dim);
+      std::vector<float> hyperflow_activated;
+      bool projected_hyperflow = false;
+      if (has_hyperflow) {
+        const float gate = loras->hyperflow->gate;
+        DeviceBuffer in_w, in_b, out_w, out_b;
+        std::string sibling_error;
+        if (TryLoadSiblingTimeEmbedder(*inventory, stream, &in_w, &in_b, &out_w,
+                                       &out_b, &sibling_error)) {
+          // Recover the pruned AdaLN PCA basis (B_lin, mu) from the unpatched
+          // sibling time_embedder over the table's [0, 1] grid, then project
+          // the exact TwoTimeEmbedder output into that basis.
+          std::vector<float> grid_ts(grid);
+          for (std::size_t k = 0; k < grid; ++k) {
+            grid_ts[k] =
+                static_cast<float>(k) / static_cast<float>(grid - 1U);
+          }
+          std::vector<float> e0_grid;
+          if (!RunTimeEmbedderMlpHost(grid_ts, in_w, in_b, out_w, out_b, stream,
+                                      &e0_grid, error) ||
+              !ComputeTwoTimeActivatedHost(time_rows.row_t, time_rows.row_r,
+                                           gate, in_w, in_b, out_w, out_b,
+                                           loras.get(), stream,
+                                           &hyperflow_activated, error)) {
+            return false;
+          }
+          for (float& v : e0_grid) {
+            v = v / (1.0F + std::exp(-v));
+          }
+          const std::size_t p = dim + 1U;
+          std::vector<double> gram(p * p, 0.0);
+          std::vector<double> rhs(p * kTimeOutputWidth, 0.0);
+          for (std::size_t k = 0; k < grid; ++k) {
+            const float* t_row = table.data() + k * dim;
+            const float* e_row = e0_grid.data() + k * kTimeOutputWidth;
+            for (std::size_t i = 0; i < p; ++i) {
+              const double ti = i < dim ? static_cast<double>(t_row[i]) : 1.0;
+              for (std::size_t j = 0; j < p; ++j) {
+                const double tj =
+                    j < dim ? static_cast<double>(t_row[j]) : 1.0;
+                gram[i * p + j] += ti * tj;
+              }
+              double* r_dst = rhs.data() + i * kTimeOutputWidth;
+              for (std::size_t c = 0; c < kTimeOutputWidth; ++c) {
+                r_dst[c] += ti * static_cast<double>(e_row[c]);
+              }
+            }
+          }
+          if (SolveLinearSystemF64(p, gram, rhs, kTimeOutputWidth)) {
+            // rhs[0..dim-1] = B_lin [dim, 2688], rhs[dim] = mu [2688].
+            const double* b_lin = rhs.data();
+            const double* mu = rhs.data() + dim * kTimeOutputWidth;
+            std::vector<double> bb(dim * dim, 0.0);
+            for (std::size_t i = 0; i < dim; ++i) {
+              for (std::size_t j = 0; j < dim; ++j) {
+                double acc = 0.0;
+                for (std::size_t c = 0; c < kTimeOutputWidth; ++c) {
+                  acc += b_lin[i * kTimeOutputWidth + c] *
+                         b_lin[j * kTimeOutputWidth + c];
+                }
+                bb[i * dim + j] = acc;
+              }
+            }
+            const std::size_t nrows = time_rows.time_rows;
+            std::vector<double> proj_rhs(dim * nrows, 0.0);
+            for (std::size_t row = 0; row < nrows; ++row) {
+              const float* e_row =
+                  hyperflow_activated.data() + row * kTimeOutputWidth;
+              for (std::size_t i = 0; i < dim; ++i) {
+                double acc = 0.0;
+                for (std::size_t c = 0; c < kTimeOutputWidth; ++c) {
+                  acc += b_lin[i * kTimeOutputWidth + c] *
+                         (static_cast<double>(e_row[c]) - mu[c]);
+                }
+                proj_rhs[i * nrows + row] = acc;
+              }
+            }
+            if (SolveLinearSystemF64(dim, bb, proj_rhs, nrows)) {
+              for (std::size_t row = 0; row < nrows; ++row) {
+                for (std::size_t d = 0; d < dim; ++d) {
+                  embedded[row * dim + d] =
+                      static_cast<float>(proj_rhs[d * nrows + row]);
+                }
+              }
+              projected_hyperflow = true;
+            }
+          }
+        }
+        if (!projected_hyperflow) {
+          for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
+            for (std::size_t d = 0; d < dim; ++d) {
+              const float ct = interp_table(time_rows.row_t[row], d);
+              const float cr = interp_table(time_rows.row_r[row], d);
+              embedded[row * dim + d] = ct + gate * (cr - ct);
+            }
+          }
+        }
+      } else {
+        for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
+          for (std::size_t d = 0; d < dim; ++d) {
+            embedded[row * dim + d] = interp_table(times[row], d);
+          }
         }
       }
       if (!output->Allocate(embedded.size() * sizeof(float), error) ||
@@ -1780,62 +2141,75 @@ struct DenoiserSession::Impl {
         return false;
       }
       if (HasDenseAdalnLora(loras.get())) {
-        DeviceBuffer in_w, in_b, out_w, out_b;
-        std::string sibling_error;
-        if (TryLoadSiblingTimeEmbedder(*inventory, stream, &in_w, &in_b, &out_w,
-                                       &out_b, &sibling_error)) {
-          std::vector<float> features(time_rows.time_rows * kTimeInputWidth);
-          for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
-            for (std::size_t index = 0; index < kTimeInputWidth / 2U; ++index) {
-              const float frequency =
-                  std::exp(-std::log(10000.0F) * static_cast<float>(index) /
-                           static_cast<float>(kTimeInputWidth / 2U));
-              const float angle = times[row] * frequency;
-              features[row * kTimeInputWidth + index] = std::cos(angle);
-              features[row * kTimeInputWidth + kTimeInputWidth / 2U + index] =
-                  std::sin(angle);
-            }
-          }
-          DeviceBuffer d_in, d_hidden, d_act, d_proj;
-          if (!d_in.Allocate(features.size() * sizeof(float), error) ||
-              !d_hidden.Allocate(
-                  time_rows.time_rows * kTimeHiddenWidth * sizeof(float),
-                  error) ||
-              !d_act.Allocate(d_hidden.bytes(), error) ||
-              !d_proj.Allocate(
-                  time_rows.time_rows * kTimeOutputWidth * sizeof(float),
-                  error) ||
-              !dense_adaln_time_embedding.Allocate(
-                  time_rows.time_rows * kTimeOutputWidth * sizeof(float),
-                  error) ||
-              !CopyAsync(d_in.data(), features.data(), d_in.bytes(),
+        if (!hyperflow_activated.empty()) {
+          if (!dense_adaln_time_embedding.Allocate(
+                  hyperflow_activated.size() * sizeof(float), error) ||
+              !CopyAsync(dense_adaln_time_embedding.data(),
+                         hyperflow_activated.data(),
+                         dense_adaln_time_embedding.bytes(),
                          hipMemcpyHostToDevice,
-                         "copy H3 dense AdaLN timestep features", error)) {
-            return false;
-          }
-          dit_ops::LaunchF32Projection(d_in.As<float>(), in_w.As<float>(),
-                                       in_b.As<float>(), d_hidden.As<float>(),
-                                       time_rows.time_rows, kTimeInputWidth,
-                                       kTimeHiddenWidth, stream);
-          dit_ops::LaunchSiluF32(d_hidden.As<float>(), d_act.As<float>(),
-                                 time_rows.time_rows * kTimeHiddenWidth,
-                                 stream);
-          dit_ops::LaunchF32Projection(d_act.As<float>(), out_w.As<float>(),
-                                       out_b.As<float>(), d_proj.As<float>(),
-                                       time_rows.time_rows, kTimeHiddenWidth,
-                                       kTimeOutputWidth, stream);
-          dit_ops::LaunchSiluF32(
-              d_proj.As<float>(), dense_adaln_time_embedding.As<float>(),
-              time_rows.time_rows * kTimeOutputWidth, stream);
-          if (!CheckLaunch("H3 dense AdaLN timestep embedding", error)) {
+                         "copy H3 HyperFlow dense AdaLN embedding", error)) {
             return false;
           }
           const hipError_t dense_sync = hipStreamSynchronize(stream);
           if (dense_sync != hipSuccess) {
             SetError(error,
-                     HipError("synchronize H3 dense AdaLN time embedding",
+                     HipError("synchronize H3 HyperFlow dense AdaLN embedding",
                               dense_sync));
             return false;
+          }
+        } else {
+          DeviceBuffer in_w, in_b, out_w, out_b;
+          std::string sibling_error;
+          if (TryLoadSiblingTimeEmbedder(*inventory, stream, &in_w, &in_b,
+                                         &out_w, &out_b, &sibling_error)) {
+            if (!ApplyTimeEmbedderLoras("time_embedder", &in_w, &out_w,
+                                        loras.get(), stream, error)) {
+              return false;
+            }
+            const std::vector<float> features =
+                BuildSinusoidalTimestepFeatures(times);
+            DeviceBuffer d_in, d_hidden, d_act, d_proj;
+            if (!d_in.Allocate(features.size() * sizeof(float), error) ||
+                !d_hidden.Allocate(
+                    time_rows.time_rows * kTimeHiddenWidth * sizeof(float),
+                    error) ||
+                !d_act.Allocate(d_hidden.bytes(), error) ||
+                !d_proj.Allocate(
+                    time_rows.time_rows * kTimeOutputWidth * sizeof(float),
+                    error) ||
+                !dense_adaln_time_embedding.Allocate(
+                    time_rows.time_rows * kTimeOutputWidth * sizeof(float),
+                    error) ||
+                !CopyAsync(d_in.data(), features.data(), d_in.bytes(),
+                           hipMemcpyHostToDevice,
+                           "copy H3 dense AdaLN timestep features", error)) {
+              return false;
+            }
+            dit_ops::LaunchF32Projection(d_in.As<float>(), in_w.As<float>(),
+                                         in_b.As<float>(), d_hidden.As<float>(),
+                                         time_rows.time_rows, kTimeInputWidth,
+                                         kTimeHiddenWidth, stream);
+            dit_ops::LaunchSiluF32(d_hidden.As<float>(), d_act.As<float>(),
+                                   time_rows.time_rows * kTimeHiddenWidth,
+                                   stream);
+            dit_ops::LaunchF32Projection(d_act.As<float>(), out_w.As<float>(),
+                                         out_b.As<float>(), d_proj.As<float>(),
+                                         time_rows.time_rows, kTimeHiddenWidth,
+                                         kTimeOutputWidth, stream);
+            dit_ops::LaunchSiluF32(
+                d_proj.As<float>(), dense_adaln_time_embedding.As<float>(),
+                time_rows.time_rows * kTimeOutputWidth, stream);
+            if (!CheckLaunch("H3 dense AdaLN timestep embedding", error)) {
+              return false;
+            }
+            const hipError_t dense_sync = hipStreamSynchronize(stream);
+            if (dense_sync != hipSuccess) {
+              SetError(error,
+                       HipError("synchronize H3 dense AdaLN time embedding",
+                                dense_sync));
+              return false;
+            }
           }
         }
       }
@@ -1857,39 +2231,69 @@ struct DenoiserSession::Impl {
         output_weight == nullptr || output_bias == nullptr) {
       return false;
     }
-    std::vector<float> features(time_rows.time_rows * kTimeInputWidth);
-    for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
-      for (std::size_t index = 0; index < kTimeInputWidth / 2U; ++index) {
-        const float frequency =
-            std::exp(-std::log(10000.0F) * static_cast<float>(index) /
-                     static_cast<float>(kTimeInputWidth / 2U));
-        const float angle = times[row] * frequency;
-        features[row * kTimeInputWidth + index] = std::cos(angle);
-        features[row * kTimeInputWidth + kTimeInputWidth / 2U + index] =
-            std::sin(angle);
-      }
-    }
-    DeviceBuffer input;
-    DeviceBuffer hidden;
-    DeviceBuffer activated;
-    DeviceBuffer projected;
     DeviceBuffer input_weight_device;
     DeviceBuffer input_bias_device;
     DeviceBuffer output_weight_device;
     DeviceBuffer output_bias_device;
+    if (!output->Allocate(
+            time_rows.time_rows * kTimeOutputWidth * sizeof(std::uint16_t),
+            error) ||
+        !Load(*input_weight, &input_weight_device, cancellation, error) ||
+        !Load(*input_bias, &input_bias_device, cancellation, error) ||
+        !Load(*output_weight, &output_weight_device, cancellation, error) ||
+        !Load(*output_bias, &output_bias_device, cancellation, error)) {
+      return false;
+    }
+    if (has_hyperflow) {
+      std::vector<float> activated_host;
+      if (!ComputeTwoTimeActivatedHost(
+              time_rows.row_t, time_rows.row_r, loras->hyperflow->gate,
+              input_weight_device, input_bias_device, output_weight_device,
+              output_bias_device, loras.get(), stream, &activated_host,
+              error)) {
+        return false;
+      }
+      DeviceBuffer activated_f32;
+      if (!activated_f32.Allocate(activated_host.size() * sizeof(float),
+                                  error) ||
+          !CopyAsync(activated_f32.data(), activated_host.data(),
+                     activated_f32.bytes(), hipMemcpyHostToDevice,
+                     "copy H3 HyperFlow time embedding", error)) {
+        return false;
+      }
+      base_telemetry.cumulative_allocation_bytes +=
+          activated_f32.bytes() + output->bytes();
+      dit_ops::LaunchF32ToBf16(activated_f32.As<float>(),
+                               output->As<std::uint16_t>(),
+                               time_rows.time_rows * kTimeOutputWidth, stream);
+      if (!CheckLaunch("H3 HyperFlow timestep embedding", error)) {
+        return false;
+      }
+      const hipError_t status = hipStreamSynchronize(stream);
+      if (status != hipSuccess) {
+        SetError(error,
+                 HipError("synchronize H3 HyperFlow timestep embedding", status));
+        return false;
+      }
+      return true;
+    }
+    if (!ApplyFloat32Loras(*input_weight, &input_weight_device, loras.get(),
+                           stream, error) ||
+        !ApplyFloat32Loras(*output_weight, &output_weight_device, loras.get(),
+                           stream, error)) {
+      return false;
+    }
+    const std::vector<float> features = BuildSinusoidalTimestepFeatures(times);
+    DeviceBuffer input;
+    DeviceBuffer hidden;
+    DeviceBuffer activated;
+    DeviceBuffer projected;
     if (!input.Allocate(features.size() * sizeof(float), error) ||
         !hidden.Allocate(time_rows.time_rows * kTimeHiddenWidth * sizeof(float),
                          error) ||
         !activated.Allocate(hidden.bytes(), error) ||
         !projected.Allocate(
             time_rows.time_rows * kTimeOutputWidth * sizeof(float), error) ||
-        !output->Allocate(
-            time_rows.time_rows * kTimeOutputWidth * sizeof(std::uint16_t),
-            error) ||
-        !Load(*input_weight, &input_weight_device, cancellation, error) ||
-        !Load(*input_bias, &input_bias_device, cancellation, error) ||
-        !Load(*output_weight, &output_weight_device, cancellation, error) ||
-        !Load(*output_bias, &output_bias_device, cancellation, error) ||
         !CopyAsync(input.data(), features.data(),
                    features.size() * sizeof(float), hipMemcpyHostToDevice,
                    "copy H3 timestep features", error)) {
@@ -2520,15 +2924,13 @@ struct DenoiserSession::Impl {
 
   bool AllocateIo(std::string* error) {
     const std::size_t video_elements =
-        kH3VideoLatentChannels *
-        static_cast<std::size_t>(geometry.temporal.video_latent_frames) *
-        static_cast<std::size_t>(geometry.latent_height) *
-        static_cast<std::size_t>(geometry.latent_width);
+        std::max(VideoElements(), max_video_elements_capacity);
     const std::size_t audio_elements =
-        kH3AudioLatentChannels * kH3AudioTracks *
-        static_cast<std::size_t>(geometry.temporal.audio_latent_frames);
-    const std::size_t video_rows = layout.video_target_rows;
-    const std::size_t audio_rows = layout.audio_target_rows;
+        std::max(AudioElements(), max_audio_elements_capacity);
+    const std::size_t video_cap_rows =
+        std::max(layout.video_target_rows, video_elements / kH3VideoPatchWidth);
+    const std::size_t audio_cap_rows = std::max(
+        layout.audio_target_rows, audio_elements / kH3AudioLatentChannels);
     const std::size_t cond_cap_rows =
         std::max(layout.video_condition_rows, max_condition_rows_capacity);
     const std::size_t condition_elements = cond_cap_rows * kH3VideoPatchWidth;
@@ -2538,8 +2940,8 @@ struct DenoiserSession::Impl {
         audio_cond_cap_rows * kH3AudioLatentChannels;
     const std::size_t max_rows = MaxLayoutRows();
     const std::size_t hidden_elements = max_rows * kDitHiddenSize;
-    const std::size_t maximum_projection_rows =
-        std::max({video_rows, audio_rows, cond_cap_rows, audio_cond_cap_rows});
+    const std::size_t maximum_projection_rows = std::max(
+        {video_cap_rows, audio_cap_rows, cond_cap_rows, audio_cond_cap_rows});
     const auto bf16 = [](std::size_t elements) {
       return elements * sizeof(std::uint16_t);
     };
@@ -2557,11 +2959,15 @@ struct DenoiserSession::Impl {
     if (!video_sample.Allocate(video_elements * sizeof(float), error) ||
         !audio_sample.Allocate(audio_elements * sizeof(float), error) ||
         (condition_elements != 0 &&
-         !condition_sample.Allocate(condition_elements * sizeof(float),
-                                    error)) ||
+         (!condition_sample.Allocate(condition_elements * sizeof(float),
+                                     error) ||
+          !projected_video_condition.Allocate(
+              bf16(cond_cap_rows * kDitHiddenSize), error))) ||
         (audio_condition_elements != 0 &&
-         !audio_condition_sample.Allocate(
-             audio_condition_elements * sizeof(float), error)) ||
+         (!audio_condition_sample.Allocate(
+              audio_condition_elements * sizeof(float), error) ||
+          !projected_audio_condition.Allocate(
+              bf16(audio_cond_cap_rows * kDitHiddenSize), error))) ||
         !projection_scratch_f32.Allocate(
             maximum_projection_rows * kDitHiddenSize * sizeof(float), error) ||
         !hidden_device.Allocate(bf16(hidden_elements), error) ||
@@ -2582,15 +2988,17 @@ struct DenoiserSession::Impl {
           (cfg_scale > 1.0F && !alloc_teacache(&uncond_teacache))))) {
       return false;
     }
-    video_rows_host.resize(video_elements);
-    audio_rows_host.resize(audio_elements);
+    video_rows_host.resize(VideoElements());
+    audio_rows_host.resize(AudioElements());
     forward_history.reserve(static_cast<std::size_t>(schedule.evaluations()) +
                             16U);
-    const std::array<const DeviceBuffer*, 25> buffers = {
+    const std::array<const DeviceBuffer*, 27> buffers = {
         &video_sample,
         &audio_sample,
         &condition_sample,
         &audio_condition_sample,
+        &projected_video_condition,
+        &projected_audio_condition,
         &projection_scratch_f32,
         &hidden_device,
         &block_row_map,
@@ -2634,6 +3042,8 @@ struct DenoiserSession::Impl {
 
   bool UploadLatents(std::span<const float> video_latent,
                      std::span<const float> audio_latent, std::string* error) {
+    video_rows_host.resize(VideoElements());
+    audio_rows_host.resize(AudioElements());
     if (!PatchifyVideo(video_latent, kH3VideoLatentChannels,
                        geometry.temporal.video_latent_frames,
                        geometry.latent_height, geometry.latent_width,
@@ -2659,24 +3069,57 @@ struct DenoiserSession::Impl {
 
   // Anchor rows are frozen for the whole Euler trajectory (the reference
   // writes them once before the loop; updates touch generated rows only),
-  // so they upload once at session creation and never see another copy.
+  // so they upload and project once before the loop instead of every step.
   bool UploadConditionRows(std::string* error) {
+    projected_video_condition_rows = 0;
+    projected_audio_condition_rows = 0;
     if (condition_rows_host.empty() && audio_condition_rows_host.empty()) {
       return true;
     }
-    if (!condition_rows_host.empty() &&
-        !CopyAsync(condition_sample.data(), condition_rows_host.data(),
-                   condition_rows_host.size() * sizeof(float),
-                   hipMemcpyHostToDevice, "copy H3 keyframe anchor rows",
-                   error)) {
-      return false;
+    if (!condition_rows_host.empty()) {
+      const std::size_t rows = condition_rows_host.size() / kH3VideoPatchWidth;
+      if (!CopyAsync(condition_sample.data(), condition_rows_host.data(),
+                     condition_rows_host.size() * sizeof(float),
+                     hipMemcpyHostToDevice, "copy H3 keyframe anchor rows",
+                     error) ||
+          !projection_gemm.Run(
+              video_patch_weight.As<float>(), condition_sample.As<float>(),
+              projection_scratch_f32.As<float>(), rows, kDitHiddenSize,
+              kH3VideoPatchWidth, stream, error)) {
+        return false;
+      }
+      dit_ops::LaunchAddBiasF32ToBf16(
+          projection_scratch_f32.As<float>(), video_patch_bias.As<float>(),
+          projected_video_condition.As<std::uint16_t>(),
+          static_cast<std::uint32_t>(rows), kDitHiddenSize, stream);
+      if (!CheckLaunch("pre-project H3 video condition rows", error)) {
+        return false;
+      }
+      projected_video_condition_rows = rows;
     }
-    if (!audio_condition_rows_host.empty() &&
-        !CopyAsync(
-            audio_condition_sample.data(), audio_condition_rows_host.data(),
-            audio_condition_rows_host.size() * sizeof(float),
-            hipMemcpyHostToDevice, "copy H3 audio reference rows", error)) {
-      return false;
+    if (!audio_condition_rows_host.empty()) {
+      const std::size_t rows =
+          audio_condition_rows_host.size() / kH3AudioLatentChannels;
+      if (!CopyAsync(audio_condition_sample.data(),
+                     audio_condition_rows_host.data(),
+                     audio_condition_rows_host.size() * sizeof(float),
+                     hipMemcpyHostToDevice, "copy H3 audio reference rows",
+                     error) ||
+          !projection_gemm.Run(audio_patch_weight.As<float>(),
+                               audio_condition_sample.As<float>(),
+                               projection_scratch_f32.As<float>(), rows,
+                               kDitHiddenSize, kH3AudioLatentChannels, stream,
+                               error)) {
+        return false;
+      }
+      dit_ops::LaunchAddBiasF32ToBf16(
+          projection_scratch_f32.As<float>(), audio_patch_bias.As<float>(),
+          projected_audio_condition.As<std::uint16_t>(),
+          static_cast<std::uint32_t>(rows), kDitHiddenSize, stream);
+      if (!CheckLaunch("pre-project H3 audio condition rows", error)) {
+        return false;
+      }
+      projected_audio_condition_rows = rows;
     }
     const hipError_t status = hipStreamSynchronize(stream);
     if (status != hipSuccess) {
@@ -2757,37 +3200,57 @@ struct DenoiserSession::Impl {
         static_cast<std::uint32_t>(active_layout.audio_target_rows),
         kDitHiddenSize, stream);
     if (active_layout.video_condition_rows != 0) {
-      // Anchors share the generated-video projection (reference proj_in over
-      // the leading conditioned rows) but never receive velocity updates.
-      if (!projection_gemm.Run(
-              video_patch_weight.As<float>(), condition_sample.As<float>(),
-              projection_scratch_f32.As<float>(),
-              active_layout.video_condition_rows, kDitHiddenSize,
-              kH3VideoPatchWidth, stream, error)) {
-        return false;
+      if (projected_video_condition_rows >=
+          active_layout.video_condition_rows) {
+        if (!CopyAsync(hidden_device.As<std::uint16_t>() + condition_offset,
+                       projected_video_condition.data(),
+                       active_layout.video_condition_rows * kDitHiddenSize *
+                           sizeof(std::uint16_t),
+                       hipMemcpyDeviceToDevice,
+                       "copy pre-projected H3 video condition rows", error)) {
+          return false;
+        }
+      } else {
+        if (!projection_gemm.Run(
+                video_patch_weight.As<float>(), condition_sample.As<float>(),
+                projection_scratch_f32.As<float>(),
+                active_layout.video_condition_rows, kDitHiddenSize,
+                kH3VideoPatchWidth, stream, error)) {
+          return false;
+        }
+        dit_ops::LaunchAddBiasF32ToBf16(
+            projection_scratch_f32.As<float>(), video_patch_bias.As<float>(),
+            hidden_device.As<std::uint16_t>() + condition_offset,
+            static_cast<std::uint32_t>(active_layout.video_condition_rows),
+            kDitHiddenSize, stream);
       }
-      dit_ops::LaunchAddBiasF32ToBf16(
-          projection_scratch_f32.As<float>(), video_patch_bias.As<float>(),
-          hidden_device.As<std::uint16_t>() + condition_offset,
-          static_cast<std::uint32_t>(active_layout.video_condition_rows),
-          kDitHiddenSize, stream);
     }
     if (active_layout.audio_condition_rows != 0) {
-      // Reference audio rows share the generated-audio projection and stay
-      // frozen at t = 1.0 (never receive velocity updates).
-      if (!projection_gemm.Run(audio_patch_weight.As<float>(),
-                               audio_condition_sample.As<float>(),
-                               projection_scratch_f32.As<float>(),
-                               active_layout.audio_condition_rows,
-                               kDitHiddenSize, kH3AudioLatentChannels, stream,
-                               error)) {
-        return false;
+      if (projected_audio_condition_rows >=
+          active_layout.audio_condition_rows) {
+        if (!CopyAsync(hidden_device.As<std::uint16_t>() + audio_cond_offset,
+                       projected_audio_condition.data(),
+                       active_layout.audio_condition_rows * kDitHiddenSize *
+                           sizeof(std::uint16_t),
+                       hipMemcpyDeviceToDevice,
+                       "copy pre-projected H3 audio condition rows", error)) {
+          return false;
+        }
+      } else {
+        if (!projection_gemm.Run(audio_patch_weight.As<float>(),
+                                 audio_condition_sample.As<float>(),
+                                 projection_scratch_f32.As<float>(),
+                                 active_layout.audio_condition_rows,
+                                 kDitHiddenSize, kH3AudioLatentChannels, stream,
+                                 error)) {
+          return false;
+        }
+        dit_ops::LaunchAddBiasF32ToBf16(
+            projection_scratch_f32.As<float>(), audio_patch_bias.As<float>(),
+            hidden_device.As<std::uint16_t>() + audio_cond_offset,
+            static_cast<std::uint32_t>(active_layout.audio_condition_rows),
+            kDitHiddenSize, stream);
       }
-      dit_ops::LaunchAddBiasF32ToBf16(
-          projection_scratch_f32.As<float>(), audio_patch_bias.As<float>(),
-          hidden_device.As<std::uint16_t>() + audio_cond_offset,
-          static_cast<std::uint32_t>(active_layout.audio_condition_rows),
-          kDitHiddenSize, stream);
     }
     const std::size_t text_bytes =
         active_refined.size() * sizeof(std::uint16_t);
@@ -2814,12 +3277,18 @@ struct DenoiserSession::Impl {
     const float step_video_sigma =
         schedule.video[static_cast<std::size_t>(step)];
     DitAttentionHints step_attention_hints = active_attention_hints;
+    const int total_evals = schedule.evaluations();
+    const int early_dense_steps =
+        total_evals >= 16 ? 4 : (total_evals >= 12 ? 2 : 1);
+    const int late_dense_steps =
+        total_evals >= 16 ? std::max(4, total_evals / 5)
+                          : (total_evals >= 12 ? 2 : 1);
     if (use_uncond && step >= 2) {
       step_attention_hints.force_dense = false;
     } else if (!use_uncond && !step_attention_hints.force_dense &&
-               (step < 4 || step_video_sigma < 0.40F ||
-                step + std::max(4, schedule.evaluations() / 5) >=
-                    schedule.evaluations())) {
+               (step < early_dense_steps ||
+                (total_evals >= 16 && step_video_sigma < 0.40F) ||
+                step + late_dense_steps >= total_evals)) {
       // Force exact dense attention during early anatomy/face anchoring and
       // late detail synthesis so coarse 32-token pooling never blurs small
       // faces.
@@ -3014,19 +3483,18 @@ struct DenoiserSession::Impl {
       return false;
     }
     if (read_velocity) {
-      if (velocity == nullptr ||
-          velocity->video.size() !=
-              video_velocity_f32.bytes() / sizeof(float) ||
-          velocity->audio.size() !=
-              audio_velocity_f32.bytes() / sizeof(float)) {
+      const std::size_t v_elems = VideoElements();
+      const std::size_t a_elems = AudioElements();
+      if (velocity == nullptr || velocity->video.size() != v_elems ||
+          velocity->audio.size() != a_elems) {
         SetError(error, "MiniMax H3 velocity output shape differs");
         return false;
       }
       if (!CopyAsync(velocity->video.data(), video_velocity_f32.data(),
-                     video_velocity_f32.bytes(), hipMemcpyDeviceToHost,
+                     v_elems * sizeof(float), hipMemcpyDeviceToHost,
                      "read H3 video velocity", error) ||
           !CopyAsync(velocity->audio.data(), audio_velocity_f32.data(),
-                     audio_velocity_f32.bytes(), hipMemcpyDeviceToHost,
+                     a_elems * sizeof(float), hipMemcpyDeviceToHost,
                      "read H3 audio velocity", error)) {
         return false;
       }
@@ -3165,15 +3633,33 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
     SetError(error, "invalid MiniMax H3 denoiser creation arguments");
     return nullptr;
   }
+  const bool has_hyperflow =
+      options.loras != nullptr && options.loras->hyperflow.has_value();
+  const int effective_reuse_interval =
+      has_hyperflow ? 1 : options.reuse_interval;
   const double target_origin = conditioning.target_temporal_origin > 0.0
                                    ? conditioning.target_temporal_origin
                                    : static_cast<double>(options.text_rows);
   auto layout = BuildConditioningLayout(options.text_rows, options.geometry,
                                         conditioning, target_origin, error);
-  std::optional<SigmaSchedule> schedule =
-      options.custom_schedule.has_value()
-          ? options.custom_schedule
-          : BuildServingSchedule(options.evaluations, options.geometry, error);
+  std::optional<SigmaSchedule> schedule;
+  if (options.custom_schedule.has_value()) {
+    schedule = options.custom_schedule;
+  } else if (has_hyperflow) {
+    const auto& hf = *options.loras->hyperflow;
+    schedule = BuildHyperFlowSchedule(hf.sigmas, hf.video_shift, hf.audio_shift,
+                                      error);
+    if (schedule && schedule->evaluations() != options.evaluations) {
+      SetError(error,
+               "MiniMax H3 HyperFlow schedule requires " +
+                   std::to_string(schedule->evaluations()) +
+                   " evaluations, got " + std::to_string(options.evaluations));
+      return nullptr;
+    }
+  } else {
+    schedule =
+        BuildServingSchedule(options.evaluations, options.geometry, error);
+  }
   if (!layout || !schedule) {
     return nullptr;
   }
@@ -3190,14 +3676,19 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
       has_audio_blocks || options.max_audio_condition_rows_capacity > 0;
   const bool need_cond_schedule =
       conditioned || reserve_video_cond || reserve_audio_cond;
-  auto time_rows = need_cond_schedule ? BuildConditionedTimeRowSchedule(
-                                            *schedule, reserve_video_cond,
-                                            reserve_audio_cond, error)
-                                      : BuildTimeRowSchedule(*schedule, error);
+  auto time_rows =
+      has_hyperflow
+          ? BuildTwoTimeRowSchedule(*schedule, reserve_video_cond,
+                                    reserve_audio_cond, error)
+          : (need_cond_schedule
+                 ? BuildConditionedTimeRowSchedule(
+                       *schedule, reserve_video_cond, reserve_audio_cond, error)
+                 : BuildTimeRowSchedule(*schedule, error));
   if (!time_rows) {
     return nullptr;
   }
-  auto euler_plan = BuildEulerPlan(*schedule, options.reuse_interval, error);
+  auto euler_plan =
+      BuildEulerPlan(*schedule, effective_reuse_interval, error);
   if (!euler_plan) {
     return nullptr;
   }
@@ -3244,9 +3735,9 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   impl->time_rows = std::move(*time_rows);
   impl->euler_plan = std::move(*euler_plan);
   impl->active_blocks = options.active_blocks;
-  impl->reuse_interval = options.reuse_interval;
+  impl->reuse_interval = effective_reuse_interval;
   impl->row_parallel_attention = options.row_parallel_attention;
-  impl->disable_teacache = options.disable_teacache;
+  impl->disable_teacache = options.disable_teacache || has_hyperflow;
   impl->dense_attention = options.dense_attention;
   impl->cfg_scale = options.cfg_scale;
   impl->hf_detail_boost = options.hf_detail_boost;
@@ -3255,6 +3746,8 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   impl->max_condition_rows_capacity = options.max_condition_rows_capacity;
   impl->max_audio_condition_rows_capacity =
       options.max_audio_condition_rows_capacity;
+  impl->max_video_elements_capacity = options.max_video_elements_capacity;
+  impl->max_audio_elements_capacity = options.max_audio_elements_capacity;
   impl->attention_hints = BuildDitAttentionHints(
       impl->layout, conditioning.condition_blocks, options.dense_attention);
   if (use_cfg) {
@@ -3316,12 +3809,16 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
     SetError(error, HipError("create MiniMax H3 denoiser resources", status));
     return nullptr;
   }
+  const bool has_references =
+      !conditioning.condition_blocks.empty() ||
+      !conditioning.audio_condition_rows.empty();
   if (!impl->RefineText(conditioning.layer50, impl->layout.text_rows,
-                        &impl->refined_text_host, cancellation, error) ||
+                        &impl->refined_text_host, cancellation, error,
+                        has_references) ||
       (use_cfg && !impl->RefineText(conditioning.uncond_layer50,
                                     impl->uncond_layout.text_rows,
                                     &impl->uncond_refined_text_host,
-                                    cancellation, error)) ||
+                                    cancellation, error, has_references)) ||
       !impl->BuildBlocks(cancellation, error) ||
       !impl->LoadHeads(cancellation, error) || !impl->AllocateIo(error) ||
       !impl->UploadConditionRows(error)) {
@@ -3362,8 +3859,8 @@ bool DenoiserSession::Forward(int step, std::span<const float> video_latent,
     SetError(error, "invalid MiniMax H3 forward output");
     return false;
   }
-  velocity->video.resize(impl_->video_velocity_f32.bytes() / sizeof(float));
-  velocity->audio.resize(impl_->audio_velocity_f32.bytes() / sizeof(float));
+  velocity->video.resize(impl_->VideoElements());
+  velocity->audio.resize(impl_->AudioElements());
   if (!impl_->UploadLatents(video_latent, audio_latent, error) ||
       !impl_->ForwardDevice(step, cancellation, true, velocity, error)) {
     return false;
@@ -3414,14 +3911,20 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     const CancellationToken* cancellation, DenoiserProgress progress,
     void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
     void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
-    std::string* error, const DrivenAudioConfig* driven_audio) {
+    std::string* error, const DrivenAudioConfig* driven_audio,
+    const DrivenVideoConfig* driven_video) {
   const Faults faults_before = ReadFaults();
   if (impl_ == nullptr || start_step < 0 ||
       start_step > impl_->schedule.evaluations()) {
     SetError(error, "invalid MiniMax H3 denoiser start step");
     return false;
   }
+  const std::size_t active_video_elems = impl_->VideoElements();
+  const std::size_t active_video_bytes = active_video_elems * sizeof(float);
+  const std::size_t active_audio_elems = impl_->AudioElements();
+  const std::size_t active_audio_bytes = active_audio_elems * sizeof(float);
   const int total_audio_frames = impl_->geometry.temporal.audio_latent_frames;
+  const int total_video_frames = impl_->geometry.temporal.video_latent_frames;
   const bool has_driven_audio =
       driven_audio != nullptr && driven_audio->clamp_latent_frames > 0;
   const int clamp_audio_frames =
@@ -3435,6 +3938,23 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     if (clamp_audio_frames > total_audio_frames ||
         driven_audio->clean_rows.size() != expected_clean) {
       SetError(error, "invalid MiniMax H3 driven audio configuration");
+      return false;
+    }
+  }
+  const bool has_driven_video =
+      driven_video != nullptr && driven_video->clamp_latent_frames > 0;
+  const int clamp_video_frames =
+      has_driven_video ? driven_video->clamp_latent_frames : 0;
+  const std::size_t frame_video_elems =
+      static_cast<std::size_t>(impl_->geometry.latent_height / 2) *
+      static_cast<std::size_t>(impl_->geometry.latent_width / 2) *
+      kH3VideoPatchWidth;
+  const std::size_t clamp_video_elems =
+      static_cast<std::size_t>(clamp_video_frames) * frame_video_elems;
+  if (has_driven_video) {
+    if (clamp_video_frames >= total_video_frames ||
+        driven_video->clean_rows.size() != clamp_video_elems) {
+      SetError(error, "invalid MiniMax H3 driven video configuration");
       return false;
     }
   }
@@ -3488,6 +4008,28 @@ bool DenoiserSession::DenoiseWithCheckpoints(
       return false;
     }
   }
+  if (has_driven_video) {
+    const std::size_t clamp_bytes = clamp_video_elems * sizeof(float);
+    if ((impl_->driven_video_clean.bytes() < clamp_bytes &&
+         !impl_->driven_video_clean.Allocate(clamp_bytes, error)) ||
+        (impl_->driven_video_noise.bytes() < clamp_bytes &&
+         !impl_->driven_video_noise.Allocate(clamp_bytes, error)) ||
+        !impl_->CopyAsync(impl_->driven_video_clean.data(),
+                          driven_video->clean_rows.data(), clamp_bytes,
+                          hipMemcpyHostToDevice, "upload H3 driven video clean",
+                          error) ||
+        !impl_->CopyAsync(impl_->driven_video_noise.data(),
+                          impl_->video_rows_host.data(), clamp_bytes,
+                          hipMemcpyHostToDevice, "upload H3 driven video noise",
+                          error)) {
+      return false;
+    }
+    const hipError_t sync = hipStreamSynchronize(impl_->stream);
+    if (sync != hipSuccess) {
+      SetError(error, HipError("synchronize H3 driven video upload", sync));
+      return false;
+    }
+  }
   impl_->bypass_teacache_audio = full_driven_audio;
 
   impl_->cond_teacache.valid = false;
@@ -3503,38 +4045,30 @@ bool DenoiserSession::DenoiseWithCheckpoints(
   if (start_step > 0 && initial_state != nullptr) {
     have_velocity = initial_state->have_velocity;
     if (!initial_state->video_velocity.empty()) {
-      if (initial_state->video_velocity.size() * sizeof(float) !=
-              impl_->video_velocity_f32.bytes() ||
-          initial_state->audio_velocity.size() * sizeof(float) !=
-              impl_->audio_velocity_f32.bytes() ||
+      if (initial_state->video_velocity.size() != active_video_elems ||
+          initial_state->audio_velocity.size() != active_audio_elems ||
           !impl_->CopyAsync(impl_->video_velocity_f32.data(),
                             initial_state->video_velocity.data(),
-                            impl_->video_velocity_f32.bytes(),
-                            hipMemcpyHostToDevice, "restore H3 video velocity",
-                            error) ||
+                            active_video_bytes, hipMemcpyHostToDevice,
+                            "restore H3 video velocity", error) ||
           !impl_->CopyAsync(impl_->audio_velocity_f32.data(),
                             initial_state->audio_velocity.data(),
-                            impl_->audio_velocity_f32.bytes(),
-                            hipMemcpyHostToDevice, "restore H3 audio velocity",
-                            error)) {
+                            active_audio_bytes, hipMemcpyHostToDevice,
+                            "restore H3 audio velocity", error)) {
         return false;
       }
     }
     if (impl_->reuse_interval > 1 &&
         !initial_state->previous_video_velocity.empty()) {
-      if (initial_state->previous_video_velocity.size() * sizeof(float) !=
-              impl_->previous_video_velocity_f32.bytes() ||
-          initial_state->previous_audio_velocity.size() * sizeof(float) !=
-              impl_->previous_audio_velocity_f32.bytes() ||
+      if (initial_state->previous_video_velocity.size() != active_video_elems ||
+          initial_state->previous_audio_velocity.size() != active_audio_elems ||
           !impl_->CopyAsync(impl_->previous_video_velocity_f32.data(),
                             initial_state->previous_video_velocity.data(),
-                            impl_->previous_video_velocity_f32.bytes(),
-                            hipMemcpyHostToDevice,
+                            active_video_bytes, hipMemcpyHostToDevice,
                             "restore H3 previous video velocity", error) ||
           !impl_->CopyAsync(impl_->previous_audio_velocity_f32.data(),
                             initial_state->previous_audio_velocity.data(),
-                            impl_->previous_audio_velocity_f32.bytes(),
-                            hipMemcpyHostToDevice,
+                            active_audio_bytes, hipMemcpyHostToDevice,
                             "restore H3 previous audio velocity", error)) {
         return false;
       }
@@ -3557,14 +4091,12 @@ bool DenoiserSession::DenoiseWithCheckpoints(
           ((retain_previous_video &&
             !impl_->CopyAsync(impl_->previous_video_velocity_f32.data(),
                               impl_->video_velocity_f32.data(),
-                              impl_->video_velocity_f32.bytes(),
-                              hipMemcpyDeviceToDevice,
+                              active_video_bytes, hipMemcpyDeviceToDevice,
                               "retain H3 previous video velocity", error)) ||
            (retain_previous_audio &&
             !impl_->CopyAsync(impl_->previous_audio_velocity_f32.data(),
                               impl_->audio_velocity_f32.data(),
-                              impl_->audio_velocity_f32.bytes(),
-                              hipMemcpyDeviceToDevice,
+                              active_audio_bytes, hipMemcpyDeviceToDevice,
                               "retain H3 previous audio velocity", error)))) {
         return false;
       }
@@ -3583,6 +4115,14 @@ bool DenoiserSession::DenoiseWithCheckpoints(
           return false;
         }
       }
+      if (has_driven_video) {
+        if (!HipMixDrivenVideo(
+                impl_->video_sample.data(), impl_->driven_video_clean.data(),
+                impl_->driven_video_noise.data(), clamp_video_elems,
+                video_sigma, impl_->stream, error)) {
+          return false;
+        }
+      }
       const int total_evals = impl_->schedule.evaluations();
       const bool have_cfg = impl_->cfg_scale > 1.0F;
       const bool apply_video_cfg =
@@ -3591,8 +4131,7 @@ bool DenoiserSession::DenoiseWithCheckpoints(
            (step >= 1 && static_cast<float>(step) <=
                              0.45F * static_cast<float>(total_evals)));
       const bool apply_audio_cfg =
-          !full_driven_audio && have_cfg &&
-          impl_->audio_velocity_f32.bytes() > 0U &&
+          !full_driven_audio && have_cfg && active_audio_elems > 0U &&
           (total_evals < 10 || (audio_sigma >= 0.20F && audio_sigma <= 0.85F));
       const bool stride_uncond =
           total_evals >= 20 && step >= 4 && (step % 2) != 0;
@@ -3606,7 +4145,7 @@ bool DenoiserSession::DenoiseWithCheckpoints(
           return false;
         }
         have_uncond_video_velocity = true;
-        if (impl_->audio_velocity_f32.bytes() > 0U) {
+        if (active_audio_elems > 0U) {
           have_uncond_audio_velocity = true;
         }
       }
@@ -3620,20 +4159,19 @@ bool DenoiserSession::DenoiseWithCheckpoints(
         // skin-texture steps.
         const float video_cfg =
             std::min(2.2F, 1.0F + 0.30F * (impl_->cfg_scale - 1.0F));
-        if (!HipCfgCombineRescaled(
-                impl_->video_velocity_f32.data(),
-                impl_->uncond_video_velocity_f32.data(),
-                impl_->video_velocity_f32.bytes() / sizeof(float), video_cfg,
-                0.70F, impl_->projection_scratch_f32.data(), impl_->stream,
-                error)) {
+        if (!HipCfgCombineRescaled(impl_->video_velocity_f32.data(),
+                                   impl_->uncond_video_velocity_f32.data(),
+                                   active_video_elems, video_cfg, 0.70F,
+                                   impl_->projection_scratch_f32.data(),
+                                   impl_->stream, error)) {
           return false;
         }
       }
       if (apply_audio_cfg && have_uncond_audio_velocity) {
         if (!HipCfgCombine(impl_->audio_velocity_f32.data(),
                            impl_->uncond_audio_velocity_f32.data(),
-                           impl_->audio_velocity_f32.bytes() / sizeof(float),
-                           impl_->cfg_scale, impl_->stream, error)) {
+                           active_audio_elems, impl_->cfg_scale, impl_->stream,
+                           error)) {
           return false;
         }
       }
@@ -3649,17 +4187,17 @@ bool DenoiserSession::DenoiseWithCheckpoints(
       }
       if (!have_velocity &&
           ((retain_previous_video &&
-            !impl_->CopyAsync(
-                impl_->previous_video_velocity_f32.data(),
-                impl_->video_velocity_f32.data(),
-                impl_->video_velocity_f32.bytes(), hipMemcpyDeviceToDevice,
-                "initialize H3 previous video velocity", error)) ||
+            !impl_->CopyAsync(impl_->previous_video_velocity_f32.data(),
+                              impl_->video_velocity_f32.data(),
+                              active_video_bytes, hipMemcpyDeviceToDevice,
+                              "initialize H3 previous video velocity",
+                              error)) ||
            (retain_previous_audio &&
-            !impl_->CopyAsync(
-                impl_->previous_audio_velocity_f32.data(),
-                impl_->audio_velocity_f32.data(),
-                impl_->audio_velocity_f32.bytes(), hipMemcpyDeviceToDevice,
-                "initialize H3 previous audio velocity", error)))) {
+            !impl_->CopyAsync(impl_->previous_audio_velocity_f32.data(),
+                              impl_->audio_velocity_f32.data(),
+                              active_audio_bytes, hipMemcpyDeviceToDevice,
+                              "initialize H3 previous audio velocity",
+                              error)))) {
         return false;
       }
       have_velocity = true;
@@ -3668,12 +4206,11 @@ bool DenoiserSession::DenoiseWithCheckpoints(
       const int start_step_hf = static_cast<int>(
           std::floor(static_cast<double>(impl_->schedule.evaluations()) *
                      impl_->hf_detail_start_ratio));
-      if (step >= start_step_hf && impl_->projection_scratch_f32.bytes() >=
-                                       impl_->video_velocity_f32.bytes()) {
+      if (step >= start_step_hf &&
+          impl_->projection_scratch_f32.bytes() >= active_video_bytes) {
         if (!impl_->CopyAsync(impl_->projection_scratch_f32.data(),
                               impl_->video_velocity_f32.data(),
-                              impl_->video_velocity_f32.bytes(),
-                              hipMemcpyDeviceToDevice,
+                              active_video_bytes, hipMemcpyDeviceToDevice,
                               "copy H3 HF velocity scratch", error) ||
             !HipBoostHighFreqVelocity(
                 impl_->projection_scratch_f32.data(),
@@ -3693,21 +4230,19 @@ bool DenoiserSession::DenoiseWithCheckpoints(
                                      ? impl_->previous_audio_velocity_f32.data()
                                      : impl_->audio_velocity_f32.data();
     const auto sampler_begin = Clock::now();
-    if (!HipEulerUpdate(impl_->video_sample.data(),
-                        impl_->video_sample.bytes() / sizeof(float), 0,
+    if (!HipEulerUpdate(impl_->video_sample.data(), active_video_elems, 0,
                         impl_->video_velocity_f32.data(), previous_video,
-                        impl_->video_velocity_f32.bytes() / sizeof(float),
-                        plan.video_sigma_from_timestep, plan.video_ratio,
-                        plan.video_extrapolation, impl_->stream, error)) {
+                        active_video_elems, plan.video_sigma_from_timestep,
+                        plan.video_ratio, plan.video_extrapolation,
+                        impl_->stream, error)) {
       return false;
     }
     if (!full_driven_audio) {
-      if (!HipEulerUpdate(impl_->audio_sample.data(),
-                          impl_->audio_sample.bytes() / sizeof(float), 0,
+      if (!HipEulerUpdate(impl_->audio_sample.data(), active_audio_elems, 0,
                           impl_->audio_velocity_f32.data(), previous_audio,
-                          impl_->audio_velocity_f32.bytes() / sizeof(float),
-                          plan.audio_sigma_from_timestep, plan.audio_ratio,
-                          plan.audio_extrapolation, impl_->stream, error)) {
+                          active_audio_elems, plan.audio_sigma_from_timestep,
+                          plan.audio_ratio, plan.audio_extrapolation,
+                          impl_->stream, error)) {
         return false;
       }
     }
@@ -3716,6 +4251,13 @@ bool DenoiserSession::DenoiseWithCheckpoints(
               impl_->audio_sample.data(), impl_->driven_audio_clean.data(),
               nullptr, total_audio_frames, clamp_audio_frames,
               kH3AudioLatentChannels, 0.0F, impl_->stream, error)) {
+        return false;
+      }
+    }
+    if (has_driven_video && step + 1 == impl_->schedule.evaluations()) {
+      if (!HipMixDrivenVideo(impl_->video_sample.data(),
+                             impl_->driven_video_clean.data(), nullptr,
+                             clamp_video_elems, 0.0F, impl_->stream, error)) {
         return false;
       }
     }
@@ -3736,13 +4278,13 @@ bool DenoiserSession::DenoiseWithCheckpoints(
       cp_state.video_latent.resize(video_latent.size());
       cp_state.audio_latent.resize(audio_latent.size());
       if (!impl_->CopyAsync(impl_->video_rows_host.data(),
-                            impl_->video_sample.data(),
-                            impl_->video_sample.bytes(), hipMemcpyDeviceToHost,
-                            "checkpoint H3 video latent", error) ||
+                            impl_->video_sample.data(), active_video_bytes,
+                            hipMemcpyDeviceToHost, "checkpoint H3 video latent",
+                            error) ||
           !impl_->CopyAsync(impl_->audio_rows_host.data(),
-                            impl_->audio_sample.data(),
-                            impl_->audio_sample.bytes(), hipMemcpyDeviceToHost,
-                            "checkpoint H3 audio latent", error)) {
+                            impl_->audio_sample.data(), active_audio_bytes,
+                            hipMemcpyDeviceToHost, "checkpoint H3 audio latent",
+                            error)) {
         return false;
       }
       const bool save_velocity =
@@ -3751,38 +4293,30 @@ bool DenoiserSession::DenoiseWithCheckpoints(
            (step + 1 < impl_->schedule.evaluations() &&
             !impl_->euler_plan[static_cast<std::size_t>(step + 1)].evaluate));
       if (save_velocity) {
-        cp_state.video_velocity.resize(impl_->video_velocity_f32.bytes() /
-                                       sizeof(float));
-        cp_state.audio_velocity.resize(impl_->audio_velocity_f32.bytes() /
-                                       sizeof(float));
+        cp_state.video_velocity.resize(active_video_elems);
+        cp_state.audio_velocity.resize(active_audio_elems);
         if (!impl_->CopyAsync(cp_state.video_velocity.data(),
                               impl_->video_velocity_f32.data(),
-                              impl_->video_velocity_f32.bytes(),
-                              hipMemcpyDeviceToHost,
+                              active_video_bytes, hipMemcpyDeviceToHost,
                               "checkpoint H3 video velocity", error) ||
             !impl_->CopyAsync(cp_state.audio_velocity.data(),
                               impl_->audio_velocity_f32.data(),
-                              impl_->audio_velocity_f32.bytes(),
-                              hipMemcpyDeviceToHost,
+                              active_audio_bytes, hipMemcpyDeviceToHost,
                               "checkpoint H3 audio velocity", error)) {
           return false;
         }
         if (impl_->reuse_interval > 1 &&
             impl_->previous_video_velocity_f32.bytes() != 0U) {
-          cp_state.previous_video_velocity.resize(
-              impl_->previous_video_velocity_f32.bytes() / sizeof(float));
-          cp_state.previous_audio_velocity.resize(
-              impl_->previous_audio_velocity_f32.bytes() / sizeof(float));
+          cp_state.previous_video_velocity.resize(active_video_elems);
+          cp_state.previous_audio_velocity.resize(active_audio_elems);
           if (!impl_->CopyAsync(cp_state.previous_video_velocity.data(),
                                 impl_->previous_video_velocity_f32.data(),
-                                impl_->previous_video_velocity_f32.bytes(),
-                                hipMemcpyDeviceToHost,
+                                active_video_bytes, hipMemcpyDeviceToHost,
                                 "checkpoint H3 previous video velocity",
                                 error) ||
               !impl_->CopyAsync(cp_state.previous_audio_velocity.data(),
                                 impl_->previous_audio_velocity_f32.data(),
-                                impl_->previous_audio_velocity_f32.bytes(),
-                                hipMemcpyDeviceToHost,
+                                active_audio_bytes, hipMemcpyDeviceToHost,
                                 "checkpoint H3 previous audio velocity",
                                 error)) {
             return false;
@@ -3813,11 +4347,11 @@ bool DenoiserSession::DenoiseWithCheckpoints(
     }
   }
   if (!impl_->CopyAsync(impl_->video_rows_host.data(),
-                        impl_->video_sample.data(), impl_->video_sample.bytes(),
+                        impl_->video_sample.data(), active_video_bytes,
                         hipMemcpyDeviceToHost, "read H3 final video latent",
                         error) ||
       !impl_->CopyAsync(impl_->audio_rows_host.data(),
-                        impl_->audio_sample.data(), impl_->audio_sample.bytes(),
+                        impl_->audio_sample.data(), active_audio_bytes,
                         hipMemcpyDeviceToHost, "read H3 final audio latent",
                         error)) {
     return false;
@@ -3859,6 +4393,19 @@ bool DenoiserSession::UpdateConditioning(
     std::size_t text_rows, std::size_t condition_video_rows,
     const DenoiserConditioning& conditioning,
     const CancellationToken* cancellation, std::string* error) {
+  if (impl_ == nullptr) {
+    SetError(error, "invalid MiniMax H3 conditioning update arguments");
+    return false;
+  }
+  return UpdateGeometryAndConditioning(impl_->geometry, text_rows,
+                                       condition_video_rows, conditioning,
+                                       cancellation, error);
+}
+
+bool DenoiserSession::UpdateGeometryAndConditioning(
+    const GenerationGeometry& geometry, std::size_t text_rows,
+    std::size_t condition_video_rows, const DenoiserConditioning& conditioning,
+    const CancellationToken* cancellation, std::string* error) {
   const bool use_cfg = impl_ != nullptr && impl_->cfg_scale > 1.0F;
   const std::size_t uncond_text_rows =
       use_cfg ? (conditioning.uncond_layer50.size() / kH3TextConditionWidth)
@@ -3886,6 +4433,20 @@ bool DenoiserSession::UpdateConditioning(
     SetError(error, "invalid MiniMax H3 conditioning update arguments");
     return false;
   }
+  const std::size_t new_video_elems =
+      kH3VideoLatentChannels *
+      static_cast<std::size_t>(geometry.temporal.video_latent_frames) *
+      static_cast<std::size_t>(geometry.latent_height) *
+      static_cast<std::size_t>(geometry.latent_width);
+  const std::size_t new_audio_elems =
+      kH3AudioLatentChannels * kH3AudioTracks *
+      static_cast<std::size_t>(geometry.temporal.audio_latent_frames);
+  if (new_video_elems > impl_->video_sample.bytes() / sizeof(float) ||
+      new_audio_elems > impl_->audio_sample.bytes() / sizeof(float)) {
+    SetError(error,
+             "MiniMax H3 geometry update exceeds session latent capacity");
+    return false;
+  }
   const bool now_conditioned = condition_video_rows != 0;
   const bool now_audio_conditioned =
       !conditioning.audio_condition_blocks.empty();
@@ -3902,11 +4463,54 @@ bool DenoiserSession::UpdateConditioning(
     return false;
   }
 
+  const bool has_hyperflow =
+      impl_->loras != nullptr && impl_->loras->hyperflow.has_value();
+  const bool geometry_changed =
+      geometry.width != impl_->geometry.width ||
+      geometry.height != impl_->geometry.height ||
+      geometry.temporal.frames != impl_->geometry.temporal.frames;
+  std::optional<SigmaSchedule> new_schedule;
+  std::optional<TimeRowSchedule> new_time_rows;
+  std::optional<std::vector<EulerStepPlan>> new_euler_plan;
+  bool schedule_changed = false;
+  if (geometry_changed && !has_hyperflow) {
+    new_schedule =
+        BuildServingSchedule(impl_->schedule.evaluations(), geometry, error);
+    if (!new_schedule) {
+      return false;
+    }
+    schedule_changed = new_schedule->video != impl_->schedule.video ||
+                       new_schedule->audio != impl_->schedule.audio;
+    if (schedule_changed) {
+      const bool reserve_v = !impl_->time_rows.condition_rows.empty();
+      const bool reserve_a = !impl_->time_rows.audio_condition_rows.empty();
+      new_time_rows = (reserve_v || reserve_a)
+                          ? BuildConditionedTimeRowSchedule(
+                                *new_schedule, reserve_v, reserve_a, error)
+                          : BuildTimeRowSchedule(*new_schedule, error);
+      if (!new_time_rows) {
+        return false;
+      }
+      if (new_time_rows->time_rows != impl_->time_rows.time_rows) {
+        SetError(error,
+                 "MiniMax H3 geometry update changes timestep row count");
+        return false;
+      }
+      new_euler_plan =
+          BuildEulerPlan(*new_schedule, impl_->reuse_interval, error);
+      if (!new_euler_plan) {
+        return false;
+      }
+    }
+  }
+  const TimeRowSchedule& active_time_rows =
+      schedule_changed ? *new_time_rows : impl_->time_rows;
+
   const double target_origin = conditioning.target_temporal_origin > 0.0
                                    ? conditioning.target_temporal_origin
                                    : static_cast<double>(text_rows);
-  auto new_layout = BuildConditioningLayout(text_rows, impl_->geometry,
-                                            conditioning, target_origin, error);
+  auto new_layout = BuildConditioningLayout(text_rows, geometry, conditioning,
+                                            target_origin, error);
   if (!new_layout) {
     return false;
   }
@@ -3955,14 +4559,12 @@ bool DenoiserSession::UpdateConditioning(
     const bool has_anchors = !uncond_anchors.empty();
     new_uncond_layout =
         (has_blocks || has_audio_blocks)
-            ? BuildReferenceLayout(uncond_text_rows, impl_->geometry,
-                                   uncond_blocks, uncond_audio_blocks,
-                                   uncond_origin, error)
+            ? BuildReferenceLayout(uncond_text_rows, geometry, uncond_blocks,
+                                   uncond_audio_blocks, uncond_origin, error)
             : (has_anchors
-                   ? BuildKeyframeLayout(uncond_text_rows, impl_->geometry,
+                   ? BuildKeyframeLayout(uncond_text_rows, geometry,
                                          uncond_anchors, error)
-                   : BuildTextOnlyLayout(uncond_text_rows, impl_->geometry,
-                                         error));
+                   : BuildTextOnlyLayout(uncond_text_rows, geometry, error));
     if (!new_uncond_layout || new_uncond_layout->rows() > max_rows) {
       if (error != nullptr && error->empty()) {
         SetError(error, "MiniMax H3 uncond layout exceeds session capacity");
@@ -3979,7 +4581,7 @@ bool DenoiserSession::UpdateConditioning(
   std::vector<std::vector<std::uint32_t>> new_row_maps;
   new_row_maps.reserve(static_cast<std::size_t>(impl_->schedule.evaluations()));
   for (int step = 0; step < impl_->schedule.evaluations(); ++step) {
-    auto rows = BuildModulationRowMap(impl_->time_rows, step, *new_layout,
+    auto rows = BuildModulationRowMap(active_time_rows, step, *new_layout,
                                       new_tags, error);
     if (!rows) {
       return false;
@@ -3999,7 +4601,7 @@ bool DenoiserSession::UpdateConditioning(
         static_cast<std::size_t>(impl_->schedule.evaluations()));
     for (int step = 0; step < impl_->schedule.evaluations(); ++step) {
       auto rows = BuildModulationRowMap(
-          impl_->time_rows, step, *new_uncond_layout, new_uncond_tags, error);
+          active_time_rows, step, *new_uncond_layout, new_uncond_tags, error);
       if (!rows) {
         return false;
       }
@@ -4029,15 +4631,20 @@ bool DenoiserSession::UpdateConditioning(
     }
   }
 
+  const bool has_references =
+      !conditioning.condition_blocks.empty() ||
+      !conditioning.audio_condition_rows.empty();
   std::vector<std::uint16_t> new_refined_text;
   if (!impl_->RefineText(conditioning.layer50, new_layout->text_rows,
-                         &new_refined_text, cancellation, error)) {
+                         &new_refined_text, cancellation, error,
+                         has_references)) {
     return false;
   }
   std::vector<std::uint16_t> new_uncond_refined_text;
   if (use_cfg && !impl_->RefineText(
                      conditioning.uncond_layer50, new_uncond_layout->text_rows,
-                     &new_uncond_refined_text, cancellation, error)) {
+                     &new_uncond_refined_text, cancellation, error,
+                     has_references)) {
     return false;
   }
 
@@ -4110,6 +4717,67 @@ bool DenoiserSession::UpdateConditioning(
     }
   }
 
+  if (schedule_changed) {
+    const SigmaSchedule saved_schedule = std::move(impl_->schedule);
+    const TimeRowSchedule saved_time_rows = std::move(impl_->time_rows);
+    impl_->schedule = *new_schedule;
+    impl_->time_rows = *new_time_rows;
+    auto restore_schedule = [&]() {
+      impl_->schedule = saved_schedule;
+      impl_->time_rows = saved_time_rows;
+      impl_->dense_adaln_time_embedding.Reset();
+    };
+    DeviceBuffer time_embedding;
+    if (!impl_->BuildTimeEmbedding(&time_embedding, cancellation, error)) {
+      restore_schedule();
+      return false;
+    }
+    std::vector<std::vector<std::uint16_t>> block_mods(impl_->blocks.size());
+    std::vector<std::uint16_t> new_final_mod;
+    for (std::size_t i = 0; i < impl_->blocks.size(); ++i) {
+      const std::string prefix =
+          "blocks." + std::to_string(impl_->blocks[i]->block_index()) +
+          ".adaln_proj";
+      if (!impl_->ComputeModulation(prefix, kBlockModulationWidth,
+                                    time_embedding, i == 0, cancellation,
+                                    &block_mods[i], error)) {
+        restore_schedule();
+        return false;
+      }
+    }
+    if (!impl_->ComputeModulation("final_layer.adaln_proj",
+                                  kFinalModulationWidth, time_embedding, true,
+                                  cancellation, &new_final_mod, error)) {
+      restore_schedule();
+      return false;
+    }
+    impl_->dense_adaln_time_embedding.Reset();
+    for (std::size_t i = 0; i < impl_->blocks.size(); ++i) {
+      if (!impl_->blocks[i]->UpdateModulation(block_mods[i], cancellation,
+                                              error)) {
+        restore_schedule();
+        return false;
+      }
+    }
+    if (!impl_->CopyAsync(impl_->final_modulation.data(), new_final_mod.data(),
+                          new_final_mod.size() * sizeof(std::uint16_t),
+                          hipMemcpyHostToDevice, "update H3 final modulation",
+                          error) ||
+        hipStreamSynchronize(impl_->stream) != hipSuccess) {
+      restore_schedule();
+      if (error != nullptr && error->empty()) {
+        SetError(error, "cannot synchronize updated H3 final modulation");
+      }
+      return false;
+    }
+    impl_->block0_modulation_host = std::move(block_mods[0]);
+    impl_->final_modulation_host = std::move(new_final_mod);
+    impl_->euler_plan = std::move(*new_euler_plan);
+  }
+
+  impl_->geometry = geometry;
+  impl_->video_rows_host.resize(new_video_elems);
+  impl_->audio_rows_host.resize(new_audio_elems);
   impl_->layout = std::move(*new_layout);
   impl_->text_tags = std::move(new_tags);
   impl_->row_maps = std::move(new_row_maps);

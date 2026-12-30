@@ -180,8 +180,19 @@ void TestSharedOptionParsing() {
                  "--frames-dir=frames", "A fox"},
       &error);
   Expect(s3_default.has_value() &&
-             !s3_default->request.parameters.s3_corrector.has_value(),
-         "s3_corrector omitted lets Sulphur auto-enable during generation");
+             s3_default->request.parameters.s3_corrector == false,
+         "s3_corrector defaults to disabled even for Sulphur models");
+
+  const auto s3_explicit = gufo::cli::ParseVideoOptions(
+      std::array{"--model", "/models/Sulphur-3", "--preset=dev",
+                 "--frames-dir=frames", "--s3-corrector",
+                 "custom_s3_corr.safetensors", "A fox"},
+      &error);
+  Expect(s3_explicit.has_value() &&
+             !s3_explicit->request.parameters.s3_corrector.has_value() &&
+             s3_explicit->request.s3_corrector_path ==
+                 "custom_s3_corr.safetensors",
+         "--s3-corrector enables S3 corrector when not disabled");
 
   const auto s3_disabled = gufo::cli::ParseVideoOptions(
       std::array{"--model", "/models/Sulphur-3", "--preset=dev",

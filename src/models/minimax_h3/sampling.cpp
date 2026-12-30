@@ -341,6 +341,46 @@ std::optional<SigmaSchedule> BuildTruncatedServingSchedule(
   return schedule;
 }
 
+std::optional<SigmaSchedule> BuildHyperFlowSchedule(
+    std::span<const float> raw_sigmas, float video_shift, float audio_shift,
+    std::string* error) {
+  if (raw_sigmas.size() < 2U ||
+      raw_sigmas.size() - 1U > static_cast<std::size_t>(kH3MaximumEvaluations) ||
+      !std::isfinite(video_shift) || !std::isfinite(audio_shift) ||
+      video_shift <= 0.0F || audio_shift <= 0.0F) {
+    SetError(error, "invalid MiniMax H3 HyperFlow schedule arguments");
+    return std::nullopt;
+  }
+  if (!std::isfinite(raw_sigmas.front()) || raw_sigmas.front() > 1.0F ||
+      raw_sigmas.back() != 0.0F) {
+    SetError(error,
+             "MiniMax H3 HyperFlow sigma grid must start <= 1.0 and end at 0.0");
+    return std::nullopt;
+  }
+  for (std::size_t i = 1; i < raw_sigmas.size(); ++i) {
+    if (!std::isfinite(raw_sigmas[i]) || !(raw_sigmas[i] < raw_sigmas[i - 1U])) {
+      SetError(error,
+               "MiniMax H3 HyperFlow sigma grid must be strictly decreasing");
+      return std::nullopt;
+    }
+  }
+  SigmaSchedule schedule;
+  try {
+    schedule.video.resize(raw_sigmas.size());
+    schedule.audio.resize(raw_sigmas.size());
+  } catch (const std::bad_alloc&) {
+    SetError(error, "out of memory allocating MiniMax H3 HyperFlow schedule");
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < raw_sigmas.size(); ++i) {
+    schedule.video[i] = ShiftSigma(raw_sigmas[i], video_shift);
+    schedule.audio[i] = ShiftSigma(raw_sigmas[i], audio_shift);
+  }
+  schedule.video.back() = 0.0F;
+  schedule.audio.back() = 0.0F;
+  return schedule;
+}
+
 std::optional<TimeRowSchedule> BuildTimeRowSchedule(
     const SigmaSchedule& schedule, std::string* error) {
   const int evaluations = schedule.evaluations();
@@ -462,6 +502,82 @@ std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
       }
     }
   }
+  return rows;
+}
+
+std::optional<TimeRowSchedule> BuildTwoTimeRowSchedule(
+    const SigmaSchedule& schedule, bool has_video_condition,
+    bool has_audio_condition, std::string* error) {
+  const int evaluations = schedule.evaluations();
+  if (evaluations < 2 || schedule.audio.size() != schedule.video.size() ||
+      evaluations > kH3MaximumEvaluations) {
+    SetError(error, "invalid MiniMax H3 sigma schedule");
+    return std::nullopt;
+  }
+  if (schedule.video.back() != 0.0F || schedule.audio.back() != 0.0F) {
+    SetError(error, "MiniMax H3 sigma schedule must terminate at zero");
+    return std::nullopt;
+  }
+  for (int step = 0; step < evaluations; ++step) {
+    const std::size_t index = static_cast<std::size_t>(step);
+    if (!std::isfinite(schedule.video[index]) ||
+        !std::isfinite(schedule.audio[index]) ||
+        schedule.video[index] <= schedule.video[index + 1U] ||
+        schedule.audio[index] <= schedule.audio[index + 1U] ||
+        schedule.video[index] > 1.0F || schedule.audio[index] > 1.0F ||
+        schedule.video[index + 1U] < 0.0F ||
+        schedule.audio[index + 1U] < 0.0F) {
+      SetError(error, "MiniMax H3 sigma schedule is not finite and decreasing");
+      return std::nullopt;
+    }
+  }
+  TimeRowSchedule rows;
+  try {
+    rows.video_rows.resize(static_cast<std::size_t>(evaluations));
+    rows.audio_rows.resize(static_cast<std::size_t>(evaluations));
+    if (has_video_condition) {
+      rows.condition_rows.resize(static_cast<std::size_t>(evaluations));
+    }
+    if (has_audio_condition) {
+      rows.audio_condition_rows.resize(static_cast<std::size_t>(evaluations));
+    }
+  } catch (const std::bad_alloc&) {
+    SetError(error, "out of memory allocating MiniMax H3 two-time rows");
+    return std::nullopt;
+  }
+  const auto intern = [&](float t, float r) -> std::uint32_t {
+    for (std::size_t i = 0; i < rows.row_t.size(); ++i) {
+      if (rows.row_t[i] == t && rows.row_r[i] == r) {
+        return static_cast<std::uint32_t>(i);
+      }
+    }
+    const std::uint32_t id = static_cast<std::uint32_t>(rows.row_t.size());
+    rows.row_t.push_back(t);
+    rows.row_r.push_back(r);
+    return id;
+  };
+  for (int step = 0; step < evaluations; ++step) {
+    const std::size_t index = static_cast<std::size_t>(step);
+    const float video_t = 1.0F - schedule.video[index];
+    const float video_r = 1.0F - schedule.video[index + 1U];
+    const float audio_t = 1.0F - schedule.audio[index];
+    const float audio_r = 1.0F - schedule.audio[index + 1U];
+    rows.video_rows[index] = intern(video_t, video_r);
+    rows.audio_rows[index] = intern(audio_t, audio_r);
+    if (has_video_condition) {
+      const float cond_v = video_t > kH3KeyframeConditionTimestep
+                               ? video_t
+                               : kH3KeyframeConditionTimestep;
+      rows.condition_rows[index] = intern(cond_v, cond_v);
+    }
+    if (has_audio_condition) {
+      const float cond_a = audio_t > kH3AudioConditionTimestep
+                               ? audio_t
+                               : kH3AudioConditionTimestep;
+      rows.audio_condition_rows[index] = intern(cond_a, cond_a);
+    }
+  }
+  rows.time_rows = static_cast<std::uint32_t>(rows.row_t.size());
   return rows;
 }
 
@@ -1304,6 +1420,20 @@ bool HipMixDrivenAudio(void* audio_sample_f32, const void* clean_rows_f32,
   (void)stream;
   SetError(error,
            "MiniMax H3 GPU-state driven audio mix requires ENGINE_ENABLE_HIP");
+  return false;
+}
+
+bool HipMixDrivenVideo(void* video_sample_f32, const void* clean_rows_f32,
+                       const void* noise_rows_f32, std::size_t clamp_elements,
+                       float sigma, void* stream, std::string* error) {
+  (void)video_sample_f32;
+  (void)clean_rows_f32;
+  (void)noise_rows_f32;
+  (void)clamp_elements;
+  (void)sigma;
+  (void)stream;
+  SetError(error,
+           "MiniMax H3 GPU-state driven video mix requires ENGINE_ENABLE_HIP");
   return false;
 }
 #endif

@@ -14,7 +14,8 @@
 // Then coupled (Gumbel-max) sampling for a few seeds and samplers: one-token
 // decoding (screened and whole rows), MTP chains and verification trees
 // must emit the same tokens. Then guided selection under a tool grammar
-// (nemochonk_guided_checks.hpp); --guided 1 runs only that.
+// (nemochonk_guided_checks.hpp); --guided 1 runs only that. --trace <prompts>
+// --trace-out <file> only records draft traces (nemochonk_draft_trace.hpp).
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 
 #include "src/models/nemochonk_nano/nemochonk_coupled.hpp"
 #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
+#include "src/models/nemochonk_nano/tests/oracle/nemochonk_draft_trace.hpp"
 #include "src/models/nemochonk_nano/tests/oracle/nemochonk_guided_checks.hpp"
 
 namespace {
@@ -66,11 +68,12 @@ void Prefill(Engine& e, Session& s, std::span<const std::int32_t> p,
 
 bool g_hash = true;    // --fast: compare tokens only, no logits copies
 bool g_values = true;  // screened check: copy the chosen logits (not --fast)
-bool g_joint = false;
+bool g_joint =
+    false;  // --joint 1: gate on the product of the draft probabilities
 double g_draft_ms = 0, g_accept_ms = 0;
-double g_verify_ms[Engine::kMaxVerifyRows + 1] = {};
-int g_verify_n[Engine::kMaxVerifyRows + 1] =
-    {};  // --joint 1: gate on the product of the draft probabilities
+// Verify times by rows, then full head (0) or screened (1).
+double g_verify_ms[Engine::kMaxVerifyRows + 1][2] = {};
+int g_verify_n[Engine::kMaxVerifyRows + 1][2] = {};
 
 /// Greedy AR. With `screen`, screened decode logits: `check` compares each
 /// step's screened row with the whole row FullLogits then makes (every row
@@ -182,8 +185,8 @@ Run Spec(Engine& e, std::span<const std::int32_t> prompt, std::size_t gen,
     const auto td3 = std::chrono::steady_clock::now();
     using D = std::chrono::duration<double, std::milli>;
     g_draft_ms += D(td1 - td0).count();
-    g_verify_ms[rows.size()] += D(td2 - td1).count();
-    ++g_verify_n[rows.size()];
+    g_verify_ms[rows.size()][screen ? 1 : 0] += D(td2 - td1).count();
+    ++g_verify_n[rows.size()][screen ? 1 : 0];
     g_accept_ms += D(td3 - td2).count();
     ++r.steps;
     r.drafted += rows.size() - 1;
@@ -311,6 +314,67 @@ Run SpecTree(Engine& e, std::span<const std::int32_t> prompt, std::size_t gen,
   return r;
 }
 
+/// The context match the runner looks for before token `t`.
+ContextCopy Copy(const Session& s, std::int32_t t) {
+  return FindCopy(s.history(), t, kCopyLeast, Engine::kCopyDepth);
+}
+
+/// Greedy steps as the runner makes them (RunNemoChonkTreeStep), with the
+/// rows verified counted by `row_counts`. With hashes on, whole rows.
+Run SpecPlanned(Engine& e, std::span<const std::int32_t> prompt,
+                std::size_t gen, float* verify_logits,
+                int row_counts[Engine::kMaxCopyRows + 1]) {
+  Run r;
+  auto s = e.NewSession();
+  Prefill(e, *s, prompt, Engine::kPassRows);
+  std::vector<float> host(kV * Engine::kMaxCopyRows);
+  std::int32_t t = 0;
+  e.ArgmaxHost(s->logits(), 1, &t);
+  std::uint64_t ht = 0;
+  if (g_hash) {
+    (void)hipMemcpy(host.data(), s->logits(), kV * 4, hipMemcpyDeviceToHost);
+    ht = Hash(host.data(), kV);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  while (r.tokens.size() < gen) {
+    const auto step = RunNemoChonkTreeStep(
+        e, *s, t, verify_logits, nullptr, nullptr, Engine::kMaxCopyRows,
+        g_hash ? std::nullopt : std::optional<float>(0.0F), [](std::size_t) {},
+        [&](const float* logits, std::span<const std::int32_t> rows, int,
+            const std::uint32_t*) {
+          std::vector<std::int32_t> best(rows.size());
+          e.ArgmaxHost(logits, static_cast<int>(rows.size()), best.data());
+          if (g_hash)
+            (void)hipMemcpy(host.data(), logits, rows.size() * kV * 4,
+                            hipMemcpyDeviceToHost);
+          return best;
+        },
+        [](std::int32_t) { return false; }, Copy(*s, t));
+    (void)hipStreamSynchronize(e.stream());
+    ++row_counts[step.rows.size()];
+    ++r.steps;
+    r.tokens.push_back(t);
+    r.hashes.push_back(ht);
+    // Accepted draft i was predicted by row i.
+    for (std::size_t i = 0; i + 1 < step.emitted.size(); ++i) {
+      r.tokens.push_back(step.emitted[i]);
+      r.hashes.push_back(g_hash ? Hash(host.data() + i * kV, kV) : 0);
+    }
+    t = step.emitted.back();
+    ht =
+        g_hash
+            ? Hash(host.data() + static_cast<std::size_t>(step.accept_row) * kV,
+                   kV)
+            : 0;
+  }
+  r.seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+  r.tokens.resize(gen);
+  r.hashes.resize(gen);
+  return r;
+}
+
 // ---- coupled sampling ----
 
 /// The coupled pick of each row (row r for position pos[r]).
@@ -406,13 +470,14 @@ Run CoupledTree(Engine& e, std::span<const std::int32_t> prompt,
   std::int32_t t = CoupledPicks(e, pk, s->logits(), 1, &p0, c)[0];
   while (r.tokens.size() < gen) {
     const auto step = RunNemoChonkTreeStep(
-        e, *s, t, vl, &c, nullptr, c.screen, [](std::size_t) {},
+        e, *s, t, vl, &c, nullptr, Engine::kMaxCopyRows, c.screen,
+        [](std::size_t) {},
         [&](const float* logits, std::span<const std::int32_t> rows, int,
             const std::uint32_t* pos) {
           return CoupledPicks(e, pk, logits, static_cast<int>(rows.size()), pos,
                               c);
         },
-        [](std::int32_t) { return false; });
+        [](std::int32_t) { return false; }, Copy(*s, t));
     (void)hipStreamSynchronize(e.stream());
     ++mode_counts[step.mode];
     ++r.steps;
@@ -482,7 +547,7 @@ bool CoupledChecks(Engine& e, std::span<const std::int32_t> p, std::size_t gen,
       std::fprintf(stderr, "COUPLED TREE MISMATCH at %zu\n", FirstDiff(ar, tr));
     std::printf(
         "Coupled %s: AR %.1f tok/s, MTP%d %.1f tok/s %.2f tokens/step, "
-        "Tree4 %.1f tok/s %.2f tokens/step modes [%d/%d/%d]; chain == AR: %s, "
+        "Tree %.1f tok/s %.2f tokens/step modes [%d/%d/%d]; chain == AR: %s, "
         "tree == AR: %s",
         k.name, gen / ar.seconds, depth, gen / ch.seconds,
         static_cast<double>(gen) / ch.steps, gen / tr.seconds,
@@ -500,8 +565,8 @@ bool CoupledChecks(Engine& e, std::span<const std::int32_t> p, std::size_t gen,
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model, mtp, ids_path;
-  bool guided_only = false;
+  std::string model, mtp, ids_path, trace, trace_out;
+  bool guided_only = false, quick = false;
   std::size_t prompt = 512, gen = 128, chunk = 77;
   int depth = 2;
   float gate = 0.0f;
@@ -527,6 +592,12 @@ int main(int argc, char** argv) {
       gate = std::strtof(v.c_str(), nullptr);
     else if (a == "--guided")
       guided_only = v == "1";
+    else if (a == "--trace")
+      trace = v;
+    else if (a == "--trace-out")
+      trace_out = v;
+    else if (a == "--quick")
+      quick = v == "1";
     else if (a == "--fast")
       g_hash = g_values = v == "0";
     else {
@@ -563,6 +634,10 @@ int main(int argc, char** argv) {
   if (hipMalloc(&vl, kV * 4 * Engine::kMaxBatchRows) != hipSuccess)
     return 1;
   constexpr std::size_t kGuidedGen = 1200;
+  if (!trace.empty()) {
+    draft_trace::Run(*e, model, trace, trace_out, vl, gen);
+    return 0;
+  }
   if (guided_only) {
     const bool ok = guided_checks::Run(*e, model, vl, kGuidedGen);
     std::printf("guided selection: every path == whole rows: %s\n",
@@ -588,6 +663,25 @@ int main(int argc, char** argv) {
         gen / ar_scr.seconds, gen / ar_fast.seconds, same ? "yes" : "NO",
         static_cast<double>(ar_minp.rows) / gen, ar_minp.candidates,
         ar_minp.tokens == ar.tokens ? "yes" : "NO");
+  }
+  if (quick) {
+    g_hash = false;
+    const Run again = Ar(*e, p, gen, 0.0F);
+    const Run minp = Ar(*e, p, gen, -5.3F);
+    const Run v = Spec(*e, p, gen, depth, Engine::kPassRows, vl, gate, true);
+    std::uint64_t h = 1469598103934665603ULL;
+    for (const std::uint64_t x : ar.hashes)
+      h = (h ^ x) * 1099511628211ULL;
+    std::printf(
+        "quick: AR logits %016llx, screened again %.2f tok/s, margin -5.3 "
+        "%.2f tok/s, MTP%d screened %.2f tok/s, verify %d rows %.2f ms, "
+        "%.1f candidates a row, spec == AR: %s\n",
+        static_cast<unsigned long long>(h), gen / again.seconds,
+        gen / minp.seconds, depth, gen / v.seconds, depth + 1,
+        g_verify_ms[depth + 1][1] / std::max(1, g_verify_n[depth + 1][1]),
+        v.rows ? static_cast<double>(v.candidates) / v.rows : 0.0,
+        v.tokens == ar.tokens && minp.tokens == ar.tokens ? "yes" : "NO");
+    return 0;
   }
   const Run sp = Spec(*e, p, gen, depth, Engine::kPassRows, vl, gate);
   const Run sc = Spec(*e, p, gen, depth, chunk, vl, gate);
@@ -622,17 +716,23 @@ int main(int argc, char** argv) {
               static_cast<double>(sp.drafted) / sp.steps);
   {
     int steps = 0;
-    for (int n : g_verify_n)
-      steps += n;
+    for (const auto& n : g_verify_n)
+      steps += n[0] + n[1];
     std::printf(
         "per step: drafting %.2f ms (%.2f ms per draft), accept %.2f ms\n",
         g_draft_ms / steps,
         g_draft_ms / (2.0 * static_cast<double>(sp.drafted)),
         g_accept_ms / steps);
     for (int r = 1; r <= Engine::kMaxVerifyRows; ++r)
-      if (g_verify_n[r])
-        std::printf("  verify %d rows: %d x %.2f ms\n", r, g_verify_n[r],
-                    g_verify_ms[r] / g_verify_n[r]);
+      if (const int n = g_verify_n[r][0] + g_verify_n[r][1]; n > 0) {
+        std::printf("  verify %d rows: %d x %.2f ms", r, n,
+                    (g_verify_ms[r][0] + g_verify_ms[r][1]) / n);
+        for (int k = 0; k < 2; ++k)
+          if (g_verify_n[r][k] > 0)
+            std::printf(", %s head %d x %.2f ms", k == 0 ? "full" : "screened",
+                        g_verify_n[r][k], g_verify_ms[r][k] / g_verify_n[r][k]);
+        std::printf("\n");
+      }
   }
   std::uint64_t ar_hash = 1469598103934665603ULL;
   for (const std::uint64_t h : ar.hashes)
@@ -675,6 +775,20 @@ int main(int argc, char** argv) {
       static_cast<double>(gen) / tr.steps, mode_counts[0], mode_counts[1],
       mode_counts[2], alt_wins[0], alt_wins[1], t_bad == 0 ? "yes" : "NO",
       tree_scr_same ? "yes" : "NO");
+  int unused[Engine::kMaxCopyRows + 1] = {};
+  int row_counts[Engine::kMaxCopyRows + 1] = {};
+  const Run pl = SpecPlanned(*e, p, gen, vl, unused);
+  g_hash = false;
+  const Run pl_scr = SpecPlanned(*e, p, gen, vl, row_counts);
+  g_hash = saved_hash;
+  const bool planned_ok = pl.tokens == ar.tokens &&
+                          (!g_hash || pl.hashes == ar.hashes) &&
+                          pl_scr.tokens == ar.tokens;
+  std::printf("Tree planned: screened %.1f tok/s, %.2f tokens/step, rows",
+              gen / pl_scr.seconds, static_cast<double>(gen) / pl_scr.steps);
+  for (int n = 1; n <= Engine::kMaxCopyRows; ++n)
+    std::printf(" %d", row_counts[n]);
+  std::printf(", planned == AR: %s\n", planned_ok ? "yes" : "NO");
   const bool coupled_ok = CoupledChecks(*e, p, gen, depth, vl, Config::kVocab);
   std::printf("coupled sampling: spec == AR: %s\n", coupled_ok ? "yes" : "NO");
   const bool guided_ok = guided_checks::Run(*e, model, vl, kGuidedGen);
@@ -682,7 +796,7 @@ int main(int argc, char** argv) {
               guided_ok ? "yes" : "NO");
   (void)hipFree(vl);
   return bad == 0 && same_drafts && screened_same && t_bad == 0 &&
-                 tree_scr_same && coupled_ok && guided_ok
+                 tree_scr_same && planned_ok && coupled_ok && guided_ok
              ? 0
              : 1;
 }

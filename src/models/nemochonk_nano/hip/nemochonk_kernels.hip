@@ -11,14 +11,11 @@
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels_common.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_mxfp4_raw.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_waits.hpp"
 
 namespace gufo::models::nemochonk::hipk {
 
 namespace {
-
-__device__ inline float Bf16ToF32(std::uint16_t b) {
-  return __uint_as_float(static_cast<std::uint32_t>(b) << 16);
-}
 
 /// 2^(e - 128) as ggml's GGML_E8M0_TO_FP32_HALF.
 __device__ inline float E8m0Half(std::uint32_t e) {
@@ -50,15 +47,16 @@ __device__ inline void Fp4x4(std::uint32_t nib, float (&out)[4]) {
 }
 
 template<int kTokens, int kRows = kGemvRowsPerWave, int kWaves = kGemvWaves,
-         bool kExact = false, int kK = 0>
+         bool kExact = false, int kK = 0, bool kTail = false,
+         int kAhead = kK / 512>
 __global__ __launch_bounds__(kWaves* kWave) void GemvQ8Kernel(
     const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n,
     int k, int ldq, const float* __restrict__ x, int ldx, float* __restrict__ y,
     int ldy, int rows, int ep) {
   __shared__ float4 sx[kTokens >= 3 ? kTokens : 1][4][kWave];
-  GemvQ8Rows<kTokens, kRows, kWaves, kExact, kK>(
-      static_cast<int>(blockIdx.x) * kWaves * kRows,
-      static_cast<int>(blockIdx.y) * kTokens,
+  GemvQ8Rows<kTokens, kRows, kWaves, kExact, kK, kTail, kAhead>(
+      static_cast<int>(blockIdx.y) * kWaves * kRows,
+      static_cast<int>(blockIdx.x) * kTokens,
       static_cast<int>(threadIdx.x) % kWave,
       static_cast<int>(threadIdx.x) / kWave, sx, qs, d, n, k, ldq, x, ldx, y,
       ldy, rows, ep);
@@ -70,8 +68,7 @@ __global__ __launch_bounds__(256) void CopyRegionsKernel(CopyList list) {
   const float4* src = reinterpret_cast<const float4*>(list.src[r]);
   float4* dst = reinterpret_cast<float4*>(list.dst[r]);
   const unsigned n = list.floats[r] / 4;
-  for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n;
-       i += gridDim.x * 256)
+  for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
     dst[i] = src[i];
 }
 
@@ -82,18 +79,21 @@ __global__ __launch_bounds__(256) void GemvDenseKernel(
     const void* __restrict__ w, int n, int k, const float* __restrict__ x,
     int ldx, float* __restrict__ y, int ldy, int rows) {
   const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const int row = blockIdx.x * kGemvWaves + wave;
-  const int t0 = blockIdx.y * kTokens;
-  const int nt = kExact ? kTokens : min(kTokens, rows - t0);
+  const int row = blockIdx.y * kGemvWaves + wave;
+  const int t0 = blockIdx.x * kTokens;
+  // As GemvQ8Rows': missing tokens repeat the last row, unstored.
+  const auto x_row = [&](int tt) {
+    return static_cast<std::size_t>(kExact ? t0 + tt : min(t0 + tt, rows - 1));
+  };
   const int rr = min(row, n - 1);
   __shared__ float4 sx[kTokens >= 3 ? kTokens : 1][2][kWave];
   float acc[kTokens] = {};
   for (int off0 = 0; off0 < k; off0 += 256) {
     const int off = off0 + lane * 8;
     if constexpr (kTokens >= 3) {
-      if (wave < kTokens && (kExact || wave < nt) && off < k) {
-        const float4* xp = reinterpret_cast<const float4*>(
-            x + static_cast<std::size_t>(t0 + wave) * ldx + off);
+      if (wave < kTokens && off < k) {
+        const float4* xp =
+            reinterpret_cast<const float4*>(x + x_row(wave) * ldx + off);
         sx[wave][0][lane] = xp[0];
         sx[wave][1][lane] = xp[1];
       }
@@ -127,17 +127,13 @@ __global__ __launch_bounds__(256) void GemvDenseKernel(
       }
 #pragma unroll
       for (int tt = 0; tt < kTokens; ++tt) {
-        if constexpr (!kExact) {
-          if (tt >= nt)
-            break;
-        }
         float4 a, b;
         if constexpr (kTokens >= 3) {
           a = sx[tt][0][lane];
           b = sx[tt][1][lane];
         } else {
-          const float4* xp = reinterpret_cast<const float4*>(
-              x + static_cast<std::size_t>(t0 + tt) * ldx + off);
+          const float4* xp =
+              reinterpret_cast<const float4*>(x + x_row(tt) * ldx + off);
           a = xp[0];
           b = xp[1];
         }
@@ -155,109 +151,12 @@ __global__ __launch_bounds__(256) void GemvDenseKernel(
 #pragma unroll
   for (int tt = 0; tt < kTokens; ++tt) {
     const float v = WaveSum(acc[tt]);
-    if (lane == 0 && row < n && (kExact || tt < nt))
+    if (lane == 0 && row < n && (kExact || t0 + tt < rows))
       y[static_cast<std::size_t>(t0 + tt) * ldy + row] = v;
   }
 }
 
-using v16s = short __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
-constexpr int kSplitCols = 4;    // 16-column fragments per wave
-constexpr int kSplitChunk = 64;  // columns summed inside the matrix cores
-constexpr int kSplitM = 2;       // 16-token fragments per wave
-
-/// One wave: 16 tokens x 64 columns. Lanes 16-31 hold the same A and B
-/// fragments as lanes 0-15 (the gfx11 WMMA operand layout); output element e
-/// of lane l is token 2e + l / 16, column l % 16 of its fragment. The block's
-/// 32 tokens are split into their three BF16 parts once per 64-column chunk,
-/// in LDS, for all eight waves.
-constexpr int kSplitLds = kSplitChunk + 8;  // shorts per LDS row (16 B pad)
-__global__ __launch_bounds__(256) void GemmBf16SplitKernel(
-    const std::uint16_t* __restrict__ w, int n, int k,
-    const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
-    int rows) {
-  __shared__ __attribute__((aligned(16)))
-  std::uint16_t sa[2][2][16 * kSplitM][kSplitLds];
-  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const int ln = lane & 15, hi = lane >> 4;
-  const int t0 = blockIdx.y * 16 * kSplitM;
-  const int c0 = (blockIdx.x * kGemvWaves + wave) * kSplitCols * 16;
-  // Staging: thread -> token threadIdx / 8, 8 columns at (threadIdx % 8) * 8.
-  const int st = threadIdx.x / 8, sc = (threadIdx.x % 8) * 8;
-  const float* xs =
-      x + static_cast<std::size_t>(min(t0 + st, rows - 1)) * ldx + sc;
-  const std::uint16_t* wr[kSplitCols];
-#pragma unroll
-  for (int f = 0; f < kSplitCols; ++f)
-    wr[f] = w + static_cast<std::size_t>(min(c0 + f * 16 + ln, n - 1)) * k;
-  using v16s_a16 = short __attribute__((ext_vector_type(16), aligned(16)));
-  v8f acc[kSplitM][kSplitCols] = {};
-  const auto load_x = [&](int kc, int buf) {
-    const float4 v0 = *reinterpret_cast<const float4*>(xs + kc);
-    const float4 v1 = *reinterpret_cast<const float4*>(xs + kc + 4);
-    const float vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-    std::uint16_t p[2][8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      // x ~= p0 + p1 (16 bits of mantissa, wider than F16).
-      const std::uint32_t b0 = __float_as_uint(vv[i]) & 0xFFFF0000u;
-      const float r1 = vv[i] - __uint_as_float(b0);
-      const std::uint32_t b1 = __float_as_uint(r1) & 0xFFFF0000u;
-      p[0][i] = static_cast<std::uint16_t>(b0 >> 16);
-      p[1][i] = static_cast<std::uint16_t>(b1 >> 16);
-    }
-#pragma unroll
-    for (int part = 0; part < 2; ++part)
-      *reinterpret_cast<uint4*>(&sa[buf][part][st][sc]) =
-          *reinterpret_cast<const uint4*>(p[part]);
-  };
-  load_x(0, 0);
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-  for (int kc = 0; kc < k; kc += kSplitChunk) {
-    const int buf = (kc / kSplitChunk) & 1;
-    const int next_kc = kc + kSplitChunk;
-    if (next_kc < k)
-      load_x(next_kc, buf ^ 1);
-#pragma unroll
-    for (int k1 = 0; k1 < kSplitChunk; k1 += 16) {
-      v16s a[kSplitM][2];
-#pragma unroll
-      for (int m = 0; m < kSplitM; ++m)
-#pragma unroll
-        for (int part = 0; part < 2; ++part)
-          a[m][part] = *reinterpret_cast<const v16s_a16*>(
-              &sa[buf][part][m * 16 + ln][k1]);
-#pragma unroll
-      for (int f = 0; f < kSplitCols; ++f) {
-        const v16s b = *reinterpret_cast<const v16s_a16*>(wr[f] + kc + k1);
-#pragma unroll
-        for (int m = 0; m < kSplitM; ++m) {
-          acc[m][f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[m][0], b,
-                                                                  acc[m][f]);
-          acc[m][f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[m][1], b,
-                                                                  acc[m][f]);
-        }
-      }
-    }
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-  }
-  if (c0 >= n)
-    return;
-#pragma unroll
-  for (int m = 0; m < kSplitM; ++m)
-#pragma unroll
-    for (int f = 0; f < kSplitCols; ++f) {
-      const int col = c0 + f * 16 + ln;
-      if (col >= n)
-        continue;
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int t = t0 + m * 16 + 2 * e + hi;
-        if (t < rows)
-          y[static_cast<std::size_t>(t) * ldy + col] = acc[m][f][e];
-      }
-    }
-}
 
 // ---- elementwise and norms -----------------------------------------------
 
@@ -352,11 +251,12 @@ __global__ __launch_bounds__(256) void HcWriteReadKernel(
     const float* __restrict__ u, const float* __restrict__ r,
     const float* __restrict__ norm, float* __restrict__ out,
     const float* __restrict__ r2, const float* __restrict__ norm2,
-    float* __restrict__ out2, float eps, int ldo, int ldu, int out_f16) {
+    float* __restrict__ out2, float eps, int ldo, int ldu, int out_f16,
+    const float* __restrict__ ua) {
   __shared__ float red[32];
   HcWriteReadRow<kPending, kStore>(static_cast<int>(blockIdx.x), red, streams,
                                    mix0, w0, u0, mix, w, u, r, norm, out, r2,
-                                   norm2, out2, eps, ldo, ldu, out_f16);
+                                   norm2, out2, eps, ldo, ldu, out_f16, ua);
 }
 
 __global__ __launch_bounds__(256) void RmsNormKernel(
@@ -482,12 +382,12 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
     const float* __restrict__ proj, int ld_proj, float* __restrict__ hist,
     const float* __restrict__ w, float* __restrict__ conv, int channels,
     int rows, int tree_mode, int alpha_off, int beta_off,
-    const float* __restrict__ a,
-    const float* __restrict__ dt_bias, float* __restrict__ beta,
-    float* __restrict__ g, float* __restrict__ state, float* __restrict__ out,
-    int ldo, const float* __restrict__ gate, int ld_gate,
-    const float* __restrict__ norm, float eps, unsigned* __restrict__ sync,
-    GdpReplay replay, float* delta) {
+    const float* __restrict__ a, const float* __restrict__ dt_bias,
+    float* __restrict__ beta, float* __restrict__ g, float* __restrict__ state,
+    float* __restrict__ out, int ldo, const float* __restrict__ gate,
+    int ld_gate, const float* __restrict__ norm, float eps,
+    unsigned* __restrict__ sync, GdpReplay replay, float* delta,
+    WaitBound waits) {
   __shared__ __attribute__((aligned(16))) float red[kRecurThreads];
   __shared__ float parent[kRecurThreads * kRecurKeys];
   const int nconv = (channels + kConvGroup - 1) / kConvGroup;
@@ -518,16 +418,13 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
   const unsigned producers = static_cast<unsigned>(nconv + rows);
   const auto ready = [&]() {
     if (lane == 0)
-      while (__hip_atomic_load(sync, __ATOMIC_ACQUIRE,
-                               __HIP_MEMORY_SCOPE_AGENT) < producers)
-        __builtin_amdgcn_s_sleep(1);
+      WaitAtLeast<1>(sync, producers, waits);
     __syncthreads();
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
   };
   GdpRecurBlock<1>(h, by, lane, red, state, conv, beta, g, out, ldo, rows,
-                       tree_mode,
-                       GdpRecurLog<decltype(ready)>{replay, delta, parent,
-                                                    ready});
+                   tree_mode,
+                   GdpRecurLog<decltype(ready)>{replay, delta, parent, ready});
   if (signal(sync + 2 + h) == kRecurBlocksPerHead - 1) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (int t = 0; t < rows; ++t)
@@ -586,8 +483,8 @@ __device__ __forceinline__ void IndexerScoreDecodeBlock(
     const int tt = i >> 7;
     const int d = (i & 127) * 4;
     const float4 v = *reinterpret_cast<const float4*>(
-        q + static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads *
-                kIdxDim +
+        q +
+        static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads * kIdxDim +
         d);
     qs[tt][d + 0] = static_cast<_Float16>(v.x);
     qs[tt][d + 1] = static_cast<_Float16>(v.y);
@@ -682,8 +579,8 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaKernel(
     const int tt = i >> 7;
     const int d = (i & 127) * 4;
     const float4 v = *reinterpret_cast<const float4*>(
-        q + static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads *
-                kIdxDim +
+        q +
+        static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads * kIdxDim +
         d);
     qs[tt][d + 0] = static_cast<_Float16>(v.x);
     qs[tt][d + 1] = static_cast<_Float16>(v.y);
@@ -791,31 +688,6 @@ __device__ inline void ForTopKKeys(const float* __restrict__ sr, int n, F f) {
     f(OrderedKey(sr[i]));
 }
 
-/// Ascending bitonic sort of N (power-of-two, multiple of 2 * kTopKThreads)
-/// int32 values in LDS.
-template<int N>
-__device__ inline void BitonicSortI32(std::int32_t* arr) {
-  constexpr int kPairs = N / (2 * kTopKThreads);
-  for (int size = 2; size <= N; size <<= 1) {
-    for (int stride = size >> 1; stride > 0; stride >>= 1) {
-#pragma unroll
-      for (int p = 0; p < kPairs; ++p) {
-        const int t = threadIdx.x + p * kTopKThreads;
-        const bool dir = ((t & (size >> 1)) == 0);
-        const int pos = 2 * t - (t & (stride - 1));
-        const int ixj = pos ^ stride;
-        const std::int32_t a = arr[pos];
-        const std::int32_t b = arr[ixj];
-        if ((a > b) == dir) {
-          arr[pos] = b;
-          arr[ixj] = a;
-        }
-      }
-      __syncthreads();
-    }
-  }
-}
-
 /// Wave 0: the highest bin b with hist[b] + (keys in higher bins) >= need
 /// (bin 0 if none), as the descending scan picks it; need becomes the count
 /// still needed inside b, cnt the bin's size.
@@ -858,420 +730,383 @@ __device__ inline void TopKPickBin(const std::uint32_t* hist,
   }
 }
 
-/// One block (1024 threads) per row: radix-select the k-th largest key over
-/// the causal prefix, then write every key above it and the lowest-index
-/// ties in ascending index order. The first pass reads the row; the second
-/// lists every key at or above its chosen bin in LDS, in index order (when
-/// they fit), where the other three passes and the selection run.
-__global__ __launch_bounds__(kTopKThreads) void TopKKernel(
-    const float* __restrict__ score, int ld, int pos0, int k,
-    std::int32_t* __restrict__ sel, std::int32_t* __restrict__ count) {
-  __shared__ std::uint32_t hist[2][256];
-  __shared__ std::uint32_t s_prefix, s_mask, s_need, s_bin, s_cnt, s_len, s_gt,
-      s_ties, s_win;
-  __shared__ std::uint32_t scan[64];
-  __shared__ union {
-    std::uint32_t hist12[4096];
-    struct {
-      std::uint32_t lkey[kTopKList];
-      std::int32_t lidx[kTopKList];
-    } list;
-  } u;
-  __shared__ std::int32_t s_out[kMaxKeys];
-  static_assert(sizeof(hist) + sizeof(scan) + sizeof(u) + sizeof(s_out) + 36 <=
-                    65536,
-                "TopKKernel LDS");
-  std::uint32_t* lkey = u.list.lkey;
-  std::int32_t* lidx = u.list.lidx;
-  const int t = blockIdx.x;
-  const int n = pos0 + t + 1;
-  const float* sr = score + static_cast<std::size_t>(t) * ld;
-  std::int32_t* out = sel + static_cast<std::size_t>(t) * k;
-  if (n <= k) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-      out[i] = i;
-    if (threadIdx.x == 0)
-      count[t] = n;
-    return;
-  }
-  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const std::uint32_t below = (1u << lane) - 1u;
-  if (threadIdx.x == 0) {
-    s_prefix = 0;
-    s_mask = 0;
-    s_need = static_cast<std::uint32_t>(k);
-  }
-  const auto pick = [&](int shift, std::uint32_t bmask) {
-    __syncthreads();
-    if (threadIdx.x < 256)
-      hist[0][threadIdx.x] += hist[1][threadIdx.x];
-    __syncthreads();
-    if (threadIdx.x < kWave)
-      TopKPickBin(hist[0], s_need, s_bin, s_cnt);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      s_prefix |= s_bin << shift;
-      s_mask |= bmask << shift;
-    }
-    __syncthreads();
-  };
-  const auto clear = [&] {
-    if (threadIdx.x < 512)
-      hist[threadIdx.x >> 8][threadIdx.x & 255] = 0u;
-    __syncthreads();
-  };
-  // Pass 0: 12-bit histogram (key >> 20, 4096 bins in union with lkey/lidx).
+/// One block of kTopKThreads writes a selection in ascending index order.
+/// for_each(f) calls f(index, above, tie) for the entries each thread holds:
+/// those above the pivot are taken, and the `ties` lowest indices of those at
+/// it (all_ties: every one); kMaxKeys in all. The indices are marked in LDS
+/// bitmaps (2 * kSelectWords words at `bits`), 32 * kSelectWords of the n at a
+/// time, and their places are the bits' ranks, so nothing is sorted. wave_sum
+/// has 64 entries.
+constexpr int kSelectWords = 4096;
+
+template<class ForEach>
+__device__ __forceinline__ void WriteSelection(ForEach&& for_each, bool all_ties,
+                                      std::uint32_t ties, int n,
+                                      std::uint32_t* bits,
+                                      std::uint32_t* wave_sum,
+                                      std::int32_t* s_out, std::int32_t* out) {
+  constexpr int kPer = kSelectWords / kTopKThreads;  // words a thread ranks
+  static_assert(kPer == 4, "two packed pairs of counts");
+  constexpr int kWindow = 32 * kSelectWords;
+  const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+  std::uint32_t* const eq_bits = bits + kSelectWords;
+  // Ranks of each thread's words in word order (word c * 1024 + tid is
+  // thread tid's c-th), and the window's count added to `base`. Counts are
+  // summed two to a register: 1,024 words hold at most 32,768 bits.
+  const auto rank = [&](const std::uint32_t(&x)[kPer], std::uint32_t& base,
+                        std::uint32_t(&at)[kPer]) {
+    std::uint32_t own[2], incl[2], before[2], all[2];
 #pragma unroll
-  for (int r = 0; r < 4; ++r)
-    u.hist12[r * kTopKThreads + threadIdx.x] = 0u;
-  __syncthreads();
-  ForTopKKeys(sr, n,
-              [&](std::uint32_t key) { atomicAdd(&u.hist12[key >> 20], 1u); });
-  __syncthreads();
-  {
-    const int b0 = 4095 - (wave * 128 + lane * 4);
-    std::uint32_t v[4], lsum = 0u;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      v[j] = u.hist12[b0 - j];
-      lsum += v[j];
-    }
-    std::uint32_t incl = lsum;
-#pragma unroll
-    for (int off = 1; off < kWave; off *= 2) {
-      const std::uint32_t tmp = __shfl_up(incl, off, kWave);
-      if (lane >= off)
-        incl += tmp;
-    }
-    const std::uint32_t excl = incl - lsum;
-    if (lane == kWave - 1)
-      scan[wave] = incl;
-    __syncthreads();
-    if (wave == 0) {
-      const std::uint32_t ws = scan[lane];
-      std::uint32_t wi = ws;
+    for (int j = 0; j < 2; ++j) {
+      own[j] = static_cast<std::uint32_t>(__popc(x[2 * j])) |
+               static_cast<std::uint32_t>(__popc(x[2 * j + 1])) << 16;
+      incl[j] = own[j];
 #pragma unroll
       for (int off = 1; off < kWave; off *= 2) {
-        const std::uint32_t tmp = __shfl_up(wi, off, kWave);
+        const std::uint32_t v = __shfl_up(incl[j], off, kWave);
         if (lane >= off)
-          wi += tmp;
+          incl[j] += v;
       }
-      const std::uint32_t want = s_need;
-      const auto reach = static_cast<std::uint32_t>(__ballot(wi >= want));
-      if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
-        s_win = static_cast<std::uint32_t>(lane);
-        s_need = want - (wi - ws);
-      }
+      if (lane == kWave - 1)
+        wave_sum[2 * wave + j] = incl[j];
     }
     __syncthreads();
-    if (wave == static_cast<int>(s_win)) {
-      const std::uint32_t want = s_need;
-      const auto reach = static_cast<std::uint32_t>(__ballot(incl >= want));
-      if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
-        std::uint32_t acc = excl;
-        int b = b0 - 3;
-        std::uint32_t c = v[3];
 #pragma unroll
-        for (int j = 0; j < 3; ++j) {
-          if (acc + v[j] >= want) {
-            b = b0 - j;
-            c = v[j];
-            break;
-          }
-          acc += v[j];
-        }
-        s_need = want - acc;
-        s_bin = static_cast<std::uint32_t>(b);
-        s_cnt = c;
-        s_prefix = static_cast<std::uint32_t>(b) << 20;
-        s_mask = 0xFFF00000u;
+    for (int j = 0; j < 2; ++j) {
+      all[j] = wave_sum[2 * lane + j];
+      before[j] = lane < wave ? all[j] : 0u;
+#pragma unroll
+      for (int o = kWave / 2; o > 0; o >>= 1) {
+        all[j] += __shfl_xor(all[j], o, kWave);
+        before[j] += __shfl_xor(before[j], o, kWave);
       }
+      before[j] += incl[j] - own[j];
+    }
+#pragma unroll
+    for (int c = 0; c < kPer; ++c) {
+      const int sh = 16 * (c & 1);
+      at[c] = base + ((before[c / 2] >> sh) & 0xFFFFu);
+      base += (all[c / 2] >> sh) & 0xFFFFu;
     }
     __syncthreads();
-  }
-  std::uint32_t* h_w = hist[wave & 1];
-  std::uint32_t* wave_ties = scan;
-  std::uint32_t* wave_take = scan + 32;
-  // Ascending compaction of one chunk of 1024 entries: take = gt, or eq with
-  // a rank among the eq entries (from `tie_base`) below `ties`. Ranks inside
-  // a wave come from ballots, across waves from the per-wave counts in LDS;
-  // emit(pos) runs for each taken entry.
-  const auto chunk = [&](bool gt, bool eq, std::uint32_t ties,
-                         std::uint32_t& base, std::uint32_t& tie_base,
-                         auto&& emit) {
-    const std::uint32_t eq_mask = static_cast<std::uint32_t>(__ballot(eq));
-    if (lane == 0)
-      wave_ties[wave] = __popc(eq_mask);
-    __syncthreads();
-    std::uint32_t tie_rank = tie_base + __popc(eq_mask & below);
-    std::uint32_t chunk_ties = 0;
-    for (int w = 0; w < 32; ++w) {
-      const std::uint32_t c = wave_ties[w];
-      if (w < wave)
-        tie_rank += c;
-      chunk_ties += c;
-    }
-    const bool take = gt || (eq && tie_rank < ties);
-    const std::uint32_t take_mask = static_cast<std::uint32_t>(__ballot(take));
-    if (lane == 0)
-      wave_take[wave] = __popc(take_mask);
-    __syncthreads();
-    std::uint32_t pos = base + __popc(take_mask & below);
-    std::uint32_t chunk_taken = 0;
-    for (int w = 0; w < 32; ++w) {
-      const std::uint32_t c = wave_take[w];
-      if (w < wave)
-        pos += c;
-      chunk_taken += c;
-    }
-    if (take)
-      emit(pos);
-    __syncthreads();
-    base += chunk_taken;
-    tie_base += chunk_ties;
   };
-  // Every row key through chunk(), the next chunk's key loading meanwhile.
-  const auto row_chunks = [&](auto&& per_key) {
-    std::uint32_t key =
-        static_cast<int>(threadIdx.x) < n ? OrderedKey(sr[threadIdx.x]) : 0u;
-    for (int c = 0; c * 1024 < n; ++c) {
-      const int i = c * 1024 + threadIdx.x;
-      const int nx = i + 1024;
-      const std::uint32_t next = nx < n ? OrderedKey(sr[nx]) : 0u;
-      per_key(i, key);
-      key = next;
-    }
-  };
-  // The keys above the bin are all taken (k - s_need of them).
-  const bool in_lds =
-      k - static_cast<int>(s_need) + static_cast<int>(s_cnt) <= kTopKList;
-  if (in_lds && k == kMaxKeys) {
-    const std::uint32_t top = s_prefix;  // bin << 20
-    if (threadIdx.x == 0)
-      s_len = 0u;
-    __syncthreads();
-    const auto push_key = [&](int idx, std::uint32_t key, bool hit) {
-      const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-      if (mask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(mask)));
-        b = __shfl(b, 0, kWave);
-        if (hit) {
-          const std::uint32_t pos = b + __popc(mask & below);
-          lkey[pos] = key;
-          lidx[pos] = idx;
-        }
-      }
-    };
-    if ((reinterpret_cast<std::uintptr_t>(sr) & 15u) == 0u) {
-      const int n4 = n >> 2;
-      const int n4_end = (n4 + kTopKThreads - 1) & ~(kTopKThreads - 1);
-      const float4* sr4 = reinterpret_cast<const float4*>(sr);
-      for (int i4 = threadIdx.x; i4 < n4_end; i4 += kTopKThreads) {
-        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
-        const bool ok = i4 < n4;
-        if (ok)
-          v = sr4[i4];
-        const std::uint32_t k0 = ok ? OrderedKey(v.x) : 0u;
-        const std::uint32_t k1 = ok ? OrderedKey(v.y) : 0u;
-        const std::uint32_t k2 = ok ? OrderedKey(v.z) : 0u;
-        const std::uint32_t k3 = ok ? OrderedKey(v.w) : 0u;
-        const int bidx = i4 << 2;
-        push_key(bidx + 0, k0, ok && k0 >= top);
-        push_key(bidx + 1, k1, ok && k1 >= top);
-        push_key(bidx + 2, k2, ok && k2 >= top);
-        push_key(bidx + 3, k3, ok && k3 >= top);
-      }
-      const int i = (n4 << 2) + threadIdx.x;
-      const bool ok = i < n;
-      const std::uint32_t kt = ok ? OrderedKey(sr[i]) : 0u;
-      push_key(i, kt, ok && kt >= top);
-    } else {
-      const int n_end = (n + kTopKThreads - 1) & ~(kTopKThreads - 1);
-      for (int i = threadIdx.x; i < n_end; i += kTopKThreads) {
-        const bool ok = i < n;
-        const std::uint32_t kv = ok ? OrderedKey(sr[i]) : 0u;
-        push_key(i, kv, ok && kv >= top);
-      }
+  std::uint32_t taken = 0u, tied = 0u;
+  for (int w0 = 0; w0 < n; w0 += kWindow) {
+#pragma unroll
+    for (int c = 0; c < kPer; ++c) {
+      bits[c * kTopKThreads + tid] = 0u;
+      if (!all_ties)
+        eq_bits[c * kTopKThreads + tid] = 0u;
     }
     __syncthreads();
-    const int nl = static_cast<int>(s_len);
-    constexpr int kShifts[3] = {12, 4, 0};
-    constexpr std::uint32_t kMasks[3] = {255u, 255u, 15u};
-#pragma unroll
-    for (int pass = 0; pass < 3; ++pass) {
-      const int shift = kShifts[pass];
-      const std::uint32_t bmask = kMasks[pass];
-      clear();
-      const std::uint32_t prefix = s_prefix, mask = s_mask;
-      for (int j = threadIdx.x; j < nl; j += blockDim.x) {
-        const std::uint32_t key = lkey[j];
-        if ((key & mask) == prefix)
-          atomicAdd(&h_w[(key >> shift) & bmask], 1u);
-      }
-      pick(shift, bmask);
-    }
-    const std::uint32_t pivot = s_prefix, ties = s_need;
-    if (threadIdx.x == 0) {
-      s_gt = 0u;
-      s_ties = 0u;
-    }
-    __syncthreads();
-    constexpr int kMaxPerThread = kTopKList / kTopKThreads;
-    std::int32_t my_idx[kMaxPerThread];
-    std::uint8_t my_cls[kMaxPerThread];
-    std::uint32_t my_ties = 0u;
-#pragma unroll
-    for (int r = 0; r < kMaxPerThread; ++r) {
-      const int j = r * kTopKThreads + threadIdx.x;
-      if (j < nl) {
-        const std::uint32_t key = lkey[j];
-        my_idx[r] = lidx[j];
-        my_cls[r] = key > pivot ? 1u : (key == pivot ? 2u : 0u);
-        my_ties += (my_cls[r] == 2u);
-      } else {
-        my_idx[r] = 0;
-        my_cls[r] = 0u;
-      }
-    }
-    const std::uint32_t tie_wave_sum = [&] {
-      std::uint32_t s = my_ties;
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1)
-        s += __shfl_xor(s, o, kWave);
-      return s;
-    }();
-    if (lane == 0 && tie_wave_sum != 0u)
-      atomicAdd(&s_ties, tie_wave_sum);
-    __syncthreads();
-    const std::uint32_t total_ties = s_ties;
-    const auto push_out = [&](std::int32_t idx, bool hit) {
-      const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-      if (mask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_gt, static_cast<std::uint32_t>(__popc(mask)));
-        b = __shfl(b, 0, kWave);
-        if (hit)
-          s_out[b + __popc(mask & below)] = idx;
-      }
-    };
-    if (total_ties == ties) {
-#pragma unroll
-      for (int r = 0; r < kMaxPerThread; ++r)
-        push_out(my_idx[r], my_cls[r] != 0u);
-    } else if (total_ties <= 4096u) {
-      if (threadIdx.x == 0)
-        s_len = 0u;
-      __syncthreads();
-      std::int32_t* tie_arr = reinterpret_cast<std::int32_t*>(lkey);
-      const auto push_tie = [&](std::int32_t idx, bool hit) {
-        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-        if (mask != 0u) {
-          std::uint32_t b = 0u;
-          if (lane == 0)
-            b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(mask)));
-          b = __shfl(b, 0, kWave);
-          if (hit)
-            tie_arr[b + __popc(mask & below)] = idx;
-        }
-      };
-#pragma unroll
-      for (int r = 0; r < kMaxPerThread; ++r) {
-        push_out(my_idx[r], my_cls[r] == 1u);
-        push_tie(my_idx[r], my_cls[r] == 2u);
-      }
-      __syncthreads();
-      for (int j = static_cast<int>(total_ties) + threadIdx.x; j < 4096;
-           j += kTopKThreads)
-        tie_arr[j] = 0x7fffffff;
-      __syncthreads();
-      BitonicSortI32<4096>(tie_arr);
-      const std::uint32_t gt_cnt = s_gt;
-      for (int j = threadIdx.x; j < static_cast<int>(ties); j += kTopKThreads)
-        s_out[gt_cnt + j] = tie_arr[j];
-    } else {
-      // Ultra-rare (>4096 exact-value ties in the pivot bin): exact fallback.
-      std::uint32_t base = 0, tie_base = 0;
-      row_chunks([&](int i, std::uint32_t key) {
-        chunk(i < n && key > pivot, i < n && key == pivot, ties, base, tie_base,
-              [&](std::uint32_t pos) { out[pos] = i; });
-      });
-      if (threadIdx.x == 0)
-        count[t] = static_cast<std::int32_t>(base);
-      return;
-    }
-    __syncthreads();
-    BitonicSortI32<kMaxKeys>(s_out);
-    out[threadIdx.x] = s_out[threadIdx.x];
-    out[threadIdx.x + 1024] = s_out[threadIdx.x + 1024];
-    if (threadIdx.x == 0)
-      count[t] = kMaxKeys;
-    return;
-  }
-  if (in_lds) {
-    const std::uint32_t top = s_prefix;  // bin << 20
-    std::uint32_t len = 0, unused = 0;
-    row_chunks([&](int i, std::uint32_t key) {
-      chunk(i < n && key >= top, false, 0u, len, unused,
-            [&](std::uint32_t pos) {
-              lkey[pos] = key;
-              lidx[pos] = i;
-            });
+    for_each([&](std::int32_t index, bool above, bool tie) {
+      const auto i = static_cast<std::uint32_t>(index - w0);
+      if ((above || tie) && i < static_cast<std::uint32_t>(kWindow))
+        atomicOr(&(above || all_ties ? bits : eq_bits)[i >> 5],
+                 1u << (i & 31u));
     });
-    const int nl = static_cast<int>(len);
-    constexpr int kShifts[3] = {12, 4, 0};
-    constexpr std::uint32_t kMasks[3] = {255u, 255u, 15u};
+    __syncthreads();
+    std::uint32_t x[kPer], at[kPer];
 #pragma unroll
-    for (int pass = 0; pass < 3; ++pass) {
-      const int shift = kShifts[pass];
-      const std::uint32_t bmask = kMasks[pass];
-      clear();
-      const std::uint32_t prefix = s_prefix, mask = s_mask;
-      for (int j = threadIdx.x; j < nl; j += blockDim.x) {
-        const std::uint32_t key = lkey[j];
-        if ((key & mask) == prefix)
-          atomicAdd(&h_w[(key >> shift) & bmask], 1u);
+    for (int c = 0; c < kPer; ++c)
+      x[c] = bits[c * kTopKThreads + tid];
+    if (!all_ties) {
+      std::uint32_t e[kPer];
+#pragma unroll
+      for (int c = 0; c < kPer; ++c)
+        e[c] = eq_bits[c * kTopKThreads + tid];
+      rank(e, tied, at);
+#pragma unroll
+      for (int c = 0; c < kPer; ++c) {
+        if (at[c] + __popc(e[c]) <= ties) {
+          x[c] |= e[c];
+          continue;
+        }
+        for (std::uint32_t r = at[c]; r < ties; ++r) {
+          x[c] |= e[c] & (0u - e[c]);
+          e[c] &= e[c] - 1u;
+        }
       }
-      pick(shift, bmask);
     }
-    const std::uint32_t pivot = s_prefix, ties = s_need;
-    std::uint32_t base = 0, tie_base = 0;
-    for (int j0 = 0; j0 < nl; j0 += 1024) {
-      const int j = j0 + threadIdx.x;
-      const std::uint32_t key = j < nl ? lkey[j] : 0u;
-      const std::int32_t idx = j < nl ? lidx[j] : 0;
-      chunk(j < nl && key > pivot, j < nl && key == pivot, ties, base, tie_base,
-            [&](std::uint32_t pos) { out[pos] = idx; });
+    rank(x, taken, at);
+#pragma unroll
+    for (int c = 0; c < kPer; ++c) {
+      const int first = w0 + 32 * (c * kTopKThreads + tid);
+      for (std::uint32_t b = x[c]; b != 0u; b &= b - 1u)
+        s_out[at[c]++] = first + __ffs(b) - 1;
     }
-    if (threadIdx.x == 0)
-      count[t] = static_cast<std::int32_t>(base);
-    return;
   }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < kMaxKeys / kTopKThreads; ++j)
+    out[j * kTopKThreads + tid] = s_out[j * kTopKThreads + tid];
+}
+
+/// The LDS of a block that selects one row's keys.
+struct TopKLds {
+  std::uint32_t hist[2][256];
+  std::uint32_t scan[64];
+  std::uint32_t prefix, mask, need, bin, cnt, win, len;
+  union {
+    std::uint32_t hist12[4096];
+    struct {
+      std::uint32_t key[kTopKList];
+      std::int32_t idx[kTopKList];
+    } list;
+    std::uint32_t bits[2 * kSelectWords];
+  } u;
+  std::int32_t out[kMaxKeys];
+};
+static_assert(sizeof(TopKLds) <= 65536 - 256, "a selection block's LDS");
+
+/// The top 12 bits of the k-th largest key: a histogram of the keys that
+/// for_each(f) hands out as f(index, key), then the bin (prefix, mask), the
+/// count still needed inside it and its size.
+template<class ForEach>
+__device__ __forceinline__ void SelectTop12(ForEach&& for_each, int k, TopKLds& s) {
+  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
+#pragma unroll
+  for (int r = 0; r < 4096 / kTopKThreads; ++r)
+    s.u.hist12[r * kTopKThreads + threadIdx.x] = 0u;
+  if (threadIdx.x == 0)
+    s.need = static_cast<std::uint32_t>(k);
+  __syncthreads();
+  for_each([&](std::int32_t, std::uint32_t key) {
+    atomicAdd(&s.u.hist12[key >> 20], 1u);
+  });
+  __syncthreads();
+  const int b0 = 4095 - 4 * static_cast<int>(threadIdx.x);
+  std::uint32_t v[4], sum = 0u;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[j] = s.u.hist12[b0 - j];
+    sum += v[j];
+  }
+  std::uint32_t incl = sum;
+#pragma unroll
+  for (int off = 1; off < kWave; off *= 2) {
+    const std::uint32_t tmp = __shfl_up(incl, off, kWave);
+    if (lane >= off)
+      incl += tmp;
+  }
+  const std::uint32_t excl = incl - sum;
+  if (lane == kWave - 1)
+    s.scan[wave] = incl;
+  __syncthreads();
+  if (wave == 0) {
+    const std::uint32_t ws = s.scan[lane];
+    std::uint32_t wi = ws;
+#pragma unroll
+    for (int off = 1; off < kWave; off *= 2) {
+      const std::uint32_t tmp = __shfl_up(wi, off, kWave);
+      if (lane >= off)
+        wi += tmp;
+    }
+    const std::uint32_t want = s.need;
+    const auto reach = static_cast<std::uint32_t>(__ballot(wi >= want));
+    if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
+      s.win = static_cast<std::uint32_t>(lane);
+      s.need = want - (wi - ws);
+    }
+  }
+  __syncthreads();
+  if (wave == static_cast<int>(s.win)) {
+    const std::uint32_t want = s.need;
+    const auto reach = static_cast<std::uint32_t>(__ballot(incl >= want));
+    if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
+      std::uint32_t acc = excl;
+      int b = b0 - 3;
+      std::uint32_t c = v[3];
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        if (acc + v[j] >= want) {
+          b = b0 - j;
+          c = v[j];
+          break;
+        }
+        acc += v[j];
+      }
+      s.need = want - acc;
+      s.cnt = c;
+      s.prefix = static_cast<std::uint32_t>(b) << 20;
+      s.mask = 0xFFF00000u;
+    }
+  }
+  __syncthreads();
+}
+
+/// The rest of the selection: the key's other 20 bits in three radix passes,
+/// then every key above it and the lowest-index ties to out, in ascending
+/// index order. for_each hands out at least every key in or above the bin;
+/// indices are below n.
+template<class ForEach>
+__device__ __forceinline__ void SelectRest(ForEach&& for_each, int n, TopKLds& s,
+                                  std::int32_t* out) {
+  std::uint32_t* const h = s.hist[threadIdx.x / kWave & 1];
   constexpr int kShifts[3] = {12, 4, 0};
   constexpr std::uint32_t kMasks[3] = {255u, 255u, 15u};
 #pragma unroll
   for (int pass = 0; pass < 3; ++pass) {
     const int shift = kShifts[pass];
     const std::uint32_t bmask = kMasks[pass];
-    clear();
-    const std::uint32_t prefix = s_prefix, mask = s_mask;
-    ForTopKKeys(sr, n, [&](std::uint32_t key) {
+    if (threadIdx.x < 512)
+      s.hist[threadIdx.x >> 8][threadIdx.x & 255] = 0u;
+    __syncthreads();
+    const std::uint32_t prefix = s.prefix, mask = s.mask;
+    for_each([&](std::int32_t, std::uint32_t key) {
       if ((key & mask) == prefix)
-        atomicAdd(&h_w[(key >> shift) & bmask], 1u);
+        atomicAdd(&h[(key >> shift) & bmask], 1u);
     });
-    pick(shift, bmask);
+    __syncthreads();
+    if (threadIdx.x < 256)
+      s.hist[0][threadIdx.x] += s.hist[1][threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kWave)
+      TopKPickBin(s.hist[0], s.need, s.bin, s.cnt);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      s.prefix |= s.bin << shift;
+      s.mask |= bmask << shift;
+    }
+    __syncthreads();
   }
-  const std::uint32_t pivot = s_prefix;
-  const std::uint32_t ties = s_need;  // ties to take, lowest index first
-  std::uint32_t base = 0, tie_base = 0;
-  row_chunks([&](int i, std::uint32_t key) {
-    chunk(i < n && key > pivot, i < n && key == pivot, ties, base, tie_base,
-          [&](std::uint32_t pos) { out[pos] = i; });
-  });
+  const std::uint32_t pivot = s.prefix, ties = s.need;
+  WriteSelection(
+      [&](auto&& mark) {
+        for_each([&](std::int32_t index, std::uint32_t key) {
+          mark(index, key > pivot, key == pivot);
+        });
+      },
+      s.cnt == ties, ties, n, s.u.bits, s.scan, s.out, out);
+}
+
+/// SelectRest from the LDS list's `len` entries. They move to registers first:
+/// the bitmaps take the list's place.
+__device__ __forceinline__ void SelectFromList(int len, int n, TopKLds& s,
+                                      std::int32_t* out) {
+  constexpr int kHeld = kTopKList / kTopKThreads;
+  std::uint32_t key[kHeld];
+  std::int32_t idx[kHeld];
+#pragma unroll
+  for (int r = 0; r < kHeld; ++r) {
+    const int j = r * kTopKThreads + threadIdx.x;
+    key[r] = j < len ? s.u.list.key[j] : 0u;
+    idx[r] = j < len ? s.u.list.idx[j] : 0;
+  }
+  __syncthreads();
+  SelectRest(
+      [&](auto&& f) {
+#pragma unroll
+        for (int r = 0; r < kHeld; ++r)
+          if (r * kTopKThreads + static_cast<int>(threadIdx.x) < len)
+            f(idx[r], key[r]);
+      },
+      n, s, out);
+}
+
+/// f(index, key) for the thread's share of a row of n scores: four
+/// neighbours of every 4,096.
+template<class F>
+__device__ inline void ForRowKeys(const float* sr, int n, F&& f) {
+  for (int i = 4 * threadIdx.x; i < n; i += 4 * kTopKThreads) {
+    const float4 v = *reinterpret_cast<const float4*>(sr + i);
+    f(i, OrderedKey(v.x));
+    if (i + 1 < n)
+      f(i + 1, OrderedKey(v.y));
+    if (i + 2 < n)
+      f(i + 2, OrderedKey(v.z));
+    if (i + 3 < n)
+      f(i + 3, OrderedKey(v.w));
+  }
+}
+
+/// One block (1024 threads) per row: radix-select the k-th largest key over
+/// the causal prefix, then write every key above it and the lowest-index
+/// ties in ascending index order. A row of up to 16,384 keys is read once,
+/// into registers. A longer one is read twice, the second time to list every
+/// key at or above the first pass's bin in LDS (when they do not fit, the
+/// other passes read the row too). Rows are aligned to 16 bytes and padded
+/// to a multiple of four scores.
+__global__ __launch_bounds__(kTopKThreads) void TopKKernel(
+    const float* __restrict__ score, int ld, int pos0, int k,
+    std::int32_t* __restrict__ sel, std::int32_t* __restrict__ count) {
+  __shared__ TopKLds s;
+  const int t = blockIdx.x;
+  const int n = pos0 + t + 1;
+  const float* sr = score + static_cast<std::size_t>(t) * ld;
+  std::int32_t* out = sel + static_cast<std::size_t>(t) * k;
   if (threadIdx.x == 0)
-    count[t] = static_cast<std::int32_t>(base);
+    count[t] = min(n, k);
+  if (n <= k) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+      out[i] = i;
+    return;
+  }
+  constexpr int kHeld = 4;
+  if (n <= kHeld * 4 * kTopKThreads) {
+    std::uint32_t key[kHeld][4];
+#pragma unroll
+    for (int r = 0; r < kHeld; ++r) {
+      const int i = 4 * (r * kTopKThreads + threadIdx.x);
+      float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (i < n)
+        v = *reinterpret_cast<const float4*>(sr + i);
+      key[r][0] = OrderedKey(v.x);
+      key[r][1] = OrderedKey(v.y);
+      key[r][2] = OrderedKey(v.z);
+      key[r][3] = OrderedKey(v.w);
+    }
+    const auto held = [&](auto&& f) {
+#pragma unroll
+      for (int r = 0; r < kHeld; ++r)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int i = 4 * (r * kTopKThreads + threadIdx.x) + j;
+          if (i < n)
+            f(i, key[r][j]);
+        }
+    };
+    SelectTop12(held, k, s);
+    SelectRest(held, n, s, out);
+    return;
+  }
+  const auto row = [&](auto&& f) { ForRowKeys(sr, n, f); };
+  SelectTop12(row, k, s);
+  // The keys above the bin are all taken (k - need of them).
+  if (k - static_cast<int>(s.need) + static_cast<int>(s.cnt) > kTopKList) {
+    SelectRest(row, n, s, out);
+    return;
+  }
+  const std::uint32_t top = s.prefix;
+  if (threadIdx.x == 0)
+    s.len = 0u;
+  __syncthreads();
+  const std::uint32_t below = (1u << (threadIdx.x % kWave)) - 1u;
+  const int n_end = (n + 4 * kTopKThreads - 1) & ~(4 * kTopKThreads - 1);
+  for (int i = 4 * threadIdx.x; i < n_end; i += 4 * kTopKThreads) {
+    float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (i < n)
+      v = *reinterpret_cast<const float4*>(sr + i);
+    const std::uint32_t key[4] = {OrderedKey(v.x), OrderedKey(v.y),
+                                  OrderedKey(v.z), OrderedKey(v.w)};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const bool hit = i + j < n && key[j] >= top;
+      const auto hits = static_cast<std::uint32_t>(__ballot(hit));
+      if (hits == 0u)
+        continue;
+      std::uint32_t at = 0u;
+      if (threadIdx.x % kWave == 0)
+        at = atomicAdd(&s.len, static_cast<std::uint32_t>(__popc(hits)));
+      at = __shfl(at, 0, kWave) + __popc(hits & below);
+      if (hit) {
+        s.u.list.key[at] = key[j];
+        s.u.list.idx[at] = i + j;
+      }
+    }
+  }
+  __syncthreads();
+  SelectFromList(static_cast<int>(s.len), n, s, out);
 }
 
 constexpr int kTopKSplits = 32;
@@ -1484,245 +1319,36 @@ __global__ __launch_bounds__(kTopKSplitThreads) void TopKSplitCollectKernel(
   }
 }
 
-/// Multi-block decode TopK finish: grid (rows), 1024 threads. Runs the exact
-/// same 3 radix passes + tie handling + BitonicSortI32<kMaxKeys> as TopKKernel
-/// over the <= kTopKList collected candidates (falling back to exact row scan
-/// if !in_lds or total_ties > 4096).
+/// Multi-block decode TopK, last step: one block a row selects from the
+/// collected keys, or from the whole row when they did not fit.
 __global__ __launch_bounds__(kTopKThreads) void TopKSplitFinishKernel(
     const float* __restrict__ score, int ld, int pos0, int k,
     std::int32_t* __restrict__ sel, std::int32_t* __restrict__ count,
     const TopKSplitScratch* __restrict__ scratch) {
-  __shared__ std::uint32_t hist[2][256];
-  __shared__ std::uint32_t s_prefix, s_mask, s_need, s_bin, s_cnt, s_len, s_gt,
-      s_ties;
-  __shared__ std::uint32_t scan[64];
-  __shared__ std::uint32_t lkey[kTopKList];
-  __shared__ std::int32_t lidx[kTopKList];
-  __shared__ std::int32_t s_out[kMaxKeys];
-  static_assert(sizeof(hist) + sizeof(scan) + sizeof(lkey) + sizeof(lidx) +
-                        sizeof(s_out) + 32 <=
-                    65536,
-                "TopKSplitFinishKernel LDS");
+  __shared__ TopKLds s;
   const int t = blockIdx.x;
   const int n = pos0 + t + 1;
   const float* sr = score + static_cast<std::size_t>(t) * ld;
   std::int32_t* out = sel + static_cast<std::size_t>(t) * k;
   const TopKSplitScratch* sc = &scratch[t];
-  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const std::uint32_t below = (1u << lane) - 1u;
-  std::uint32_t* h_w = hist[wave & 1];
-  std::uint32_t* wave_ties = scan;
-  std::uint32_t* wave_take = scan + 32;
   if (threadIdx.x == 0) {
-    s_prefix = sc->top;
-    s_mask = 0xFFF00000u;
-    s_need = sc->need;
+    s.prefix = sc->top;
+    s.mask = 0xFFF00000u;
+    s.need = sc->need;
+    count[t] = k;
   }
-  __syncthreads();
-  const auto pick = [&](int shift, std::uint32_t bmask) {
+  if (sc->in_lds == 0u) {
     __syncthreads();
-    if (threadIdx.x < 256)
-      hist[0][threadIdx.x] += hist[1][threadIdx.x];
-    __syncthreads();
-    if (threadIdx.x < kWave)
-      TopKPickBin(hist[0], s_need, s_bin, s_cnt);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      s_prefix |= s_bin << shift;
-      s_mask |= bmask << shift;
-    }
-    __syncthreads();
-  };
-  const auto clear = [&] {
-    if (threadIdx.x < 512)
-      hist[threadIdx.x >> 8][threadIdx.x & 255] = 0u;
-    __syncthreads();
-  };
-  const auto chunk = [&](bool gt, bool eq, std::uint32_t ties,
-                         std::uint32_t& base, std::uint32_t& tie_base,
-                         auto&& emit) {
-    const std::uint32_t eq_mask = static_cast<std::uint32_t>(__ballot(eq));
-    if (lane == 0)
-      wave_ties[wave] = __popc(eq_mask);
-    __syncthreads();
-    std::uint32_t tie_rank = tie_base + __popc(eq_mask & below);
-    std::uint32_t chunk_ties = 0;
-    for (int w = 0; w < 32; ++w) {
-      const std::uint32_t c = wave_ties[w];
-      if (w < wave)
-        tie_rank += c;
-      chunk_ties += c;
-    }
-    const bool take = gt || (eq && tie_rank < ties);
-    const std::uint32_t take_mask = static_cast<std::uint32_t>(__ballot(take));
-    if (lane == 0)
-      wave_take[wave] = __popc(take_mask);
-    __syncthreads();
-    std::uint32_t pos = base + __popc(take_mask & below);
-    std::uint32_t chunk_taken = 0;
-    for (int w = 0; w < 32; ++w) {
-      const std::uint32_t c = wave_take[w];
-      if (w < wave)
-        pos += c;
-      chunk_taken += c;
-    }
-    if (take)
-      emit(pos);
-    __syncthreads();
-    base += chunk_taken;
-    tie_base += chunk_ties;
-  };
-  const auto row_chunks = [&](auto&& per_key) {
-    std::uint32_t key =
-        static_cast<int>(threadIdx.x) < n ? OrderedKey(sr[threadIdx.x]) : 0u;
-    for (int c = 0; c * 1024 < n; ++c) {
-      const int i = c * 1024 + threadIdx.x;
-      const int nx = i + 1024;
-      const std::uint32_t next = nx < n ? OrderedKey(sr[nx]) : 0u;
-      per_key(i, key);
-      key = next;
-    }
-  };
-  constexpr int kShifts[3] = {12, 4, 0};
-  constexpr std::uint32_t kMasks[3] = {255u, 255u, 15u};
-  if (sc->in_lds != 0u) {
-    const int nl = static_cast<int>(sc->cand_len);
-    for (int j = threadIdx.x; j < nl; j += kTopKThreads) {
-      lkey[j] = sc->cand_key[j];
-      lidx[j] = sc->cand_idx[j];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int pass = 0; pass < 3; ++pass) {
-      const int shift = kShifts[pass];
-      const std::uint32_t bmask = kMasks[pass];
-      clear();
-      const std::uint32_t prefix = s_prefix, mask = s_mask;
-      for (int j = threadIdx.x; j < nl; j += blockDim.x) {
-        const std::uint32_t key = lkey[j];
-        if ((key & mask) == prefix)
-          atomicAdd(&h_w[(key >> shift) & bmask], 1u);
-      }
-      pick(shift, bmask);
-    }
-    const std::uint32_t pivot = s_prefix, ties = s_need;
-    if (threadIdx.x == 0) {
-      s_gt = 0u;
-      s_ties = 0u;
-    }
-    __syncthreads();
-    constexpr int kMaxPerThread = kTopKList / kTopKThreads;
-    std::int32_t my_idx[kMaxPerThread];
-    std::uint8_t my_cls[kMaxPerThread];
-    std::uint32_t my_ties = 0u;
-#pragma unroll
-    for (int r = 0; r < kMaxPerThread; ++r) {
-      const int j = r * kTopKThreads + threadIdx.x;
-      if (j < nl) {
-        const std::uint32_t key = lkey[j];
-        my_idx[r] = lidx[j];
-        my_cls[r] = key > pivot ? 1u : (key == pivot ? 2u : 0u);
-        my_ties += (my_cls[r] == 2u);
-      } else {
-        my_idx[r] = 0;
-        my_cls[r] = 0u;
-      }
-    }
-    const std::uint32_t tie_wave_sum = [&] {
-      std::uint32_t s = my_ties;
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1)
-        s += __shfl_xor(s, o, kWave);
-      return s;
-    }();
-    if (lane == 0 && tie_wave_sum != 0u)
-      atomicAdd(&s_ties, tie_wave_sum);
-    __syncthreads();
-    const std::uint32_t total_ties = s_ties;
-    const auto push_out = [&](std::int32_t idx, bool hit) {
-      const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-      if (mask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_gt, static_cast<std::uint32_t>(__popc(mask)));
-        b = __shfl(b, 0, kWave);
-        if (hit)
-          s_out[b + __popc(mask & below)] = idx;
-      }
-    };
-    if (total_ties == ties) {
-#pragma unroll
-      for (int r = 0; r < kMaxPerThread; ++r)
-        push_out(my_idx[r], my_cls[r] != 0u);
-    } else if (total_ties <= 4096u) {
-      if (threadIdx.x == 0)
-        s_len = 0u;
-      __syncthreads();
-      std::int32_t* tie_arr = reinterpret_cast<std::int32_t*>(lkey);
-      const auto push_tie = [&](std::int32_t idx, bool hit) {
-        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-        if (mask != 0u) {
-          std::uint32_t b = 0u;
-          if (lane == 0)
-            b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(mask)));
-          b = __shfl(b, 0, kWave);
-          if (hit)
-            tie_arr[b + __popc(mask & below)] = idx;
-        }
-      };
-#pragma unroll
-      for (int r = 0; r < kMaxPerThread; ++r) {
-        push_out(my_idx[r], my_cls[r] == 1u);
-        push_tie(my_idx[r], my_cls[r] == 2u);
-      }
-      __syncthreads();
-      for (int j = static_cast<int>(total_ties) + threadIdx.x; j < 4096;
-           j += kTopKThreads)
-        tie_arr[j] = 0x7fffffff;
-      __syncthreads();
-      BitonicSortI32<4096>(tie_arr);
-      const std::uint32_t gt_cnt = s_gt;
-      for (int j = threadIdx.x; j < static_cast<int>(ties); j += kTopKThreads)
-        s_out[gt_cnt + j] = tie_arr[j];
-    } else {
-      std::uint32_t base = 0, tie_base = 0;
-      row_chunks([&](int i, std::uint32_t key) {
-        chunk(i < n && key > pivot, i < n && key == pivot, ties, base, tie_base,
-              [&](std::uint32_t pos) { out[pos] = i; });
-      });
-      if (threadIdx.x == 0)
-        count[t] = static_cast<std::int32_t>(base);
-      return;
-    }
-    __syncthreads();
-    BitonicSortI32<kMaxKeys>(s_out);
-    out[threadIdx.x] = s_out[threadIdx.x];
-    out[threadIdx.x + 1024] = s_out[threadIdx.x + 1024];
-    if (threadIdx.x == 0)
-      count[t] = kMaxKeys;
+    SelectRest([&](auto&& f) { ForRowKeys(sr, n, f); }, n, s, out);
     return;
   }
-#pragma unroll
-  for (int pass = 0; pass < 3; ++pass) {
-    const int shift = kShifts[pass];
-    const std::uint32_t bmask = kMasks[pass];
-    clear();
-    const std::uint32_t prefix = s_prefix, mask = s_mask;
-    ForTopKKeys(sr, n, [&](std::uint32_t key) {
-      if ((key & mask) == prefix)
-        atomicAdd(&h_w[(key >> shift) & bmask], 1u);
-    });
-    pick(shift, bmask);
+  const int len = static_cast<int>(sc->cand_len);
+  for (int j = threadIdx.x; j < len; j += kTopKThreads) {
+    s.u.list.key[j] = sc->cand_key[j];
+    s.u.list.idx[j] = sc->cand_idx[j];
   }
-  const std::uint32_t pivot = s_prefix;
-  const std::uint32_t ties = s_need;
-  std::uint32_t base = 0, tie_base = 0;
-  row_chunks([&](int i, std::uint32_t key) {
-    chunk(i < n && key > pivot, i < n && key == pivot, ties, base, tie_base,
-          [&](std::uint32_t pos) { out[pos] = i; });
-  });
-  if (threadIdx.x == 0)
-    count[t] = static_cast<std::int32_t>(base);
+  __syncthreads();
+  SelectFromList(len, n, s, out);
 }
 
 /// Stage 1 of filtered long-context prefill indexer: score `n_sample_tiles`
@@ -1742,8 +1368,8 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaSampleKernel(
     const int tt = i >> 7;
     const int d = (i & 127) * 4;
     const float4 v = *reinterpret_cast<const float4*>(
-        q + static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads *
-                kIdxDim +
+        q +
+        static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads * kIdxDim +
         d);
     qs[tt][d + 0] = static_cast<_Float16>(v.x);
     qs[tt][d + 1] = static_cast<_Float16>(v.y);
@@ -1769,12 +1395,11 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaSampleKernel(
     else if (g >= n_sample_tiles - 256)
       key_tile = p0_tiles - (n_sample_tiles - g);
     else
-      key_tile = 256 + static_cast<int>(
-                           (static_cast<std::int64_t>(g - 256) * mid_src) /
-                           mid_dst);
+      key_tile =
+          256 + static_cast<int>(
+                    (static_cast<std::int64_t>(g - 256) * mid_src) / mid_dst);
     const int k0 = key_tile * 16;
-    const __half* kr =
-        keys + static_cast<std::size_t>(k0 + ln) * kIdxDim;
+    const __half* kr = keys + static_cast<std::size_t>(k0 + ln) * kIdxDim;
     v16h b[kIdxDim / 16];
 #pragma unroll
     for (int st = 0; st < kIdxDim / 16; ++st)
@@ -1800,8 +1425,8 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaSampleKernel(
         total1[e] = fmaf(fmaxf(acc1[e], 0.0f), w1, total1[e]);
       }
     }
-    float* sp = score + static_cast<std::size_t>(row_base) * ld_sample +
-                g * 16 + ln;
+    float* sp =
+        score + static_cast<std::size_t>(row_base) * ld_sample + g * 16 + ln;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       if (row_base + 2 * e < rows)
@@ -1957,8 +1582,8 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
     const int tt = i >> 7;
     const int d = (i & 127) * 4;
     const float4 v = *reinterpret_cast<const float4*>(
-        q + static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads *
-                kIdxDim +
+        q +
+        static_cast<std::size_t>(min(t0 + tt, rows - 1)) * kIdxHeads * kIdxDim +
         d);
     qs[tt][d + 0] = static_cast<_Float16>(v.x);
     qs[tt][d + 1] = static_cast<_Float16>(v.y);
@@ -1972,8 +1597,7 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
   if (tid < kIdxTileTokens) {
     const std::uint32_t lk = lb[min(t0 + tid, rows - 1)];
     lbs[tid] = lk;
-    lbf[tid] =
-        __uint_as_float((lk & 0x80000000u) ? (lk & 0x7FFFFFFFu) : ~lk);
+    lbf[tid] = __uint_as_float((lk & 0x80000000u) ? (lk & 0x7FFFFFFFu) : ~lk);
     lds_cnt[tid] = 0u;
   }
   __syncthreads();
@@ -1981,8 +1605,8 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
   const int n_kblocks =
       (min(n_kv, last_key + 1) + kIdxTileKeys - 1) / kIdxTileKeys;
   const int n_tiles_per_wave = kIdxTileKeys / 16 / 8;  // 4
-  const auto load_b2 = [&](int k0a, v16h (&b0)[kIdxDim / 16],
-                           v16h (&b1)[kIdxDim / 16]) {
+  const auto load_b2 = [&](int k0a, v16h(&b0)[kIdxDim / 16],
+                           v16h(&b1)[kIdxDim / 16]) {
     const __half* kra =
         keys + static_cast<std::size_t>(min(k0a + ln, n_kv - 1)) * kIdxDim;
     const __half* krb =
@@ -2020,14 +1644,14 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
             const v16h a1 = *reinterpret_cast<const v16h*>(
                 &qs[16 + ln][h * kIdxDim + st * 16]);
             __builtin_amdgcn_sched_barrier(0);
-            acc0a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0[st],
-                                                               acc0a);
-            acc0b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1[st],
-                                                               acc0b);
-            acc1a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0[st],
-                                                               acc1a);
-            acc1b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1[st],
-                                                               acc1b);
+            acc0a =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0[st], acc0a);
+            acc0b =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1[st], acc0b);
+            acc1a =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0[st], acc1a);
+            acc1b =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1[st], acc1b);
             __builtin_amdgcn_sched_barrier(0);
           }
 #pragma unroll
@@ -2142,9 +1766,9 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeSampleKernel(
     else if (g >= n_sample_tiles - 256)
       key_tile = p0_tiles - (n_sample_tiles - g);
     else
-      key_tile = 256 + static_cast<int>(
-                           (static_cast<std::int64_t>(g - 256) * mid_src) /
-                           mid_dst);
+      key_tile =
+          256 + static_cast<int>(
+                    (static_cast<std::int64_t>(g - 256) * mid_src) / mid_dst);
     const int k0 = key_tile * 16;
     const __half* kr = keys + static_cast<std::size_t>(k0 + ln) * kIdxDim;
     v16h b[kIdxDim / 16];
@@ -2212,8 +1836,7 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
   if (tid < 8) {
     const std::uint32_t lk = lb[min(tid, rows - 1)];
     lbs[tid] = lk;
-    lbf[tid] =
-        __uint_as_float((lk & 0x80000000u) ? (lk & 0x7FFFFFFFu) : ~lk);
+    lbf[tid] = __uint_as_float((lk & 0x80000000u) ? (lk & 0x7FFFFFFFu) : ~lk);
     lds_cnt[tid] = 0u;
   }
   __syncthreads();
@@ -2221,7 +1844,7 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
   const int n_kblocks =
       (min(n_kv, last_key + 1) + kIdxTileKeys - 1) / kIdxTileKeys;
   const int n_tiles_per_wave = kIdxTileKeys / 16 / 8;  // 4
-  const auto load_b = [&](int k0, v16h (&b)[kIdxDim / 16]) {
+  const auto load_b = [&](int k0, v16h(&b)[kIdxDim / 16]) {
     const __half* kr =
         keys + static_cast<std::size_t>(min(k0 + ln, n_kv - 1)) * kIdxDim;
 #pragma unroll
@@ -2257,10 +1880,10 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
           }
         }
         const int key = k0 + ln;
-        const int next_k0 = (tile + 1 < n_tiles_per_wave)
-                                ? (k0 + 16)
-                                : ((kb + kDecodeFilterSplits) * kIdxTileKeys +
-                                   wave * 4 * 16);
+        const int next_k0 =
+            (tile + 1 < n_tiles_per_wave)
+                ? (k0 + 16)
+                : ((kb + kDecodeFilterSplits) * kIdxTileKeys + wave * 4 * 16);
         if (next_k0 < n_kv && next_k0 <= last_key)
           load_b(next_k0, b);
         bool any = false;
@@ -2311,347 +1934,85 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
 }
 
 /// Stage 3: exact Top-2048 over the kSplits per-token candidate lists
-/// `cand[(t * kSplits + sp) * per_split + 0..split_count[...])`.
+/// `cand[(t * kSplits + sp) * per_split + 0..split_count[...])` of keys below
+/// n_kv. The lists are read as one: thread i takes the entries i + 1024 r of
+/// their concatenation, kBatch loads in flight, and up to kBatch * 1024
+/// candidates stay in registers for every pass.
 template<int kSplits>
 __global__ __launch_bounds__(kTopKThreads) void TopKCandKernel(
     const uint2* __restrict__ cand, int per_split,
     const std::uint32_t* __restrict__ split_count,
-    std::uint32_t* __restrict__ overflow, int k, std::int32_t* __restrict__ sel,
-    std::int32_t* __restrict__ count) {
-  __shared__ std::uint32_t hist[2][256];
-  __shared__ std::uint32_t s_prefix, s_mask, s_need, s_bin, s_cnt, s_len, s_win,
-      s_gt;
-  __shared__ std::uint32_t scan[32];
-  __shared__ int scnt[kSplits];
-  __shared__ std::uint32_t lkey[kTopKList];
-  __shared__ std::int32_t lidx[kTopKList];
-  __shared__ std::int32_t s_out[kMaxKeys];
-  static_assert(sizeof(hist) + sizeof(scan) + sizeof(scnt) + sizeof(lkey) +
-                        sizeof(lidx) + sizeof(s_out) + 32 <=
-                    65536,
-                "TopKCandKernel LDS");
-  static_assert(kTopKList >= 4096, "hist12 and tie_arr fit in lkey");
-  std::uint32_t* hist12 = lkey;
-  if (*overflow != 0u)
-    return;
+    std::uint32_t* __restrict__ overflow, int k, int n_kv,
+    std::int32_t* __restrict__ sel, std::int32_t* __restrict__ count) {
+  static_assert(kSplits <= 64 && (kSplits & (kSplits - 1)) == 0,
+                "binary search over the lists");
+  constexpr int kBatch = 16;
+  __shared__ TopKLds s;
+  __shared__ int first[kSplits];  // each list's first entry
   const int t = blockIdx.x;
-  if (threadIdx.x < kSplits)
-    scnt[threadIdx.x] = static_cast<int>(split_count[t * kSplits + threadIdx.x]);
-  __syncthreads();
-  int total_n = 0;
-  for (int sp = 0; sp < kSplits; ++sp) {
-    if (scnt[sp] > per_split) {
-      if (threadIdx.x == 0)
-        *overflow = 1u;
-      return;
-    }
-    total_n += scnt[sp];
-  }
-  if (total_n < k || k != kMaxKeys) {
-    if (threadIdx.x == 0)
-      *overflow = 1u;
-    return;
-  }
-  std::int32_t* out = sel + static_cast<std::size_t>(t) * k;
   const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  const std::uint32_t below = (1u << lane) - 1u;
-  for (int i = threadIdx.x; i < 4096; i += kTopKThreads)
-    hist12[i] = 0u;
-  if (threadIdx.x == 0)
-    s_need = static_cast<std::uint32_t>(k);
-  __syncthreads();
-  for (int sp = 0; sp < kSplits; ++sp) {
-    const uint2* cr =
-        cand + (static_cast<std::size_t>(t) * kSplits + sp) * per_split;
-    const int n = scnt[sp];
-    for (int i = threadIdx.x; i < n; i += kTopKThreads)
-      atomicAdd(&hist12[cr[i].x >> 20], 1u);
-  }
-  __syncthreads();
-  const int b0 = 4095 - 4 * threadIdx.x;
-  std::uint32_t v[4], sum = 0u;
+  const uint2* const lists =
+      cand + static_cast<std::size_t>(t) * kSplits * per_split;
+  int total_n = 0, longest = 0;
+  {
+    int own[(kSplits + kWave - 1) / kWave];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    v[j] = hist12[b0 - j];
-    sum += v[j];
-  }
-  std::uint32_t incl = sum;
-#pragma unroll
-  for (int off = 1; off < kWave; off *= 2) {
-    const std::uint32_t tmp = __shfl_up(incl, off, kWave);
-    if (lane >= off)
-      incl += tmp;
-  }
-  const std::uint32_t excl = incl - sum;
-  if (lane == kWave - 1)
-    scan[wave] = incl;
-  __syncthreads();
-  if (wave == 0) {
-    const std::uint32_t ws = scan[lane];
-    std::uint32_t wi = ws;
-#pragma unroll
-    for (int off = 1; off < kWave; off *= 2) {
-      const std::uint32_t tmp = __shfl_up(wi, off, kWave);
-      if (lane >= off)
-        wi += tmp;
+    for (int j = 0; j < (kSplits + kWave - 1) / kWave; ++j) {
+      const int sp = j * kWave + lane;
+      own[j] = sp < kSplits ? static_cast<int>(split_count[t * kSplits + sp])
+                            : 0;
     }
-    const std::uint32_t want = s_need;
-    const auto reach = static_cast<std::uint32_t>(__ballot(wi >= want));
-    if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
-      s_win = static_cast<std::uint32_t>(lane);
-      s_need = want - (wi - ws);
+#pragma unroll
+    for (int j = 0; j < (kSplits + kWave - 1) / kWave; ++j) {
+      int incl = own[j], most = own[j];
+#pragma unroll
+      for (int off = 1; off < kWave; off *= 2) {
+        const int v = __shfl_up(incl, off, kWave);
+        if (lane >= off)
+          incl += v;
+        most = max(most, __shfl_xor(most, off, kWave));
+      }
+      if (wave == 0 && j * kWave + lane < kSplits)
+        first[j * kWave + lane] = total_n + incl - own[j];
+      total_n += __shfl(incl, kWave - 1, kWave);
+      longest = max(longest, most);
     }
   }
-  __syncthreads();
-  if (wave == static_cast<int>(s_win)) {
-    const std::uint32_t want = s_need;
-    const auto reach = static_cast<std::uint32_t>(__ballot(incl >= want));
-    if (lane == (reach != 0 ? __ffs(reach) - 1 : kWave - 1)) {
-      std::uint32_t acc = excl;
-      int b = b0 - 3;
-      std::uint32_t c = v[3];
-#pragma unroll
-      for (int j = 0; j < 3; ++j) {
-        if (acc + v[j] >= want) {
-          b = b0 - j;
-          c = v[j];
-          break;
-        }
-        acc += v[j];
-      }
-      s_need = want - acc;
-      s_bin = static_cast<std::uint32_t>(b);
-      s_cnt = c;
-      s_prefix = static_cast<std::uint32_t>(b) << 20;
-      s_mask = 0xFFF00000u;
-    }
-  }
-  __syncthreads();
-  const bool in_lds =
-      k - static_cast<int>(s_need) + static_cast<int>(s_cnt) <= kTopKList;
-  std::uint32_t* h_w = hist[wave & 1];
-  constexpr int kShifts[3] = {12, 4, 0};
-  constexpr std::uint32_t kMasks[3] = {255u, 255u, 15u};
-  if (in_lds) {
-    const std::uint32_t top = s_prefix;
-    if (threadIdx.x == 0)
-      s_len = 0u;
-    __syncthreads();
-    for (int sp = 0; sp < kSplits; ++sp) {
-      const uint2* cr =
-          cand + (static_cast<std::size_t>(t) * kSplits + sp) * per_split;
-      const int n = scnt[sp];
-      const int n_end = (n + kTopKThreads - 1) & ~(kTopKThreads - 1);
-      for (int i = threadIdx.x; i < n_end; i += kTopKThreads) {
-        const bool valid = i < n;
-        const uint2 e = valid ? cr[i] : make_uint2(0u, 0u);
-        const bool hit = valid && e.x >= top;
-        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(hit));
-        if (mask != 0u) {
-          std::uint32_t b = 0u;
-          if (lane == 0)
-            b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(mask)));
-          b = __shfl(b, 0, kWave);
-          if (hit) {
-            const std::uint32_t pos = b + __popc(mask & below);
-            lkey[pos] = e.x;
-            lidx[pos] = static_cast<std::int32_t>(e.y);
-          }
-        }
-      }
-    }
-    __syncthreads();
-    const int nl = static_cast<int>(s_len);
-#pragma unroll
-    for (int pass = 0; pass < 3; ++pass) {
-      const int shift = kShifts[pass];
-      const std::uint32_t bmask = kMasks[pass];
-      if (threadIdx.x < 512)
-        hist[threadIdx.x >> 8][threadIdx.x & 255] = 0u;
-      __syncthreads();
-      const std::uint32_t prefix = s_prefix, mask = s_mask;
-      for (int j = threadIdx.x; j < nl; j += kTopKThreads) {
-        const std::uint32_t key = lkey[j];
-        if ((key & mask) == prefix)
-          atomicAdd(&h_w[(key >> shift) & bmask], 1u);
-      }
-      __syncthreads();
-      if (threadIdx.x < 256)
-        hist[0][threadIdx.x] += hist[1][threadIdx.x];
-      __syncthreads();
-      if (threadIdx.x < kWave)
-        TopKPickBin(hist[0], s_need, s_bin, s_cnt);
-      __syncthreads();
-      if (threadIdx.x == 0) {
-        s_prefix |= s_bin << shift;
-        s_mask |= bmask << shift;
-      }
-      __syncthreads();
-    }
-    const std::uint32_t pivot = s_prefix;
-    const std::uint32_t ties = s_need;
-    const std::uint32_t total_ties = s_cnt;
-    if (total_ties > 4096u) {
-      if (threadIdx.x == 0)
-        *overflow = 1u;
-      return;
-    }
-    constexpr int kMaxPerThread =
-        (kTopKList + kTopKThreads - 1) / kTopKThreads;
-    std::uint8_t my_cls[kMaxPerThread];
-    std::int32_t my_idx[kMaxPerThread];
-#pragma unroll
-    for (int r = 0; r < kMaxPerThread; ++r) {
-      const int j = threadIdx.x + r * kTopKThreads;
-      if (j < nl) {
-        const std::uint32_t key = lkey[j];
-        my_cls[r] = key > pivot ? 1u : (key == pivot ? 2u : 0u);
-        my_idx[r] = lidx[j];
-      } else {
-        my_cls[r] = 0u;
-        my_idx[r] = 0;
-      }
-    }
-    __syncthreads();
-    auto* tie_arr = reinterpret_cast<std::int32_t*>(lkey);
+  if (*overflow != 0u || longest > per_split || total_n < k || k != kMaxKeys) {
     if (threadIdx.x == 0) {
-      s_gt = 0u;
-      s_len = 0u;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int r = 0; r < kMaxPerThread; ++r) {
-      const bool is_gt = my_cls[r] == 1u;
-      const bool is_eq = my_cls[r] == 2u;
-      const std::uint32_t gmask = static_cast<std::uint32_t>(__ballot(is_gt));
-      if (gmask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_gt, static_cast<std::uint32_t>(__popc(gmask)));
-        b = __shfl(b, 0, kWave);
-        if (is_gt)
-          s_out[b + __popc(gmask & below)] = my_idx[r];
-      }
-      const std::uint32_t emask = static_cast<std::uint32_t>(__ballot(is_eq));
-      if (emask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(emask)));
-        b = __shfl(b, 0, kWave);
-        if (is_eq)
-          tie_arr[b + __popc(emask & below)] = my_idx[r];
-      }
-    }
-    __syncthreads();
-    const std::uint32_t gt_cnt = s_gt;
-    if (total_ties > ties) {
-      for (int j = static_cast<int>(total_ties) + threadIdx.x; j < 4096;
-           j += kTopKThreads)
-        tie_arr[j] = 0x7fffffff;
-      __syncthreads();
-      BitonicSortI32<4096>(tie_arr);
-    }
-    for (int j = threadIdx.x; j < static_cast<int>(ties); j += kTopKThreads)
-      s_out[gt_cnt + j] = tie_arr[j];
-    __syncthreads();
-    BitonicSortI32<kMaxKeys>(s_out);
-    out[threadIdx.x] = s_out[threadIdx.x];
-    out[threadIdx.x + 1024] = s_out[threadIdx.x + 1024];
-    if (threadIdx.x == 0)
-      count[t] = kMaxKeys;
-    return;
-  }
-  // !in_lds: refine directly over `cand` (3 radix passes) without overflowing.
-#pragma unroll
-  for (int pass = 0; pass < 3; ++pass) {
-    const int shift = kShifts[pass];
-    const std::uint32_t bmask = kMasks[pass];
-    if (threadIdx.x < 512)
-      hist[threadIdx.x >> 8][threadIdx.x & 255] = 0u;
-    __syncthreads();
-    const std::uint32_t prefix = s_prefix, mask = s_mask;
-    for (int sp = 0; sp < kSplits; ++sp) {
-      const uint2* cr =
-          cand + (static_cast<std::size_t>(t) * kSplits + sp) * per_split;
-      const int n = scnt[sp];
-      for (int i = threadIdx.x; i < n; i += kTopKThreads) {
-        const std::uint32_t key = cr[i].x;
-        if ((key & mask) == prefix)
-          atomicAdd(&h_w[(key >> shift) & bmask], 1u);
-      }
-    }
-    __syncthreads();
-    if (threadIdx.x < 256)
-      hist[0][threadIdx.x] += hist[1][threadIdx.x];
-    __syncthreads();
-    if (threadIdx.x < kWave)
-      TopKPickBin(hist[0], s_need, s_bin, s_cnt);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      s_prefix |= s_bin << shift;
-      s_mask |= bmask << shift;
-    }
-    __syncthreads();
-  }
-  const std::uint32_t pivot = s_prefix;
-  const std::uint32_t ties = s_need;
-  const std::uint32_t total_ties = s_cnt;
-  if (total_ties > 4096u) {
-    if (threadIdx.x == 0)
+      count[t] = 0;
       *overflow = 1u;
+    }
     return;
   }
-  auto* tie_arr = reinterpret_cast<std::int32_t*>(lkey);
-  if (threadIdx.x == 0) {
-    s_gt = 0u;
-    s_len = 0u;
-  }
   __syncthreads();
-  for (int sp = 0; sp < kSplits; ++sp) {
-    const uint2* cr =
-        cand + (static_cast<std::size_t>(t) * kSplits + sp) * per_split;
-    const int n = scnt[sp];
-    const int n_end = (n + kTopKThreads - 1) & ~(kTopKThreads - 1);
-    for (int i = threadIdx.x; i < n_end; i += kTopKThreads) {
-      const bool valid = i < n;
-      const uint2 e = valid ? cr[i] : make_uint2(0u, 0u);
-      const bool is_gt = valid && e.x > pivot;
-      const bool is_eq = valid && e.x == pivot;
-      const std::uint32_t gmask = static_cast<std::uint32_t>(__ballot(is_gt));
-      if (gmask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_gt, static_cast<std::uint32_t>(__popc(gmask)));
-        b = __shfl(b, 0, kWave);
-        if (is_gt)
-          s_out[b + __popc(gmask & below)] = static_cast<std::int32_t>(e.y);
-      }
-      const std::uint32_t emask = static_cast<std::uint32_t>(__ballot(is_eq));
-      if (emask != 0u) {
-        std::uint32_t b = 0u;
-        if (lane == 0)
-          b = atomicAdd(&s_len, static_cast<std::uint32_t>(__popc(emask)));
-        b = __shfl(b, 0, kWave);
-        if (is_eq)
-          tie_arr[b + __popc(emask & below)] = static_cast<std::int32_t>(e.y);
-      }
+  uint2 e[kBatch];
+  const auto load = [&](int base) {
+#pragma unroll
+    for (int r = 0; r < kBatch; ++r) {
+      const int i = min(base + r * kTopKThreads + static_cast<int>(threadIdx.x),
+                        total_n - 1);
+      int sp = 0;  // the last list that starts at or before entry i
+#pragma unroll
+      for (int step = kSplits / 2; step > 0; step /= 2)
+        if (first[sp + step] <= i)
+          sp += step;
+      e[r] = lists[static_cast<std::size_t>(sp) * per_split + (i - first[sp])];
     }
-  }
-  __syncthreads();
-  const std::uint32_t gt_cnt = s_gt;
-  if (total_ties > ties) {
-    for (int j = static_cast<int>(total_ties) + threadIdx.x; j < 4096;
-         j += kTopKThreads)
-      tie_arr[j] = 0x7fffffff;
-    __syncthreads();
-    BitonicSortI32<4096>(tie_arr);
-  }
-  for (int j = threadIdx.x; j < static_cast<int>(ties); j += kTopKThreads)
-    s_out[gt_cnt + j] = tie_arr[j];
-  __syncthreads();
-  BitonicSortI32<kMaxKeys>(s_out);
-  out[threadIdx.x] = s_out[threadIdx.x];
-  out[threadIdx.x + 1024] = s_out[threadIdx.x + 1024];
+  };
+  load(0);
+  const auto for_each = [&](auto&& f) {
+    for (int base = 0; base < total_n; base += kBatch * kTopKThreads) {
+      if (total_n > kBatch * kTopKThreads)
+        load(base);
+#pragma unroll
+      for (int r = 0; r < kBatch; ++r)
+        if (base + r * kTopKThreads + static_cast<int>(threadIdx.x) < total_n)
+          f(static_cast<std::int32_t>(e[r].y), e[r].x);
+    }
+  };
+  SelectTop12(for_each, k, s);
+  SelectRest(for_each, n_kv, s, sel + static_cast<std::size_t>(t) * k);
   if (threadIdx.x == 0)
     count[t] = kMaxKeys;
 }
@@ -2922,8 +2283,8 @@ __device__ inline float MoeRowDot(const std::uint8_t* __restrict__ qs,
     const std::size_t i = Mxfp4Index(e, row, 4 * c, kRows, kb);
     const uint4* q = reinterpret_cast<const uint4*>(qs + i * 16);
     if constexpr (kE2) {
-      const unsigned cd = (c < 3) ? (pk.x >> (8 + 8 * c))
-                                  : (pk.y >> (8 * (c - 3)));
+      const unsigned cd =
+          (c < 3) ? (pk.x >> (8 + 8 * c)) : (pk.y >> (8 * (c - 3)));
 #pragma unroll
       for (int j = 0; j < 4; ++j)
         acc += Mxfp4Dot(q[j], base_e + ((cd >> (2 * j)) & 3u),
@@ -2949,31 +2310,81 @@ constexpr int kMoeUpWaves = 2, kMoeUpGroupWaves = 1, kMoeDownWaves = 16;
 /// Most (row, slot) entries of one expert a grouped MoE block runs.
 constexpr int kMoeGroup = 8;
 
-/// The entries of ids[0..n) a grouped MoE block runs, to `entry` (LDS):
-/// block `y` leads when entry y is occurrence 0, kMoeGroup, 2 kMoeGroup, ...
-/// of its expert, and then takes that occurrence and the next ones of the
-/// expert (at most kMoeGroup, ascending). Returns their count, 0 when y
-/// does not lead (uniform across the block).
+/// Most entries of a grouped MoE launch: kUsed experts of 16 rows.
+constexpr int kMoeEntries = 160;
+
+/// The entries of ids[0..n) (n <= kMoeEntries) a grouped MoE block runs, to
+/// `entry` (LDS): block `y` leads when entry y is occurrence 0, kMoeGroup,
+/// 2 kMoeGroup, ... of its expert, and then takes that occurrence and the
+/// next ones of the expert (at most kMoeGroup, ascending). Returns their
+/// count, 0 when y does not lead (uniform across the block).
+/// The short lists of up to four rows (M < kMoeGroup): one thread reads them.
+/// Longer ones held the blocks longer that way than their weights did: every
+/// wave finds the entries itself, all its loads in flight at once, and the
+/// waves store the same values.
 template<int M, bool kOneWave = false>
 __device__ inline int MoeGroupEntries(const std::int32_t* __restrict__ ids,
                                       int n, int y, int* entry, int* count) {
-  if (threadIdx.x == 0) {
-    const int e = ids[y];
-    int occ = 0;
-    for (int j = 0; j < y; ++j)
-      occ += ids[j] == e;
-    int m = 0;
-    if (occ % M == 0)
-      for (int j = y; j < n && m < M; ++j)
-        if (ids[j] == e)
-          entry[m++] = j;
-    *count = m;
+  if constexpr (M < kMoeGroup) {
+    if (threadIdx.x == 0) {
+      const int e = ids[y];
+      int occ = 0;
+      for (int j = 0; j < y; ++j)
+        occ += ids[j] == e;
+      int m = 0;
+      if (occ % M == 0)
+        for (int j = y; j < n && m < M; ++j)
+          if (ids[j] == e)
+            entry[m++] = j;
+      *count = m;
+    }
+    if constexpr (kOneWave)
+      __syncwarp();
+    else
+      __syncthreads();
+    return *count;
   }
-  if constexpr (kOneWave)
-    __syncwarp();
-  else
-    __syncthreads();
-  return *count;
+  constexpr int kWords = kMoeEntries / kWave;
+  static_assert(kMoeEntries % kWave == 0, "whole ballots");
+  const int lane = static_cast<int>(threadIdx.x) % kWave;
+  std::int32_t id[kWords];
+#pragma unroll
+  for (int i = 0; i < kWords; ++i)
+    id[i] = ids[min(i * kWave + lane, n - 1)];
+  const std::int32_t e = ids[y];
+  // Bit l of same[i]: entry 32 i + l is of expert e.
+  unsigned same[kWords];
+#pragma unroll
+  for (int i = 0; i < kWords; ++i)
+    same[i] = __builtin_amdgcn_ballot_w32(i * kWave + lane < n && id[i] == e);
+  // Occurrences before y, and from y on.
+  int before = 0, rest = 0;
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) {
+    const int bit = y - i * kWave;  // y's bit in this word
+    const unsigned below = bit <= 0       ? 0u
+                           : bit >= kWave ? ~0u
+                                          : (1u << bit) - 1u;
+    before += __builtin_popcount(same[i] & below);
+    rest += __builtin_popcount(same[i] & ~below);
+  }
+  if (before % M != 0)
+    return 0;
+  // A lane's entry of the expert is that many occurrences after y's.
+  int rank = -before;
+#pragma unroll
+  for (int i = 0; i < kWords; ++i) {
+    const int at = rank + __builtin_popcount(same[i] & ((1u << lane) - 1u));
+    if (((same[i] >> lane) & 1u) != 0 && at >= 0 && at < M)
+      entry[at] = i * kWave + lane;
+    rank += __builtin_popcount(same[i]);
+  }
+  __syncwarp();
+  int m = rest < M ? rest : M;
+  // Hides the bound from the compiler, which would compute all M inputs side
+  // by side: 165 registers instead of 67, and 9 waves a SIMD instead of 16.
+  asm("" : "+s"(m));
+  return m;
 }
 
 /// MoeRowDot of one expert for the `m` (<= M) inputs x[p]: each
@@ -2981,12 +2392,10 @@ __device__ inline int MoeGroupEntries(const std::int32_t* __restrict__ ids,
 /// the same chunk and wave sums), the weights read and decoded once.
 template<int kRows, int kK, int kWaves, int M = kMoeGroup, bool kE2 = false,
          bool kRaw = false>
-__device__ inline void MoeRowDotGroup(const std::uint8_t* __restrict__ qs,
-                                      const std::uint8_t* __restrict__ ex,
-                                      const uint2* __restrict__ e2, int e,
-                                      int row0, const float* const* x, int m,
-                                      float* v,
-                                      const void* const* __restrict__ table = {}) {
+__device__ inline void MoeRowDotGroup(
+    const std::uint8_t* __restrict__ qs, const std::uint8_t* __restrict__ ex,
+    const uint2* __restrict__ e2, int e, int row0, const float* const* x, int m,
+    float* v, const void* const* __restrict__ table = {}) {
   constexpr int kb = kK / 32, nc = kb / 4;
   static_assert(nc % kWaves == 0, "chunks split evenly across waves");
   static_assert(!(kE2 && kRaw), "streamed experts keep their exponents");
@@ -3040,9 +2449,8 @@ __device__ inline void MoeRowDotGroup(const std::uint8_t* __restrict__ qs,
           wv[t] = Fp4(byte & 15u);
           wv[16 + t] = Fp4(byte >> 4);
         }
-        const float scale =
-            E8m0Half(kE2 ? (base_e + ((cd >> (2 * j)) & 3u))
-                         : ((eb >> (8 * j)) & 0xFFu));
+        const float scale = E8m0Half(kE2 ? (base_e + ((cd >> (2 * j)) & 3u))
+                                         : ((eb >> (8 * j)) & 0xFFu));
 #pragma unroll
         for (int p = 0; p < M; ++p) {
           if (p >= m)
@@ -3078,9 +2486,8 @@ __device__ inline void MoeRowDotGroup(const std::uint8_t* __restrict__ qs,
           wv[t] = Fp4(byte & 15u);
           wv[16 + t] = Fp4(byte >> 4);
         }
-        const float scale =
-            E8m0Half(kE2 ? (base_e + ((cd >> (2 * j)) & 3u))
-                         : ((eb >> (8 * j)) & 0xFFu));
+        const float scale = E8m0Half(kE2 ? (base_e + ((cd >> (2 * j)) & 3u))
+                                         : ((eb >> (8 * j)) & 0xFFu));
 #pragma unroll
         for (int p = 0; p < M; ++p) {
           if (p >= m)
@@ -3117,6 +2524,9 @@ __global__ __launch_bounds__(kMoeUpGroupWaves* kWave) void MoeUpGroupKernel(
     const uint2* __restrict__ e2, const float* __restrict__ latent,
     const std::int32_t* __restrict__ ids, int n, float* __restrict__ h,
     const void* const* __restrict__ table) {
+  if constexpr (kRaw)
+    if (ids[blockIdx.y] < 0)
+      return;  // another launch's entry
   __shared__ int entry[M];
   __shared__ int count;
   const int m = MoeGroupEntries<M, kMoeUpGroupWaves == 1>(ids, n, blockIdx.y,
@@ -3148,6 +2558,9 @@ __global__ __launch_bounds__(kMoeUpWaves* kWave) void MoeUpKernel(
     const void* const* __restrict__ table) {
   const int t = blockIdx.z, slot = blockIdx.y;
   const int e = ids[t * kUsed + slot];
+  if constexpr (kRaw)
+    if (e < 0)
+      return;  // another launch's entry
   const int row0 = blockIdx.x * kWave;
   const float v = MoeRowDot<kExpertFf, kLatent, kMoeUpWaves, kE2, kRaw>(
       qs, ex, e2, e, row0, latent + static_cast<std::size_t>(t) * kLatent,
@@ -3240,8 +2653,8 @@ __device__ inline void MoeDownPairsDot(const std::uint8_t* __restrict__ qs,
             if (kSparseEach && ((nz[p] >> t) & 1u) == 0)
               continue;
             const float xv = __builtin_bit_cast(
-                float, __builtin_amdgcn_readlane(
-                           __builtin_bit_cast(int, xl[p]), t));
+                float,
+                __builtin_amdgcn_readlane(__builtin_bit_cast(int, xl[p]), t));
 #pragma unroll
             for (int i = 0; i < 4; ++i)
               sum[p][i] = fmaf(wt[i], xv, sum[p][i]);
@@ -3350,10 +2763,9 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownGroupKernel(
     MoeDownPairsDot<M>(qs, ex, ids[blockIdx.y], row0, x, m, v);
   if (threadIdx.x < kWave)
     for (int p = 0; p < m; ++p)
-      *reinterpret_cast<float4*>(yslot +
-                                 static_cast<std::size_t>(entry[p]) * kLatent +
-                                 row0 + 4 * threadIdx.x) =
-          float4{v[p][0], v[p][1], v[p][2], v[p][3]};
+      *reinterpret_cast<float4*>(
+          yslot + static_cast<std::size_t>(entry[p]) * kLatent + row0 +
+          4 * threadIdx.x) = float4{v[p][0], v[p][1], v[p][2], v[p][3]};
 }
 
 /// The down GEMV over streamed experts (GGUF layout, table[e]): MoeRowDot
@@ -3365,11 +2777,12 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawKernel(
     const std::int32_t* __restrict__ ids, float* __restrict__ yslot) {
   const int t = blockIdx.z, slot = blockIdx.y;
   const int e = ids[t * kUsed + slot];
+  if (e < 0)
+    return;  // another launch's entry
   const int row0 = blockIdx.x * kWave;
   const std::size_t entry = static_cast<std::size_t>(t) * kUsed + slot;
-  const float v =
-      MoeRowDot<kLatent, kExpertFf, kMoeDownWaves, false, true>(
-          nullptr, nullptr, nullptr, e, row0, h + entry * kExpertFf, table);
+  const float v = MoeRowDot<kLatent, kExpertFf, kMoeDownWaves, false, true>(
+      nullptr, nullptr, nullptr, e, row0, h + entry * kExpertFf, table);
   if (threadIdx.x < kWave)
     yslot[entry * kLatent + row0 + threadIdx.x] = v;
 }
@@ -3380,6 +2793,8 @@ template<int M = kMoeGroup>
 __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawGroupKernel(
     const void* const* __restrict__ table, const float* __restrict__ h,
     const std::int32_t* __restrict__ ids, int n, float* __restrict__ yslot) {
+  if (ids[blockIdx.y] < 0)
+    return;  // another launch's entry
   __shared__ int entry[M];
   __shared__ int count;
   const int m = MoeGroupEntries<M>(ids, n, blockIdx.y, entry, &count);
@@ -3397,17 +2812,19 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawGroupKernel(
       nullptr, nullptr, nullptr, ids[blockIdx.y], row0, x, m, v, table);
   if (threadIdx.x < kWave)
     for (int p = 0; p < m; ++p)
-      yslot[static_cast<std::size_t>(entry[p]) * kLatent + row0 +
-            threadIdx.x] = v[p];
+      yslot[static_cast<std::size_t>(entry[p]) * kLatent + row0 + threadIdx.x] =
+          v[p];
 }
 
 /// grid (rows), 256 threads: row t's combine (explicit FMAs, the order the
 /// prefill combine shares: independent of the compiler's contraction
-/// choices), then RmsNormKernel's arithmetic on it.
+/// choices), then RmsNormKernel's arithmetic on it. kSome: only the slots
+/// whose id is not -1, for a prediction (the others' yslot rows are stale).
+template<bool kSome>
 __global__ __launch_bounds__(256) void MoeCombineNormKernel(
     const float* __restrict__ yslot, const float* __restrict__ weights,
     const float* __restrict__ norm_w, float* __restrict__ latn, int ldo,
-    float eps) {
+    float eps, const std::int32_t* __restrict__ ids) {
   static_assert(kLatent % 256 == 0, "whole values per thread");
   constexpr int kPer = kLatent / 256;
   __shared__ float red[32];
@@ -3419,10 +2836,17 @@ __global__ __launch_bounds__(256) void MoeCombineNormKernel(
   for (int j = 0; j < kPer; ++j) {
     const int m = threadIdx.x + 256 * j;
     const float* y = yslot + static_cast<std::size_t>(t) * kUsed * kLatent + m;
-    float c = w[1] * y[kLatent];
-    c = __builtin_fmaf(w[0], y[0], c);
-    for (int i = 2; i < kUsed; ++i)
-      c = __builtin_fmaf(w[i], y[i * kLatent], c);
+    float c = 0.0f;
+    if constexpr (kSome) {
+      for (int i = 0; i < kUsed; ++i)
+        if (ids[t * kUsed + i] >= 0)
+          c = __builtin_fmaf(w[i], y[i * kLatent], c);
+    } else {
+      c = w[1] * y[kLatent];
+      c = __builtin_fmaf(w[0], y[0], c);
+      for (int i = 2; i < kUsed; ++i)
+        c = __builtin_fmaf(w[i], y[i * kLatent], c);
+    }
     v[j] = c;
     ss = fmaf(c, c, ss);
   }
@@ -3690,7 +3114,67 @@ __global__ void RepackQ8Kernel(const std::uint8_t* __restrict__ raw,
     qs[row * ldq + col + i] = static_cast<std::int8_t>(src[2 + i]);
 }
 
+/// PackQ8Tails: a wave a row, three of its scales a lane.
+__global__ __launch_bounds__(256) void PackQ8TailsKernel(
+    std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n, int ldq,
+    int* __restrict__ misses) {
+  constexpr int kb = kQ8TailCols / 32;
+  const int lane = threadIdx.x % kWave;
+  const int row = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
+  if (row >= n)
+    return;
+  const __half* scales = d + static_cast<std::size_t>(row) * kb;
+  // The BF16 magnitude whose 127th is scale i, to within one.
+  const auto magnitude = [&](int i) {
+    return static_cast<int>(
+        (__float_as_uint(__half2float(scales[i]) * 127.0f) + 0x8000u) >> 16);
+  };
+  int top = 0;
+  for (int i = lane; i < kb; i += kWave)
+    top = max(top, magnitude(i) >> 7);
+  for (int o = kWave / 2; o > 0; o >>= 1)
+    top = max(top, __shfl_xor(top, o, kWave));
+  // From the largest exponent down.
+  constexpr int kFirst = static_cast<int>(kQ8TailExponent);
+  const int exponent = min(max(top - 7, kFirst), kFirst + 15);
+  const auto base = static_cast<std::uint32_t>(exponent) << 23;
+  // Lanes p and p + 16 have scales p, p + 16, .. of pair p.
+  uint2 words = make_uint2(0u, 0u);
+  bool missing = false;
+  for (int i = lane; i < kb; i += kWave) {
+    const int near = magnitude(i) - (exponent << 7);
+    int code = -1;
+    for (const int c : {near, near - 1, near + 1, 0})
+      if (code < 0 && c >= 0 && c < 1024 &&
+          __float_as_uint(Q8TailValue(base, c)) ==
+              __float_as_uint(__half2float(scales[i])))
+        code = c;
+    missing = missing || code < 0;
+    const int stripe = i / 16;
+    const std::uint32_t bits = (static_cast<std::uint32_t>(code) & 1023u)
+                               << (10 * (stripe % 3));
+    (stripe < 3 ? words.x : words.y) |= bits;
+  }
+  words.x |= __shfl_xor(words.x, 16, kWave);
+  words.y |= __shfl_xor(words.y, 16, kWave);
+  words.x |= static_cast<std::uint32_t>((exponent - kFirst) & 3) << 30;
+  words.y |= static_cast<std::uint32_t>((exponent - kFirst) >> 2) << 30;
+  if (lane < 16)
+    reinterpret_cast<uint2*>(qs + static_cast<std::size_t>(row) * ldq +
+                             kQ8TailCols)[lane] = words;
+  if (__ballot(missing) != 0 && lane == 0)
+    atomicAdd(misses, 1);
+}
+
 /// GGUF order (expert, row, block) to Mxfp4Index order.
+/// A byte of two MXFP4 nibbles with -0 (nibble 8) written as +0, the value
+/// every decoder gives it: the prompt-pass GEMMs then take a nibble's sign
+/// bit as it is.
+__device__ inline std::uint8_t Mxfp4NoNegativeZero(std::uint8_t x) {
+  const unsigned nonzero = ((x & 0x77u) + 0x77u) & 0x88u;
+  return static_cast<std::uint8_t>(x & (nonzero | 0x77u));
+}
+
 __global__ void RepackMxfp4Kernel(const std::uint8_t* __restrict__ raw,
                                   std::uint8_t* __restrict__ qs,
                                   std::uint8_t* __restrict__ e,
@@ -3704,7 +3188,7 @@ __global__ void RepackMxfp4Kernel(const std::uint8_t* __restrict__ raw,
   const std::uint8_t* src = raw + b * 17;
   e[o] = src[0];
   for (int i = 0; i < 16; ++i)
-    qs[o * 16 + i] = src[1 + i];
+    qs[o * 16 + i] = Mxfp4NoNegativeZero(src[1 + i]);
 }
 
 /// GGUF order (expert, row, block) to Mxfp4PairIndex order.
@@ -3721,7 +3205,8 @@ __global__ void RepackMxfp4PairsKernel(const std::uint8_t* __restrict__ raw,
   const std::uint8_t* src = raw + ((ex * n + row) * kb + blk) * 17;
   e[Mxfp4PairScale(ex, row, blk, n, kb)] = src[0];
   for (int j = 0; j < 16; ++j)
-    qs[Mxfp4PairIndex(ex, row, blk, j, n, kb)] = src[1 + j];
+    qs[Mxfp4PairIndex(ex, row, blk, j, n, kb)] =
+        Mxfp4NoNegativeZero(src[1 + j]);
 }
 
 __global__ void ToBf16Kernel(const float* __restrict__ x,
@@ -3754,13 +3239,60 @@ void GemvQ8(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
             int ldy, int rows, Epilogue ep) {
   if (rows <= 0)
     return;
-  const auto run = [&]<int kTokens, int kRows, int kWaves, bool kExact,
-                       int kK = 0>() {
-    const dim3 grid(Blocks(w.n, kWaves * kRows), Blocks(rows, kTokens));
-    GemvQ8Kernel<kTokens, kRows, kWaves, kExact, kK>
-        <<<grid, kWaves * kWave, 0, s>>>(w.qs, w.d, w.n, w.k, w.ldq, x, ldx, y,
-                                         ldy, rows, static_cast<int>(ep));
+  const auto launch = [&](auto kernel, int block_rows, int tokens) {
+    // The token blocks of the same rows start together: the later ones find
+    // the weights in cache.
+    const dim3 grid(Blocks(rows, tokens), Blocks(w.n, block_rows));
+    kernel<<<grid, kGemvWaves * kWave, 0, s>>>(
+        w.qs, w.d, w.n, w.k, w.ldq, x, ldx, y, ldy, rows, static_cast<int>(ep));
   };
+  // More than 8 tokens: one block of them all up to 12, then two of 8.
+  const auto wide = [&]<int kK, bool kTail>() {
+    if (rows == 9 || rows == 10)
+      launch(GemvQ8Kernel<10, 2, kGemvWaves, false, kK, kTail, 1>,
+             kGemvWaves * 2, 10);
+    else if (rows == 11 || rows == 12)
+      launch(GemvQ8Kernel<12, 2, kGemvWaves, false, kK, kTail, 1>,
+             kGemvWaves * 2, 12);
+    else
+      launch(GemvQ8Kernel<8, 2, kGemvWaves, false, kK, kTail, 1>,
+             kGemvWaves * 2, 8);
+  };
+  if (w.tail) {
+    // Two rows a wave and all six stripes at one token, two stripes at a time
+    // at more (all would spill), one at eight; one row a wave at two tokens,
+    // which each wave reads for itself.
+    const auto tail = [&]<int kTokens, int kRows, bool kExact, int kAhead>() {
+      launch(GemvQ8Kernel<kTokens, kRows, kGemvWaves, kExact, kQ8TailCols, true,
+                          kAhead>,
+             kGemvWaves * kRows, kTokens);
+    };
+    switch (rows) {
+      case 1:
+        return tail.template operator()<1, 2, true, 6>();
+      case 2:
+        return tail.template operator()<2, 1, true, 2>();
+      case 3:
+        return tail.template operator()<3, 2, true, 2>();
+      case 4:
+        return tail.template operator()<4, 2, true, 2>();
+      case 5:
+        return tail.template operator()<5, 2, true, 2>();
+      case 6:
+        return tail.template operator()<6, 2, true, 2>();
+      case 7:
+        return tail.template operator()<7, 2, true, 2>();
+      case 8:
+        return tail.template operator()<8, 2, true, 1>();
+      default:
+        return wide.template operator()<kQ8TailCols, true>();
+    }
+  }
+  const auto run =
+      [&]<int kTokens, int kRows, int kWaves, bool kExact, int kK = 0>() {
+        launch(GemvQ8Kernel<kTokens, kRows, kWaves, kExact, kK>, kWaves * kRows,
+               kTokens);
+      };
   const bool one_row =
       (w.n >= 3072 && w.n <= 4736) && (rows == 1 || w.k <= 4096);
   const auto dispatch_small = [&]<int kTokens, bool kExact>() {
@@ -3802,28 +3334,13 @@ void GemvQ8(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
     case 7:
       run.template operator()<7, 2, 8, true>();
       break;
+    case 8:
+      run.template operator()<8, 2, 8, true>();
+      break;
     default:
-      if (rows % 8 == 0)
-        run.template operator()<8, 2, 8, true>();
-      else
-        run.template operator()<8, 2, 8, false>();
+      wide.template operator()<0, false>();
       break;
   }
-}
-
-void GemmBf16Split(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
-                   float* y, int ldy, int rows) {
-  if (rows <= 0)
-    return;
-  const dim3 grid(Blocks(w.n, kGemvWaves * kSplitCols * 16),
-                  Blocks(rows, 16 * kSplitM));
-  if (!w.bf16 || w.k % kSplitChunk != 0) {
-    GemvDense(s, w, x, ldx, y, ldy, rows);
-    return;
-  }
-  GemmBf16SplitKernel<<<grid, 256, 0, s>>>(
-      static_cast<const std::uint16_t*>(w.data), w.n, w.k, x, ldx, y, ldy,
-      rows);
 }
 
 void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
@@ -3831,7 +3348,7 @@ void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
   if (rows <= 0)
     return;
   const auto run = [&]<int kTokens, bool kExact>() {
-    const dim3 grid(Blocks(w.n, kGemvWaves), Blocks(rows, kTokens));
+    const dim3 grid(Blocks(rows, kTokens), Blocks(w.n, kGemvWaves));
     if (w.bf16)
       GemvDenseKernel<true, kTokens, kExact>
           <<<grid, 256, 0, s>>>(w.data, w.n, w.k, x, ldx, y, ldy, rows);
@@ -3901,7 +3418,7 @@ void HcWriteRead(hipStream_t s, float* streams, int rows, const float* mix,
   if (rows > 0)
     HcWriteReadKernel<false, true><<<rows, 256, 0, s>>>(
         streams, nullptr, nullptr, nullptr, mix, w, update, r, norm, out, r2,
-        norm2, out2, eps, ldo, ldu, out_f16 ? 1 : 0);
+        norm2, out2, eps, ldo, ldu, out_f16 ? 1 : 0, nullptr);
 }
 
 void HcWriteReadDeferred(hipStream_t s, float* streams, int rows,
@@ -3911,7 +3428,7 @@ void HcWriteReadDeferred(hipStream_t s, float* streams, int rows,
   if (rows > 0)
     HcWriteReadKernel<false, false><<<rows, 256, 0, s>>>(
         streams, nullptr, nullptr, nullptr, mix, w, update, r, norm, out,
-        nullptr, nullptr, nullptr, eps, ldo, ldu, out_f16 ? 1 : 0);
+        nullptr, nullptr, nullptr, eps, ldo, ldu, out_f16 ? 1 : 0, nullptr);
 }
 
 void HcWrite2Read(hipStream_t s, float* streams, int rows, const float* mix0,
@@ -3919,11 +3436,22 @@ void HcWrite2Read(hipStream_t s, float* streams, int rows, const float* mix0,
                   const float* w, const float* update, const float* r,
                   const float* norm, float* out, const float* r2,
                   const float* norm2, float* out2, float eps, int ldo, int ldu,
-                  bool out_f16) {
+                  bool out_f16, const float* update_add) {
   if (rows > 0)
     HcWriteReadKernel<true, true><<<rows, 256, 0, s>>>(
         streams, mix0, w0, update0, mix, w, update, r, norm, out, r2, norm2,
-        out2, eps, ldo, ldu, out_f16 ? 1 : 0);
+        out2, eps, ldo, ldu, out_f16 ? 1 : 0, update_add);
+}
+
+void HcPeek2Read(hipStream_t s, const float* streams, int rows,
+                 const float* mix0, const float* w0, const float* update0,
+                 const float* mix, const float* w, const float* update,
+                 const float* update_add, const float* r, const float* norm,
+                 float* out, float eps, int ldo, int ldu) {
+  if (rows > 0)
+    HcWriteReadKernel<true, false><<<rows, 256, 0, s>>>(
+        const_cast<float*>(streams), mix0, w0, update0, mix, w, update, r, norm,
+        out, nullptr, nullptr, nullptr, eps, ldo, ldu, 0, update_add);
 }
 
 void HcWrite(hipStream_t s, float* streams, int rows, const float* mix,
@@ -3957,8 +3485,8 @@ void GdpConv(hipStream_t s, const float* x, int ldx, float* hist,
   {
     const unsigned chunks = Blocks(rows, kConvRows);
     GdpConvKernel<<<dim3(Blocks(channels, kConvGroup * kConvWaves), chunks),
-                    kWave * kConvWaves, 0, s>>>(
-        x, ldx, hist, w, out, channels, rows);
+                    kWave * kConvWaves, 0, s>>>(x, ldx, hist, w, out, channels,
+                                                rows);
     if (chunks > 1)
       GdpConvHistKernel<<<Blocks(channels, 256), 256, 0, s>>>(x, ldx, hist,
                                                               channels, rows);
@@ -3982,8 +3510,8 @@ void GdpConvCapture(hipStream_t s, const float* x, int ldx, const float* hist,
 }
 
 void GdpRecur(hipStream_t s, float* state, const float* conv_out,
-              const float* beta, const float* g, float* out, int rows,
-              int ldo, const RowCaptures* cap) {
+              const float* beta, const float* g, float* out, int rows, int ldo,
+              const RowCaptures* cap) {
   if (rows <= 0)
     return;
   const dim3 grid(kGdpHeads, kGdpValue / kRecurRowsPerBlock);
@@ -4014,8 +3542,10 @@ bool GdpDecodeFused(hipStream_t s, const float* proj, int ld_proj, float* hist,
                     const float* dt_bias, float* beta, float* g, float* state,
                     float* out, int ldo, const float* gate, int ld_gate,
                     const float* norm, float eps, unsigned* sync,
-                    const GdpReplay& replay, float* delta) {
-  if (rows <= 0 || rows > kConvRows || sync == nullptr)
+                    const GdpReplay& replay, float* delta,
+                    const WaitBound& waits) {
+  if (rows <= 0 || rows > kConvRows || sync == nullptr ||
+      waits.gave_up == nullptr)
     return false;
   const int nconv = static_cast<int>(Blocks(channels, kConvGroup));
   const unsigned blocks =
@@ -4023,7 +3553,7 @@ bool GdpDecodeFused(hipStream_t s, const float* proj, int ld_proj, float* hist,
   GdpDecodeFusedKernel<<<blocks, kWave, 0, s>>>(
       proj, ld_proj, hist, w, conv, channels, rows, tree_mode, alpha_off,
       beta_off, a, dt_bias, beta, g, state, out, ldo, gate, ld_gate, norm, eps,
-      sync, replay, delta);
+      sync, replay, delta, waits);
   return true;
 }
 
@@ -4073,9 +3603,10 @@ void IndexerScoresMma(hipStream_t s, const float* q, const float* w,
                       float w_scale, const __half* keys, int n_kv, int pos0,
                       int rows, float* score, int ld) {
   if (rows > 0 && n_kv > 0)
-    IndexerScoreMmaKernel<<<
-        dim3(Blocks(rows, kIdxTileTokens), Blocks(n_kv, kIdxTileKeys)), 256, 0,
-        s>>>(q, w, w_scale, keys, n_kv, pos0, rows, score, ld);
+    IndexerScoreMmaKernel<<<dim3(Blocks(rows, kIdxTileTokens),
+                                 Blocks(n_kv, kIdxTileKeys)),
+                            256, 0, s>>>(q, w, w_scale, keys, n_kv, pos0, rows,
+                                         score, ld);
 }
 
 void TopK(hipStream_t s, const float* score, int ld, int pos0, int rows, int k,
@@ -4131,8 +3662,7 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
   if (static_cast<std::size_t>(rows) * sample > body_floats)
     return false;
   const int per_split = static_cast<int>(
-      (body_floats / 2) /
-      (static_cast<std::size_t>(rows) * kFilterSplits));
+      (body_floats / 2) / (static_cast<std::size_t>(rows) * kFilterSplits));
   if (per_split < 512)
     return false;
   auto* hdr = reinterpret_cast<std::uint32_t*>(scratch);
@@ -4142,10 +3672,11 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
   float* sample_scores = scratch + kHdr;
   auto* cand = reinterpret_cast<uint2*>(scratch + kHdr);
 
-  IndexerScoreMmaSampleKernel<<<
-      dim3(Blocks(rows, kIdxTileTokens), n_sample_tiles / (kIdxTileKeys / 16)),
-      256, 0, s>>>(q, w, w_scale, keys, p0_tiles, n_sample_tiles, rows,
-                   sample_scores, sample);
+  IndexerScoreMmaSampleKernel<<<dim3(Blocks(rows, kIdxTileTokens),
+                                     n_sample_tiles / (kIdxTileKeys / 16)),
+                                256, 0, s>>>(q, w, w_scale, keys, p0_tiles,
+                                             n_sample_tiles, rows,
+                                             sample_scores, sample);
   TopKThresholdKernel<<<rows, kTopKThreads, 0, s>>>(
       sample_scores, sample, sample, k, lb, split_count, overflow);
   IndexerScoreMmaFilterKernel<<<
@@ -4153,7 +3684,7 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
       q, w, w_scale, keys, n_kv, pos0, rows, lb, cand, per_split, split_count,
       overflow);
   TopKCandKernel<kFilterSplits><<<rows, kTopKThreads, 0, s>>>(
-      cand, per_split, split_count, overflow, k, sel, count);
+      cand, per_split, split_count, overflow, k, n_kv, sel, count);
   std::uint32_t h_ov = 0u;
   if (hipMemcpyAsync(&h_ov, overflow, sizeof(h_ov), hipMemcpyDeviceToHost, s) !=
           hipSuccess ||
@@ -4185,9 +3716,9 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
   const std::size_t body_floats = scratch_floats - kHdr;
   if (static_cast<std::size_t>(rows) * sample > body_floats)
     return false;
-  const int per_split = static_cast<int>(
-      (body_floats / 2) /
-      (static_cast<std::size_t>(rows) * kDecodeFilterSplits));
+  const int per_split =
+      static_cast<int>((body_floats / 2) /
+                       (static_cast<std::size_t>(rows) * kDecodeFilterSplits));
   if (per_split < 512)
     return false;
   auto* hdr = reinterpret_cast<std::uint32_t*>(scratch);
@@ -4204,14 +3735,15 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
   TopKThresholdKernel<<<rows, kTopKThreads, 0, s>>>(
       sample_scores, sample, sample, k, lb, split_count, overflow);
   IndexerScoreDecodeMmaFilterKernel<<<dim3(1, kDecodeFilterSplits), 256, 0,
-                                      s>>>(
-      q, w, w_scale, keys, n_kv, pos0, rows, lb, cand, per_split, split_count,
-      overflow, tree_mode);
+                                      s>>>(q, w, w_scale, keys, n_kv, pos0,
+                                           rows, lb, cand, per_split,
+                                           split_count, overflow, tree_mode);
   TopKCandKernel<kDecodeFilterSplits><<<rows, kTopKThreads, 0, s>>>(
-      cand, per_split, split_count, overflow, k, sel, count);
+      cand, per_split, split_count, overflow, k, n_kv, sel, count);
   // Each split covers at most ceil(ceil(n_kv / kIdxTileKeys) /
-  // kDecodeFilterSplits) * kIdxTileKeys keys; when per_split >= that bound,
-  // candidate overflow is mathematically impossible and we avoid a host sync.
+  // kDecodeFilterSplits) * kIdxTileKeys keys; when per_split >= that bound no
+  // lane overflows. TopKCandKernel resolves any number of ties itself, so the
+  // selection is written and needs no host sync.
   const int n_kblocks = (n_kv + kIdxTileKeys - 1) / kIdxTileKeys;
   const int max_per_split =
       ((n_kblocks + kDecodeFilterSplits - 1) / kDecodeFilterSplits) *
@@ -4229,13 +3761,14 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
 void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
                const __half* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo, float* scratch, int tree_mode) {
+               float* out, int ldo, float* scratch, int tree_mode,
+               const WaitBound& waits) {
   if (rows <= 0)
     return;
   // One kernel at every decode position: a row's bits must not depend on the
   // rows it runs with, so nothing here may choose by pos0 + rows.
   if (AttentionSplitCombine(s, q, ldq, k_cache, v_cache, pos0, rows, sel, count,
-                            sel_ld, out, ldo, scratch, tree_mode))
+                            sel_ld, out, ldo, scratch, tree_mode, waits))
     return;
   if (tree_mode != 0)
     throw std::logic_error("nemochonk: tree rows outside the split attention");
@@ -4250,7 +3783,7 @@ void RouterSelect(hipStream_t s, const float* logits, const float* bias,
   // wave kernel, eight tokens a block. Both select and weigh identically.
   if (rows > 0 && rows <= kRouterRankRows)
     RouterSelectKernel<<<rows, kExperts, 0, s>>>(logits, bias, scale, ids,
-                                                weights);
+                                                 weights);
   else if (rows > 0)
     RouterSelectWaveKernel<<<Blocks(rows, 256 / kWave), 256, 0, s>>>(
         logits, bias, scale, ids, weights, rows);
@@ -4264,30 +3797,30 @@ void MoeUp(hipStream_t s, const Mxfp4Experts& up, const float* latent,
                                          kMoeUpGroupWaves * kWave, 0, s>>>(
           nullptr, nullptr, nullptr, latent, ids, kUsed * rows, h, up.table);
     else if (up.e2 != nullptr)
-      MoeUpGroupKernel<M, true><<<dim3(kExpertFf / kWave, kUsed * rows),
-                                  kMoeUpGroupWaves * kWave, 0, s>>>(
-          up.qs, up.e, up.e2, latent, ids, kUsed * rows, h, nullptr);
+      MoeUpGroupKernel<M, true>
+          <<<dim3(kExpertFf / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
+             s>>>(up.qs, up.e, up.e2, latent, ids, kUsed * rows, h, nullptr);
     else
-      MoeUpGroupKernel<M, false><<<dim3(kExpertFf / kWave, kUsed * rows),
-                                   kMoeUpGroupWaves * kWave, 0, s>>>(
-          up.qs, up.e, nullptr, latent, ids, kUsed * rows, h, nullptr);
+      MoeUpGroupKernel<M, false>
+          <<<dim3(kExpertFf / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
+             s>>>(up.qs, up.e, nullptr, latent, ids, kUsed * rows, h, nullptr);
   };
   switch (rows) {
     case 0:
       break;
     case 1:
       if (up.table != nullptr)
-        MoeUpKernel<false, true><<<dim3(kExpertFf / kWave, kUsed, rows),
-                                   kMoeUpWaves * kWave, 0, s>>>(
-            nullptr, nullptr, nullptr, latent, ids, h, up.table);
+        MoeUpKernel<false, true>
+            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
+               s>>>(nullptr, nullptr, nullptr, latent, ids, h, up.table);
       else if (up.e2 != nullptr)
-        MoeUpKernel<true><<<dim3(kExpertFf / kWave, kUsed, rows),
-                            kMoeUpWaves * kWave, 0, s>>>(
-            up.qs, up.e, up.e2, latent, ids, h, nullptr);
+        MoeUpKernel<true>
+            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
+               s>>>(up.qs, up.e, up.e2, latent, ids, h, nullptr);
       else
-        MoeUpKernel<false><<<dim3(kExpertFf / kWave, kUsed, rows),
-                             kMoeUpWaves * kWave, 0, s>>>(
-            up.qs, up.e, nullptr, latent, ids, h, nullptr);
+        MoeUpKernel<false>
+            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
+               s>>>(up.qs, up.e, nullptr, latent, ids, h, nullptr);
       break;
     case 2:
       grp.template operator()<2>();
@@ -4304,9 +3837,8 @@ void MoeUp(hipStream_t s, const Mxfp4Experts& up, const float* latent,
   }
 }
 
-void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
-             const std::int32_t* ids, const float* weights, float* yslot,
-             const float* norm_w, float* latn, int ldo, float eps, int rows) {
+void MoeDownSlots(hipStream_t s, const Mxfp4Experts& down, const float* h,
+                  const std::int32_t* ids, float* yslot, int rows) {
   if (rows <= 0)
     return;
   const bool raw = down.table != nullptr;
@@ -4314,13 +3846,13 @@ void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
     throw std::logic_error("nemochonk: decode down experts must be paired");
   const auto grp = [&]<int M>() {
     if (raw)
-      MoeDownRawGroupKernel<M><<<dim3(kLatent / kWave, kUsed * rows),
-                                 kMoeDownWaves * kWave, 0, s>>>(
-          down.table, h, ids, kUsed * rows, yslot);
+      MoeDownRawGroupKernel<M>
+          <<<dim3(kLatent / kWave, kUsed * rows), kMoeDownWaves * kWave, 0,
+             s>>>(down.table, h, ids, kUsed * rows, yslot);
     else
-      MoeDownGroupKernel<M><<<dim3(kLatent / kMoeDownRows, kUsed * rows),
-                              kMoeDownWaves * kWave, 0, s>>>(
-          down.qs, down.e, h, ids, kUsed * rows, yslot);
+      MoeDownGroupKernel<M>
+          <<<dim3(kLatent / kMoeDownRows, kUsed * rows), kMoeDownWaves * kWave,
+             0, s>>>(down.qs, down.e, h, ids, kUsed * rows, yslot);
   };
   switch (rows) {
     case 1:
@@ -4346,8 +3878,26 @@ void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
       grp.template operator()<kMoeGroup>();
       break;
   }
-  MoeCombineNormKernel<<<rows, 256, 0, s>>>(yslot, weights, norm_w, latn, ldo,
-                                             eps);
+}
+
+void MoeCombineNorm(hipStream_t s, const float* yslot, const float* weights,
+                    const float* norm_w, float* latn, int ldo, float eps,
+                    int rows, const std::int32_t* some_ids) {
+  if (rows <= 0)
+    return;
+  if (some_ids != nullptr)
+    MoeCombineNormKernel<true>
+        <<<rows, 256, 0, s>>>(yslot, weights, norm_w, latn, ldo, eps, some_ids);
+  else
+    MoeCombineNormKernel<false>
+        <<<rows, 256, 0, s>>>(yslot, weights, norm_w, latn, ldo, eps, nullptr);
+}
+
+void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
+             const std::int32_t* ids, const float* weights, float* yslot,
+             const float* norm_w, float* latn, int ldo, float eps, int rows) {
+  MoeDownSlots(s, down, h, ids, yslot, rows);
+  MoeCombineNorm(s, yslot, weights, norm_w, latn, ldo, eps, rows);
 }
 
 void ArgmaxRows(hipStream_t s, const float* x, int ld, int n, int rows,
@@ -4371,6 +3921,24 @@ void RepackQ8(hipStream_t s, const void* raw, std::int8_t* qs, __half* d,
   if (blocks > 0)
     RepackQ8Kernel<<<Blocks(blocks, 256), 256, 0, s>>>(
         static_cast<const std::uint8_t*>(raw), qs, d, blocks, k, ldq);
+}
+
+bool PackQ8Tails(hipStream_t s, const Q8Matrix& w) {
+  if (!HasQ8TailRoom(w))
+    return false;
+  int* misses = nullptr;
+  int count = 1;
+  if (hipMalloc(&misses, sizeof(int)) != hipSuccess)
+    return false;
+  bool ok = hipMemsetAsync(misses, 0, sizeof(int), s) == hipSuccess;
+  PackQ8TailsKernel<<<Blocks(w.n, 8), 256, 0, s>>>(
+      const_cast<std::int8_t*>(w.qs), w.d, w.n, w.ldq, misses);
+  ok = ok && hipGetLastError() == hipSuccess &&
+       hipMemcpyAsync(&count, misses, sizeof(int), hipMemcpyDeviceToHost, s) ==
+           hipSuccess;
+  ok = hipStreamSynchronize(s) == hipSuccess && ok;
+  (void)hipFree(misses);
+  return ok && count == 0;
 }
 
 void RepackMxfp4(hipStream_t s, const void* raw, std::uint8_t* qs,
@@ -4452,7 +4020,92 @@ __global__ __launch_bounds__(256) void PackMxfp4E2Kernel(
   out[idx] = make_uint2(x, y);
 }
 
+/// Removes `rank` directions from each row y[t] [kEmbd] using the original y
+/// (optionally summing `add[t]` into `orig` first):
+///   orig = add ? y + add : y
+///   y_new = orig - sum_{r=0}^{rank-1} (strength[r] * (b_r . orig)) * b_r
+/// One 256-thread block per row guarantees bit-for-bit row invariance.
+__global__ __launch_bounds__(256) void ApplyDirectionEditKernel(
+    const float* __restrict__ basis, const float* __restrict__ strength,
+    int rank, float* __restrict__ y, int ldy, const float* __restrict__ add) {
+  __shared__ float red[32];
+  const int t = static_cast<int>(blockIdx.x);
+  float4* y4 =
+      reinterpret_cast<float4*>(y + static_cast<std::size_t>(t) * ldy);
+  const float4* a4 =
+      add != nullptr
+          ? reinterpret_cast<const float4*>(add +
+                                            static_cast<std::size_t>(t) * ldy)
+          : nullptr;
+  constexpr int kE4 = kEmbd / 4;
+  static_assert(kPerThread == 12 && kE4 == 3 * 256);
+  float4 orig[3];
+  float4 out[3];
+#pragma unroll
+  for (int g = 0; g < 3; ++g) {
+    const int i4 = static_cast<int>(threadIdx.x) + g * 256;
+    float4 v = y4[i4];
+    if (a4 != nullptr) {
+      const float4 u = a4[i4];
+      v.x += u.x;
+      v.y += u.y;
+      v.z += u.z;
+      v.w += u.w;
+    }
+    orig[g] = v;
+    out[g] = v;
+  }
+  for (int r = 0; r < rank; ++r) {
+    const float4* b4 = reinterpret_cast<const float4*>(
+        basis + static_cast<std::size_t>(r) * kEmbd);
+    float4 b[3];
+    float dot = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+      const int i4 = static_cast<int>(threadIdx.x) + g * 256;
+      b[g] = b4[i4];
+      dot = fmaf(b[g].x, orig[g].x, dot);
+      dot = fmaf(b[g].y, orig[g].y, dot);
+      dot = fmaf(b[g].z, orig[g].z, dot);
+      dot = fmaf(b[g].w, orig[g].w, dot);
+    }
+    const float coeff = -strength[r] * BlockSum(dot, red);
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+      out[g].x = fmaf(coeff, b[g].x, out[g].x);
+      out[g].y = fmaf(coeff, b[g].y, out[g].y);
+      out[g].z = fmaf(coeff, b[g].z, out[g].z);
+      out[g].w = fmaf(coeff, b[g].w, out[g].w);
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < 3; ++g) {
+    const int i4 = static_cast<int>(threadIdx.x) + g * 256;
+    y4[i4] = out[g];
+  }
+}
+
 }  // namespace
+
+void ApplyDirectionEdit(hipStream_t s, const DirectionSite& site, float* y,
+                        int ldy, int rows, const float* add) {
+  if (!site.active() || rows <= 0)
+    return;
+  if (ldy % 4 != 0)
+    throw std::logic_error(
+        "nemochonk: direction edit row stride not 16B aligned");
+  ApplyDirectionEditKernel<<<static_cast<unsigned>(rows), 256, 0, s>>>(
+      site.basis, site.strength, site.rank, y, ldy, add);
+}
+
+void ApplyStreamDirectionEdit(hipStream_t s, const DirectionSite& site,
+                              float* streams, int rows) {
+  if (!site.has_stream() || rows <= 0)
+    return;
+  // streams is [rows][4][kEmbd] contiguous in FP32, so 4 * rows vectors of kEmbd.
+  ApplyDirectionEditKernel<<<static_cast<unsigned>(rows * 4), 256, 0, s>>>(
+      site.basis, site.stream_strength, site.rank, streams, kEmbd, nullptr);
+}
 
 bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts) {
   if (w.pairs || w.k != 768 || w.e == nullptr || w.qs == nullptr || w.n <= 0 ||

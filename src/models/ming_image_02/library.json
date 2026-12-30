@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "ming_image_02",
+  "target": "gufo_ming_image_02",
+  "kind": "static",
+  "purpose": "Ming-Image-0.2-Design image generation runtime: weights, Bailing tokenizer and S3-DiT/VAE pipeline.",
+  "consumers": [],
+  "checks": []
+}

@@ -270,8 +270,8 @@ void RegisterVideoOptions(ArgParser& parser, VideoCliOptions& options,
                  "Bypass sparse attention screening for long sequences",
                  "Ref2VA & Quality", &overrides.dense_attention);
   parser.AddFlag("", "--no-s3-corrector",
-                 "Disable Sulphur-3 S3 corrector velocity refinement even when "
-                 "using Sulphur models",
+                 "Disable Sulphur-3 S3 corrector velocity refinement "
+                 "(default; also overrides --s3-corrector)",
                  "Ref2VA & Quality", &overrides.no_s3_corrector);
   parser.AddOption("", "--s3-corrector", "PATH",
                    "Path to s3_corrector.safetensors (enables S3 corrector "
@@ -763,7 +763,7 @@ std::optional<VideoCliOptions> ParseVideoOptions(
     p.decode_audio = false;
   if (overrides.no_mux)
     p.mux = false;
-  if (overrides.no_s3_corrector)
+  if (overrides.no_s3_corrector || options.request.s3_corrector_path.empty())
     p.s3_corrector = false;
   if (overrides.selected_frames) {
     auto frames =

@@ -151,7 +151,8 @@ void TestPlannerAndTenMinuteLimit() {
   auto preset = ResolveGenerationPreset("exact");
   Check(preset.has_value(), "exact preset resolves");
 
-  // 1. Default audio_continuation=true adds 17-frame overlap on segments > 0.
+  // 1. Default audio_continuation=true adds 17-frame phase-aligned overlap
+  //    (7 video latents = 22 trimmed frames, 37 audio latents) on segs > 0.
   gufo::minimax_h3::LongVideoRequest req;
   req.parameters = *preset;
   req.audio_continuation = true;
@@ -166,46 +167,165 @@ void TestPlannerAndTenMinuteLimit() {
   Check(plan.has_value(), "plan succeeded: " + err);
   Check(plan->size() == 3U, "3 planned segments");
   Check((*plan)[0].generate_frames == 124 && (*plan)[0].overlap_frames == 0 &&
+            (*plan)[0].video_overlap_latents == 0 &&
+            (*plan)[0].trim_leading_frames == 0 &&
             (*plan)[0].output_frames == 124,
         "seg 0 has no overlap");
   Check((*plan)[1].generate_frames == 141 && (*plan)[1].overlap_frames == 17 &&
-            (*plan)[1].output_frames == 124 &&
-            (*plan)[1].audio_overlap_latents == 28,
-        "seg 1 extends by 17 overlap frames (28 audio latents)");
+            (*plan)[1].video_overlap_latents == 7 &&
+            (*plan)[1].trim_leading_frames == 22 &&
+            (*plan)[1].output_frames == 119 &&
+            (*plan)[1].audio_overlap_latents == 37,
+        "seg 1 uses 7-latent (22-frame) video+audio phase-aligned overlap");
   Check((*plan)[2].generate_frames == 345 && (*plan)[2].overlap_frames == 17 &&
-            (*plan)[2].output_frames == 328,
-        "seg 2 caps at 345 frames and trims 17 overlap frames");
+            (*plan)[2].video_overlap_latents == 7 &&
+            (*plan)[2].trim_leading_frames == 22 &&
+            (*plan)[2].output_frames == 323,
+        "seg 2 caps at 345 frames and trims 22 overlap frames");
 
-  // 2. audio_continuation=false disables overlap.
+  // 1b. overlap_frames == 34 -> 12 video latents, 39 trimmed frames, 65 audio.
+  req.overlap_frames = 34;
+  plan = PlanLongVideoSegments(req, &err);
+  Check(plan.has_value(), "plan with overlap_frames=34 succeeded");
+  Check((*plan)[1].generate_frames == 158 &&
+            (*plan)[1].video_overlap_latents == 12 &&
+            (*plan)[1].trim_leading_frames == 39 &&
+            (*plan)[1].output_frames == 119 &&
+            (*plan)[1].audio_overlap_latents == 65,
+        "overlap_frames=34 clamps 12 video latents (39 frames / 65 audio)");
+
+  // 1c. overlap_frames == 0 -> exact last-frame handoff, trim 1 frame.
+  req.overlap_frames = 0;
+  plan = PlanLongVideoSegments(req, &err);
+  Check(plan.has_value(), "plan with overlap_frames=0 succeeded");
+  Check((*plan)[1].chain_from_previous &&
+            (*plan)[1].video_overlap_latents == 0 &&
+            (*plan)[1].trim_leading_frames == 1 &&
+            (*plan)[1].output_frames == 123 &&
+            (*plan)[1].audio_overlap_latents == 0,
+        "overlap_frames=0 trims 1 duplicate handoff frame");
+
+  // 2. audio_continuation=false keeps video latent overlap, drops audio clamp.
+  req.overlap_frames = 17;
   req.audio_continuation = false;
   plan = PlanLongVideoSegments(req, &err);
   Check(plan.has_value(), "plan without audio_continuation succeeded");
-  Check((*plan)[1].overlap_frames == 0 && (*plan)[1].generate_frames == 124,
-        "no overlap when audio_continuation is false");
+  Check((*plan)[1].video_overlap_latents == 7 &&
+            (*plan)[1].trim_leading_frames == 22 &&
+            (*plan)[1].audio_overlap_latents == 0,
+        "audio_continuation=false keeps video overlap with zero audio clamp");
 
-  // 3. ACE-Music enabled uses zero overlap and monotonic audio_start_latent.
+  // 2b. cut_transition skips video clamp and keeps audio-only overlap.
+  req.audio_continuation = true;
+  req.segments[1].cut_transition = true;
+  plan = PlanLongVideoSegments(req, &err);
+  Check(plan.has_value(), "plan with cut_transition succeeded");
+  Check(!(*plan)[1].chain_from_previous &&
+            (*plan)[1].video_overlap_latents == 0 &&
+            (*plan)[1].trim_leading_frames == 17 &&
+            (*plan)[1].audio_overlap_latents == 28,
+        "cut_transition keeps audio-only overlap without video clamp");
+
+  // 2c. Explicit first_frame_path on k>0 forces ov=0 and trim=0.
+  req.segments[1].cut_transition = false;
+  req.segments[1].first_frame_path = "custom_start.png";
+  plan = PlanLongVideoSegments(req, &err);
+  Check(plan.has_value(), "plan with explicit first_frame succeeded");
+  Check(!(*plan)[1].chain_from_previous && (*plan)[1].overlap_frames == 0 &&
+            (*plan)[1].video_overlap_latents == 0 &&
+            (*plan)[1].trim_leading_frames == 0 &&
+            (*plan)[1].output_frames == 124,
+        "explicit first_frame on k>0 never trims frame 0");
+  req.segments[1].first_frame_path.clear();
+
+  // 3. ACE-Music keeps phase-aligned video overlap and slices audio 22 frames
+  //    earlier.
   req.audio_continuation = true;
   req.ace_music.enabled = true;
   plan = PlanLongVideoSegments(req, &err);
   Check(plan.has_value(), "plan with ACE-Music succeeded");
-  Check((*plan)[1].overlap_frames == 0 && (*plan)[1].audio_start_latent > 0 &&
+  Check((*plan)[1].video_overlap_latents == 7 &&
+            (*plan)[1].trim_leading_frames == 22 &&
+            (*plan)[1].audio_overlap_latents == 0 &&
+            (*plan)[1].audio_start_latent == 170 &&
             (*plan)[2].audio_start_latent > (*plan)[1].audio_start_latent,
-        "ACE-Music slices continuous audio latents monotonically");
+        "ACE-Music keeps 7-latent video overlap and shifts audio start back");
 
-  // 4. 10-minute (14400 frames) ceiling: 41 * 345 = 14145 <= 14400 accepted;
-  //    42 * 345 = 14490 > 14400 rejected.
+  // 4. 10-minute (14400 frames) ceiling:
+  //    a) cut_transition with audio_continuation=false: 41 * 345 = 14145 <=
+  //       14400 accepted; 42 * 345 = 14490 > 14400 rejected.
   gufo::minimax_h3::LongVideoRequest max_ok;
   max_ok.parameters = *preset;
   max_ok.audio_continuation = false;
+  max_ok.overlap_frames = 0;
   for (int i = 0; i < 41; ++i) {
-    max_ok.segments.push_back(
-        {.prompt = "seg " + std::to_string(i), .frames = 345});
+    max_ok.segments.push_back({.prompt = "seg " + std::to_string(i),
+                               .frames = 345,
+                               .cut_transition = true});
   }
   Check(PlanLongVideoSegments(max_ok, &err).has_value(),
         "41x345 (589.4s <= 10 min) accepted");
-  max_ok.segments.push_back({.prompt = "overflow", .frames = 345});
+  max_ok.segments.push_back(
+      {.prompt = "overflow", .frames = 345, .cut_transition = true});
   Check(!PlanLongVideoSegments(max_ok, &err).has_value(),
         "42x345 (603.75s > 10 min) rejected");
+  //    b) chained overlap_frames=17: 345 + 43*323 = 14234 <= 14400 accepted;
+  //       345 + 44*323 = 14557 > 14400 rejected.
+  gufo::minimax_h3::LongVideoRequest max_chained;
+  max_chained.parameters = *preset;
+  max_chained.audio_continuation = true;
+  max_chained.overlap_frames = 17;
+  for (int i = 0; i < 44; ++i) {
+    max_chained.segments.push_back(
+        {.prompt = "seg " + std::to_string(i), .frames = 345});
+  }
+  Check(PlanLongVideoSegments(max_chained, &err).has_value(),
+        "44 chained 345f segments (14234 <= 14400) accepted");
+  max_chained.segments.push_back({.prompt = "overflow", .frames = 345});
+  Check(!PlanLongVideoSegments(max_chained, &err).has_value(),
+        "45 chained 345f segments (14557 > 14400) rejected");
+
+  // 5. Per-segment seed resolution guards against repeated identical seeds
+  //    while preserving distinct per-segment seeds and single overrides.
+  {
+    using gufo::minimax_h3::ResolveLongVideoSegmentSeed;
+    gufo::minimax_h3::LongVideoRequest seed_req;
+    seed_req.seed = 42;
+    seed_req.segments = {
+        {.prompt = "s0", .frames = 124},
+        {.prompt = "s1", .frames = 124},
+        {.prompt = "s2", .frames = 124},
+    };
+    Check(ResolveLongVideoSegmentSeed(seed_req, 0) == 42U &&
+              ResolveLongVideoSegmentSeed(seed_req, 1) == 43U &&
+              ResolveLongVideoSegmentSeed(seed_req, 2) == 44U,
+          "omitted segment seeds increment from base seed");
+
+    for (auto& seg : seed_req.segments) {
+      seg.seed = 42U;
+    }
+    Check(
+        ResolveLongVideoSegmentSeed(seed_req, 0) == 42U &&
+            ResolveLongVideoSegmentSeed(seed_req, 1) == 43U &&
+            ResolveLongVideoSegmentSeed(seed_req, 2) == 44U,
+        "repeated identical segment seeds auto-increment to avoid noise lock");
+
+    seed_req.segments[0].seed = std::nullopt;
+    seed_req.segments[1].seed = 99U;
+    seed_req.segments[2].seed = std::nullopt;
+    Check(ResolveLongVideoSegmentSeed(seed_req, 0) == 42U &&
+              ResolveLongVideoSegmentSeed(seed_req, 1) == 99U &&
+              ResolveLongVideoSegmentSeed(seed_req, 2) == 44U,
+          "single explicit segment seed override preserved");
+
+    seed_req.segments[0].seed = 101U;
+    seed_req.segments[1].seed = 102U;
+    seed_req.segments[2].seed = 103U;
+    Check(ResolveLongVideoSegmentSeed(seed_req, 0) == 101U &&
+              ResolveLongVideoSegmentSeed(seed_req, 1) == 102U &&
+              ResolveLongVideoSegmentSeed(seed_req, 2) == 103U,
+          "distinct explicit per-segment seeds preserved");
+  }
 }
 
 void TestApiSeparationAndLifecycle() {
@@ -443,6 +563,7 @@ void TestApiSeparationAndLifecycle() {
     req.body = R"({
       "model": "minimax-h3",
       "audio_continuation": false,
+      "overlap_frames": "34",
       "ace_music": {
         "enabled": true,
         "lyrics": "[Verse]\nSinging under neon lights",
@@ -460,6 +581,7 @@ void TestApiSeparationAndLifecycle() {
     ace_runner.WaitForCall();
     const LongVideoRequest ace_req = ace_runner.latest();
     Check(!ace_req.audio_continuation, "audio_continuation=false honored");
+    Check(ace_req.overlap_frames == 34, "string overlap_frames=\"34\" honored");
     Check(ace_req.ace_music.enabled, "ace_music.enabled=true honored");
     Check(ace_req.ace_music.model_root == tmp_root / "ace-music-model",
           "music_model_root passed to runner");

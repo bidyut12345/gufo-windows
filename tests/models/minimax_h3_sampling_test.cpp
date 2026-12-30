@@ -2,6 +2,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -9,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/minimax_h3/lora.hpp"
 #include "src/models/minimax_h3/sampling.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
 
@@ -16,6 +19,7 @@ namespace {
 
 using gufo::minimax_h3::BuildConditionedTimeRowSchedule;
 using gufo::minimax_h3::BuildEulerPlan;
+using gufo::minimax_h3::BuildHyperFlowSchedule;
 using gufo::minimax_h3::BuildInitialNoise;
 using gufo::minimax_h3::BuildKeyframeLayout;
 using gufo::minimax_h3::BuildModulationRowMap;
@@ -23,8 +27,11 @@ using gufo::minimax_h3::BuildReuseSelection;
 using gufo::minimax_h3::BuildServingSchedule;
 using gufo::minimax_h3::BuildTextOnlyLayout;
 using gufo::minimax_h3::BuildTimeRowSchedule;
+using gufo::minimax_h3::BuildTwoTimeRowSchedule;
+using gufo::minimax_h3::DefaultHyperFlowSigmas;
 using gufo::minimax_h3::GenerationGeometry;
 using gufo::minimax_h3::KeyframeAnchorTimes;
+using gufo::minimax_h3::LoadMinimaxAdapter;
 using gufo::minimax_h3::ModulationRowMapSha256;
 using gufo::minimax_h3::NormalRng;
 using gufo::minimax_h3::PackedLayoutSha256;
@@ -851,6 +858,214 @@ void TestRef2vaScheduleAndSeparation() {
   }
 }
 
+void TestHyperFlowScheduleAndAdapter() {
+  std::string error;
+  const std::vector<float> raw = DefaultHyperFlowSigmas();
+  CHECK(raw.size() == 9U);
+  auto sched = BuildHyperFlowSchedule(raw, 12.0F, 3.0F, &error);
+  CHECK(sched.has_value());
+  if (sched.has_value()) {
+    CHECK(sched->evaluations() == 8);
+    CHECK(sched->video.front() == 1.0F);
+    CHECK(sched->audio.front() == 1.0F);
+    CHECK(sched->video.back() == 0.0F);
+    CHECK(sched->audio.back() == 0.0F);
+    // Midpoint raw=0.5 -> video shift 12*0.5/(1+11*0.5)=6/6.5, audio 3*0.5/2.
+    CHECK(std::abs(sched->video[4] - (6.0F / 6.5F)) < 1.0e-6F);
+    CHECK(std::abs(sched->audio[4] - 0.75F) < 1.0e-6F);
+
+    auto rows = BuildTwoTimeRowSchedule(*sched, true, true, &error);
+    CHECK(rows.has_value());
+    if (rows.has_value()) {
+      CHECK(rows->video_rows.size() == 8U);
+      CHECK(rows->audio_rows.size() == 8U);
+      CHECK(rows->condition_rows.size() == 8U);
+      CHECK(rows->audio_condition_rows.size() == 8U);
+      CHECK(rows->row_t.size() == rows->time_rows);
+      CHECK(rows->row_r.size() == rows->time_rows);
+      // At step 0 both t_video and t_audio are 0.0, but their endpoints differ
+      // (video shift 12 vs audio shift 3), so they MUST NOT share a row id.
+      CHECK(rows->video_rows[0] != rows->audio_rows[0]);
+      CHECK(rows->row_t[rows->video_rows[0]] == 0.0F);
+      CHECK(rows->row_t[rows->audio_rows[0]] == 0.0F);
+      CHECK(rows->row_r[rows->video_rows[0]] <
+            rows->row_r[rows->audio_rows[0]]);
+      // Conditioning rows stay pinned with endpoint == timestep.
+      for (std::size_t step = 0; step < 8U; ++step) {
+        const std::uint32_t vc = rows->condition_rows[step];
+        const std::uint32_t ac = rows->audio_condition_rows[step];
+        CHECK(rows->row_t[vc] == rows->row_r[vc]);
+        CHECK(rows->row_t[vc] >= 0.999F);
+        CHECK(rows->row_t[ac] == 1.0F);
+        CHECK(rows->row_r[ac] == 1.0F);
+      }
+    }
+  }
+  CHECK(!BuildHyperFlowSchedule(std::span<const float>{}, 12.0F, 3.0F, &error)
+             .has_value());
+  const std::vector<float> bad_end = {1.0F, 0.5F, 0.1F};
+  CHECK(!BuildHyperFlowSchedule(bad_end, 12.0F, 3.0F, &error).has_value());
+
+  // Synthetic HyperFlow safetensors covering Diffusers Q/K/V, swapped SwiGLU
+  // ff.net.0.proj, ff.net.2, token_refiner.refiner_blocks, time_embedder, and
+  // endpoint_time_embedder.
+  const std::filesystem::path temp_path =
+      std::filesystem::temp_directory_path() /
+      "gufo_minimax_h3_hyperflow_test.safetensors";
+  struct TensorSpec {
+    std::string name;
+    int rows;
+    int cols;
+    std::string dtype;
+  };
+  constexpr int kRank = 2;
+  const std::vector<TensorSpec> specs = {
+      {"transformer.transformer_blocks.0.attn.to_q.lora_A.weight", kRank, 12,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_q.lora_B.weight", 6, kRank,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_k.lora_A.weight", kRank, 12,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_k.lora_B.weight", 6, kRank,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_v.lora_A.weight", kRank, 12,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_v.lora_B.weight", 6, kRank,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_out.0.lora_A.weight", kRank, 6,
+       "F32"},
+      {"transformer.transformer_blocks.0.attn.to_out.0.lora_B.weight", 12,
+       kRank, "F32"},
+      {"transformer.transformer_blocks.0.ff.net.0.proj.lora_A.weight", kRank,
+       12, "F32"},
+      {"transformer.transformer_blocks.0.ff.net.0.proj.lora_B.weight", 16,
+       kRank, "F32"},
+      {"transformer.transformer_blocks.0.ff.net.2.lora_A.weight", kRank, 8,
+       "F32"},
+      {"transformer.transformer_blocks.0.ff.net.2.lora_B.weight", 12, kRank,
+       "F32"},
+      {"transformer.token_refiner.refiner_blocks.0.attn.to_q.lora_A.weight",
+       kRank, 12, "F32"},
+      {"transformer.token_refiner.refiner_blocks.0.attn.to_q.lora_B.weight", 6,
+       kRank, "F32"},
+      {"transformer.time_embedder.linear_1.lora_A.weight", kRank, 4, "F32"},
+      {"transformer.time_embedder.linear_1.lora_B.weight", 8, kRank, "F32"},
+      {"transformer.time_embedder.linear_2.lora_A.weight", kRank, 8, "F32"},
+      {"transformer.time_embedder.linear_2.lora_B.weight", 6, kRank, "F32"},
+      {"transformer.endpoint_time_embedder.linear_1.lora_A.weight", kRank, 4,
+       "F32"},
+      {"transformer.endpoint_time_embedder.linear_1.lora_B.weight", 8, kRank,
+       "F32"},
+      {"transformer.endpoint_time_embedder.linear_2.lora_A.weight", kRank, 8,
+       "F32"},
+      {"transformer.endpoint_time_embedder.linear_2.lora_B.weight", 6, kRank,
+       "F32"},
+  };
+  std::string header =
+      "{\"__metadata__\":{"
+      "\"hyperflow\":\"true\","
+      "\"hyperflow_version\":\"1.0\","
+      "\"hyperflow_gate\":\"0.25\","
+      "\"lora_alpha\":\"4\","
+      "\"lora_rank\":\"2\","
+      "\"base_model\":\"MiniMaxAI/MiniMax-H3\","
+      "\"hyperflow_video_shift\":\"12.0\","
+      "\"hyperflow_audio_shift\":\"3.0\","
+      "\"hyperflow_sigmas\":\"[1.0, 0.5, 0.0]\"}";
+  std::size_t offset = 0;
+  for (const auto& s : specs) {
+    const std::size_t bytes =
+        static_cast<std::size_t>(s.rows) * s.cols * sizeof(float);
+    header += ",\"" + s.name + "\":{\"dtype\":\"" + s.dtype + "\",\"shape\":[" +
+              std::to_string(s.rows) + "," + std::to_string(s.cols) +
+              "],\"data_offsets\":[" + std::to_string(offset) + "," +
+              std::to_string(offset + bytes) + "]}";
+    offset += bytes;
+  }
+  header += "}";
+  {
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    const std::uint64_t hlen = header.size();
+    out.write(reinterpret_cast<const char*>(&hlen), 8);
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    std::vector<float> payload(offset / sizeof(float), 0.25F);
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(offset));
+  }
+  const auto base_shape = [](std::string_view name) -> std::vector<int> {
+    if (name == "blocks.0.attn.qkv_proj.weight" ||
+        name == "token_refiner.blocks.0.attn.qkv_proj.weight") {
+      return {18, 12};
+    }
+    if (name == "blocks.0.attn.out_proj.weight" ||
+        name == "token_refiner.blocks.0.attn.out_proj.weight") {
+      return {12, 6};
+    }
+    if (name == "blocks.0.mlp.fc1.weight" ||
+        name == "token_refiner.blocks.0.mlp.fc1.weight") {
+      return {16, 12};
+    }
+    if (name == "blocks.0.mlp.fc2.weight" ||
+        name == "token_refiner.blocks.0.mlp.fc2.weight") {
+      return {12, 8};
+    }
+    if (name == "time_embedder.proj_in.weight") {
+      return {8, 4};
+    }
+    if (name == "time_embedder.proj_out.weight") {
+      return {6, 8};
+    }
+    return {};
+  };
+  try {
+    auto loaded = LoadMinimaxAdapter(temp_path, base_shape);
+    CHECK(loaded.lora != nullptr);
+    CHECK(loaded.hyperflow.has_value());
+    if (loaded.hyperflow.has_value()) {
+      CHECK(loaded.hyperflow->version == "1.0");
+      CHECK(loaded.hyperflow->gate == 0.25F);
+      CHECK(loaded.hyperflow->lora_alpha == 4.0F);
+      CHECK(loaded.hyperflow->lora_rank == 2);
+      CHECK(loaded.hyperflow->evaluations() == 2);
+    }
+    bool saw_q = false, saw_k = false, saw_v = false;
+    bool saw_fc1_up_swapped = false, saw_fc1_gate_swapped = false;
+    bool saw_te_in = false, saw_end_te_out = false, saw_refiner_q = false;
+    for (const auto& p : loaded.lora->patches()) {
+      if (p.target == "blocks.0.attn.qkv_proj.weight") {
+        if (p.base_row == 0 && p.rows == 6) saw_q = true;
+        if (p.base_row == 6 && p.rows == 6) saw_k = true;
+        if (p.base_row == 12 && p.rows == 6) saw_v = true;
+      }
+      if (p.target == "blocks.0.mlp.fc1.weight") {
+        // Diffusers [0..8) = value -> Gufo [8..16); [8..16) = gate -> [0..8).
+        if (p.first_row == 0 && p.base_row == 8 && p.rows == 8) {
+          saw_fc1_up_swapped = true;
+        }
+        if (p.first_row == 8 && p.base_row == 0 && p.rows == 8) {
+          saw_fc1_gate_swapped = true;
+        }
+      }
+      if (p.target == "token_refiner.blocks.0.attn.qkv_proj.weight" &&
+          p.base_row == 0 && p.rows == 6) {
+        saw_refiner_q = true;
+      }
+      if (p.target == "time_embedder.proj_in.weight") saw_te_in = true;
+      if (p.target == "endpoint_time_embedder.proj_out.weight") {
+        saw_end_te_out = true;
+      }
+    }
+    CHECK(saw_q && saw_k && saw_v);
+    CHECK(saw_fc1_up_swapped && saw_fc1_gate_swapped);
+    CHECK(saw_refiner_q && saw_te_in && saw_end_te_out);
+  } catch (const std::exception& exc) {
+    std::cerr << "HyperFlow adapter load threw: " << exc.what() << '\n';
+    ++failures;
+  }
+  std::error_code ec;
+  std::filesystem::remove(temp_path, ec);
+}
+
 int main() {
   TestGeometry();
   TestCanvasRule();
@@ -861,6 +1076,7 @@ int main() {
   TestNoise();
   TestReuseAndEulerPlan();
   TestRef2vaScheduleAndSeparation();
+  TestHyperFlowScheduleAndAdapter();
   if (failures != 0) {
     std::cerr << failures << " MiniMax H3 sampling checks failed\n";
     return 1;

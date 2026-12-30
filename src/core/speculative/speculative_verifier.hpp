@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -71,6 +72,7 @@ struct TargetVerificationItem {
   std::uint32_t position;
   bool capture_hidden;
   bool capture_logits;
+  std::exception_ptr* failure{};
 };
 
 struct TargetVerificationBatch {
@@ -322,6 +324,7 @@ public:
     sampling::TokenId eos_id;
     std::uint32_t max_emitted_tokens;
     sampling::SamplerState& sampler;
+    std::exception_ptr* failure{};
   };
 
   [[nodiscard]] static std::vector<StepResult> VerifyBatch(

@@ -7,6 +7,7 @@
 #include <gufo/ext/experimental/lora_adapter.hpp>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,10 +51,28 @@ public:
   LoraAdapter(const std::filesystem::path& path, const BaseShape& base);
 };
 
+/// Parsed safetensors metadata of a VideoRebirth HyperFlow two-time LoRA.
+struct HyperFlowConfig {
+  std::string version;
+  float gate{0.25F};
+  float lora_alpha{0.0F};
+  int lora_rank{0};
+  std::vector<float> sigmas;
+  float video_shift{12.0F};
+  float audio_shift{3.0F};
+
+  [[nodiscard]] int evaluations() const noexcept {
+    return sigmas.size() >= 2U ? static_cast<int>(sigmas.size()) - 1 : 0;
+  }
+};
+
+[[nodiscard]] std::vector<float> DefaultHyperFlowSigmas();
+
 /// Loads either a standard LoRA/DoRA/diff adapter or a LoKr adapter file.
 struct LoadedAdapter {
   std::shared_ptr<const LoraAdapter> lora;
   std::vector<LokrPatch> lokr_patches;
+  std::optional<HyperFlowConfig> hyperflow;
 };
 
 [[nodiscard]] LoadedAdapter LoadMinimaxAdapter(

@@ -1,6 +1,9 @@
+#include <cmath>
 #include <gufo/ext/generated/qwen_image_21_constants.hpp>
 #include <gufo/ext/image.hpp>
+#include <gufo/ext/options.hpp>
 #include <gufo/ext/registry.hpp>
+#include <stdexcept>
 
 #include "model.hpp"
 #include "probe.hpp"
@@ -74,11 +77,37 @@ private:
   std::unique_ptr<Model> model_;
 };
 
+std::unique_ptr<ext::ImageRunner> CreateQwenImage21RunnerWithOptions(
+    const ext::ImageRunnerOptions& options, std::string* error) {
+  (void)error;
+  TeaCacheConfig teacache;
+  if (const auto* flag =
+          ext::FindOption<bool>(options.options, "--teacache")) {
+    teacache.enabled = *flag;
+  }
+  if (const auto* thresh =
+          ext::FindOption<double>(options.options, "--teacache-threshold")) {
+    if (!std::isfinite(*thresh) || *thresh < 0.0 || *thresh > 1.0) {
+      throw std::invalid_argument(
+          "--teacache-threshold must be between 0 and 1");
+    }
+    teacache.threshold = static_cast<float>(*thresh);
+    if (teacache.threshold == 0.0F) {
+      teacache.enabled = false;
+    } else {
+      // Explicit threshold tuning allows activating TeaCache on shorter
+      // schedules (down to 6 steps) while default keeps 8-step Turbo exact.
+      teacache.min_steps = 6;
+    }
+  }
+  auto model = std::make_unique<Model>(options.model_root, teacache);
+  return std::make_unique<QwenImage21RunnerImpl>(std::move(model));
+}
+
 std::unique_ptr<ext::ImageRunner> CreateQwenImage21Runner(
     const std::string& model_root, std::string* error) {
-  (void)error;
-  auto model = std::make_unique<Model>(model_root);
-  return std::make_unique<QwenImage21RunnerImpl>(std::move(model));
+  return CreateQwenImage21RunnerWithOptions(
+      {.model_root = model_root, .options = {}}, error);
 }
 #endif
 
@@ -94,6 +123,7 @@ void qwen_image_21_provider_register(gufo::ext::Registry& registry) {
       .probe = &ProbeQwenImage21,
       .resolve = &ResolveQwenImage21Artifacts,
       .create = &CreateQwenImage21Runner,
+      .create_with_options = &CreateQwenImage21RunnerWithOptions,
   });
 #endif
 }

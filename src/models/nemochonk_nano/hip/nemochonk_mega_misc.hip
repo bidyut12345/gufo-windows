@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_waits.hpp"
 
 namespace gufo::models::nemochonk::hipk {
 
@@ -37,18 +38,6 @@ __device__ inline float WaveSum(float v) {
   v += XorLane<2>(v);
   v += XorLane<1>(v);
   return v;
-}
-
-/// Spin bound of the device-counter waits: a wait that runs out gives up
-/// (its outputs are then wrong) instead of hanging the GPU.
-constexpr int kSpinBound = 1 << 24;
-
-__device__ inline void WaitCount(const unsigned* word, unsigned target) {
-  int spins = 0;
-  while (__hip_atomic_load(word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) <
-             target &&
-         ++spins < kSpinBound)
-    __builtin_amdgcn_s_sleep(1);
 }
 
 __device__ inline unsigned Signal(unsigned* word) {
@@ -200,15 +189,14 @@ __global__ __launch_bounds__(256) void MtpInputKernel(
     const std::int32_t* __restrict__ ids, float* __restrict__ emb,
     const float* __restrict__ h, const float* __restrict__ enorm,
     const float* __restrict__ hnorm, float* __restrict__ hid, int ld_hid,
-    float eps, std::int32_t id0) {
+    float eps, MtpIds args) {
   __shared__ float red[32];
   const int t = blockIdx.y;
   float* o = hid + static_cast<std::size_t>(t) * ld_hid;
   float xv[kMtpPer];
   if (blockIdx.x == 0) {
-    // One row of id0 when there are no ids (a draft's token).
     const std::size_t row =
-        static_cast<std::size_t>(ids != nullptr ? ids[t] : id0);
+        static_cast<std::size_t>(ids != nullptr ? ids[t] : args.id[t]);
     float* e = emb + static_cast<std::size_t>(t) * kMtpDim;
 #pragma unroll
     for (int j = 0; j < kMtpPer; ++j) {
@@ -261,7 +249,7 @@ __global__ __launch_bounds__(256) void MtpResidualNormKernel(
 __global__ __launch_bounds__(256) void MtpOutputKernel(
     float* __restrict__ res, const float* __restrict__ upd, int ld,
     const float* __restrict__ w, float* __restrict__ out, float eps,
-    bool every_row) {
+    bool every_row, const float* __restrict__ ua) {
   __shared__ float red[32];
   const int t = blockIdx.x;
   const std::size_t r = static_cast<std::size_t>(t) * ld;
@@ -269,7 +257,8 @@ __global__ __launch_bounds__(256) void MtpOutputKernel(
 #pragma unroll
   for (int j = 0; j < kMtpPer; ++j) {
     const int i = threadIdx.x + 256 * j;
-    xv[j] = res[r + i] + upd[r + i];
+    const float u = ua != nullptr ? upd[r + i] + ua[r + i] : upd[r + i];
+    xv[j] = res[r + i] + u;
     res[r + i] = xv[j];
   }
   for (int i = kMtpDim + threadIdx.x; i < ld; i += 256)
@@ -632,7 +621,8 @@ constexpr int kTiles = kSplitKeys / kTile;
 constexpr int kStride = kHeadDim + 2;  // m, l, acc[256]
 constexpr int kMaxRows = 16;
 
-/// Split and combine counters a token: every launch leaves them at zero.
+/// Split and combine counters a token: every launch leaves them at zero, unless
+/// a wait gave up (ResetAttentionCounters).
 __device__ unsigned g_attn_sync[kMaxRows][2];
 
 constexpr int kAttnThreads = 512;
@@ -657,9 +647,9 @@ struct RowKeys {
   }
 };
 
-__device__ __forceinline__ RowKeys KeysOf(
-    int t, int pos0, const std::int32_t* __restrict__ sel,
-    const std::int32_t* __restrict__ count, int sel_ld, int tree_mode) {
+__device__ __forceinline__ RowKeys
+KeysOf(int t, int pos0, const std::int32_t* __restrict__ sel,
+       const std::int32_t* __restrict__ count, int sel_ld, int tree_mode) {
   const bool alternate = tree_mode != 0 && t == 3;
   const int own = pos0 + (alternate ? tree_mode : t);
   // The indexer scores the skipped rows -inf; they are selected only when
@@ -691,11 +681,13 @@ struct AttnLds {
 };
 
 template<bool kFull>
-__device__ __forceinline__ void SplitBlock(
-    AttnLds& L, int sp, int t, int cnt, int j_begin,
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, const RowKeys& keys, int rows,
-    float* __restrict__ part) {
+__device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
+                                           int j_begin,
+                                           const float* __restrict__ q, int ldq,
+                                           const __half* __restrict__ kc,
+                                           const __half* __restrict__ vc,
+                                           const RowKeys& keys, int rows,
+                                           float* __restrict__ part) {
   auto& ks = L.ks;
   auto& scores = L.scores;
   auto& key_s = L.key_s;
@@ -916,7 +908,7 @@ __device__ __forceinline__ void AttnBlock(
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
-    unsigned* sync) {
+    unsigned* sync, WaitBound waits) {
   if (b < kSplits) {
     const RowKeys keys = KeysOf(t, pos0, sel, count, sel_ld, tree_mode);
     const int n = keys.n;
@@ -948,7 +940,7 @@ __device__ __forceinline__ void AttnBlock(
     return;
   }
   if (threadIdx.x == 0)
-    WaitCount(&sync[0], kSplits);
+    WaitAtLeast<1>(&sync[0], kSplits, waits);
   __syncthreads();
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   CombineBlock(b - kSplits, t, part, rows, out, ldo);
@@ -964,7 +956,8 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
     const __half* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
-    float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode) {
+    float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
+    WaitBound waits) {
   __shared__ AttnLds lds;
   // Every token's splits first, then the combine blocks (each waiting only
   // on its token's splits, all at lower block indices), so no combine block
@@ -974,7 +967,7 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
   const int ab =
       b < nsplit ? b % kSplits : kSplits + (b - nsplit) % kCombineBlocks;
   AttnBlock(lds, ab, t, q, ldq, kc, vc, pos0, sel, count, sel_ld, rows, part,
-            out, ldo, tree_mode, g_attn_sync[t]);
+            out, ldo, tree_mode, g_attn_sync[t], waits);
 }
 
 /// AttentionSplitCombineKernel over lanes: blocks [0, 32 rows) are the
@@ -985,7 +978,8 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
     const float* __restrict__ q, int ldq, AttnLanes lanes,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
-    float* __restrict__ part, float* __restrict__ out, int ldo) {
+    float* __restrict__ part, float* __restrict__ out, int ldo,
+    WaitBound waits) {
   __shared__ AttnLds lds;
   const int b = blockIdx.x, nsplit = kSplits * rows;
   const int t = b < nsplit ? b / kSplits : (b - nsplit) / kCombineBlocks;
@@ -1000,7 +994,13 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
             L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
             L.sparse ? count + r0 : nullptr, sel_ld, L.rows,
             part + r0 * kSplits * kHeads * kStride, out + r0 * ldo, ldo, 0,
-            g_attn_sync[t]);
+            g_attn_sync[t], waits);
+}
+
+__global__ void ResetAttentionCountersKernel() {
+  for (auto& token : g_attn_sync)
+    for (unsigned& word : token)
+      word = 0;
 }
 
 }  // namespace
@@ -1039,8 +1039,10 @@ unsigned TopKSmallLanes(hipStream_t s, const TopKLanes& lanes, int k,
 bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
                                 const AttnLanes& lanes, const std::int32_t* sel,
                                 const std::int32_t* count, int sel_ld,
-                                float* out, int ldo, float* part) {
-  if (lanes.n < 1 || lanes.n > kAttnMaxLanes || part == nullptr)
+                                float* out, int ldo, float* part,
+                                const WaitBound& waits) {
+  if (lanes.n < 1 || lanes.n > kAttnMaxLanes || part == nullptr ||
+      waits.gave_up == nullptr)
     return false;
   int rows = 0;
   for (int l = 0; l < lanes.n; ++l) {
@@ -1054,7 +1056,7 @@ bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
     return false;
   AttentionLanesKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0,
                          s>>>(q, ldq, lanes, sel, count, sel_ld, rows, part,
-                              out, ldo);
+                              out, ldo, waits);
   return true;
 }
 
@@ -1082,30 +1084,31 @@ bool EmbedRows(hipStream_t s, const std::int8_t* qs, const __half* d, int k,
 void MtpInput(hipStream_t s, const std::int8_t* qs, const __half* d, int k,
               int ldq, const std::int32_t* ids, int rows, float* emb,
               const float* h, const float* enorm, const float* hnorm,
-              float* hid, int ld_hid, float eps, std::int32_t id0) {
+              float* hid, int ld_hid, float eps, const MtpIds& args) {
   if (rows <= 0)
     return;
   if (k != kMtpDim)
     throw std::invalid_argument("nemochonk: MTP input width");
-  if (ids == nullptr && rows != 1)
+  if (ids == nullptr && rows > MtpIds::kMax)
     throw std::invalid_argument("nemochonk: MTP input ids");
   MtpInputKernel<<<dim3(2, rows), 256, 0, s>>>(qs, d, ldq, ids, emb, h, enorm,
-                                               hnorm, hid, ld_hid, eps, id0);
+                                               hnorm, hid, ld_hid, eps, args);
 }
 
 void MtpResidualNorm(hipStream_t s, const float* mx, const float* upd,
                      float* res, int ld, int rows, const float* w0, float* out0,
                      const float* w1, float* out1, int ldo, float eps) {
   if (rows > 0)
-    MtpResidualNormKernel<<<dim3(2, rows), 256, 0, s>>>(
+    MtpResidualNormKernel<<<dim3(w1 != nullptr ? 2 : 1, rows), 256, 0, s>>>(
         mx, upd, res, ld, w0, out0, w1, out1, ldo, eps);
 }
 
 void MtpOutput(hipStream_t s, float* res, const float* upd, int ld, int rows,
-               const float* w, float* out, float eps, bool every_row) {
+               const float* w, float* out, float eps, bool every_row,
+               const float* upd_add) {
   if (rows > 0)
-    MtpOutputKernel<<<rows, 256, 0, s>>>(res, upd, ld, w, out, eps,
-                                         every_row);
+    MtpOutputKernel<<<rows, 256, 0, s>>>(res, upd, ld, w, out, eps, every_row,
+                                         upd_add);
 }
 
 bool ArgmaxFast(hipStream_t s, const float* x, int ld, int n, int rows,
@@ -1142,18 +1145,24 @@ bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
                            const __half* k_cache, const __half* v_cache,
                            int pos0, int rows, const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
-                           int ldo, float* part, int tree_mode) {
+                           int ldo, float* part, int tree_mode,
+                           const WaitBound& waits) {
   // A split holds at most 64 keys when the token has at most 2,048: every
   // sparse selection, and dense rows up to position 2,047.
-  if (rows <= 0 || rows > kMaxRows || part == nullptr)
+  if (rows <= 0 || rows > kMaxRows || part == nullptr ||
+      waits.gave_up == nullptr)
     return false;
   if (sel == nullptr && pos0 + rows > kSplits * kSplitKeys)
     return false;
   AttentionSplitCombineKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads,
                                 0, s>>>(q, ldq, k_cache, v_cache, pos0, sel,
                                         count, sel_ld, rows, part, out, ldo,
-                                        tree_mode);
+                                        tree_mode, waits);
   return true;
+}
+
+void ResetAttentionCounters(hipStream_t s) {
+  ResetAttentionCountersKernel<<<1, 1, 0, s>>>();
 }
 
 }  // namespace gufo::models::nemochonk::hipk

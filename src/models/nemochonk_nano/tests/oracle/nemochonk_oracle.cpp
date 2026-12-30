@@ -22,9 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include "src/models/nemochonk_nano/compat/store_setup.hpp"
 #include <gufo/ext/experimental/expert_stream.hpp>
-#include <gufo/ext/host_budget.hpp>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -161,7 +159,7 @@ int main(int argc, char** argv) {
     // Streamed blocks run unfolded experts: say so, as their dumps differ
     // from resident ones.
     std::fprintf(stderr, "streaming routed experts%s\n",
-                 engine->streaming_decision().automatic
+                 engine->streaming_decision().needed_bytes != 0
                      ? " (the whole model does not fit)"
                      : "");
   }

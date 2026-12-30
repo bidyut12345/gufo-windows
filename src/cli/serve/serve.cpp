@@ -712,11 +712,11 @@ void PrintServeHelp(std::string_view program_name,
                      "Storage", &video_ttl_seconds);
     parser.AddFlag("", "--no-s3-corrector",
                    "Disable Sulphur-3 S3 corrector velocity refinement by "
-                   "default even when serving Sulphur models",
+                   "default (default; also overrides --s3-corrector)",
                    "Model", &video_no_s3_corrector);
     parser.AddOption("", "--s3-corrector", "PATH",
-                     "Path to s3_corrector.safetensors (auto-detected from "
-                     "model/manifest directories when omitted)",
+                     "Path to s3_corrector.safetensors (enables S3 corrector "
+                     "by default unless --no-s3-corrector is set)",
                      "Model", &video_s3_corrector_path);
     parser.AddOption("", "--music-model", "DIR",
                      "Optional ACE-Music V1 Flash model directory for "
@@ -1440,11 +1440,12 @@ int RunServe(std::span<const char* const> args) {
                            &video_ttl_seconds);
     video_parser.AddFlag("", "--no-s3-corrector",
                          "Disable Sulphur-3 S3 corrector velocity refinement "
-                         "by default even when serving Sulphur models",
+                         "by default (default; also overrides --s3-corrector)",
                          "Model", &video_no_s3_corrector);
     video_parser.AddOption("", "--s3-corrector", "PATH",
-                           "Path to s3_corrector.safetensors (auto-detected "
-                           "from model/manifest directories when omitted)",
+                           "Path to s3_corrector.safetensors (enables S3 "
+                           "corrector by default unless --no-s3-corrector is "
+                           "set)",
                            "Model", &video_s3_corrector_path);
     video_parser.AddOption("", "--music-model", "DIR",
                            "Optional ACE-Music V1 Flash model directory for "

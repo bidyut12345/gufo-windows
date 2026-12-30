@@ -242,6 +242,125 @@ inline void LaunchLayerNorm(const float* input, const float* weight,
                      output, rows, width, epsilon);
 }
 
+constexpr std::uint32_t kVaePackedRowGroup = 16;
+
+constexpr std::uint32_t PackedVaeRows(std::uint32_t rows) {
+  return (rows + kVaePackedRowGroup - 1U) / kVaePackedRowGroup *
+         kVaePackedRowGroup;
+}
+
+__device__ __forceinline__ std::size_t VaePackedIndex(std::uint32_t row,
+                                                      std::uint32_t column,
+                                                      std::uint32_t width) {
+  return (static_cast<std::size_t>(row / kVaePackedRowGroup) * width + column) *
+             kVaePackedRowGroup +
+         row % kVaePackedRowGroup;
+}
+
+static __global__ void RmsNormPackedKernel(const float* input,
+                                           const float* weight, float* output,
+                                           std::uint32_t rows,
+                                           std::uint32_t width, float epsilon) {
+  constexpr std::uint32_t kRowsPerBlock = 8;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t wave = threadIdx.x >> 5U;
+  const std::uint32_t row = blockIdx.x * kRowsPerBlock + wave;
+  if (row >= rows) {
+    for (std::uint32_t column = lane; column < width; column += 32U) {
+      output[VaePackedIndex(row, column, width)] = 0.0F;
+    }
+    return;
+  }
+  const std::size_t base = static_cast<std::size_t>(row) * width;
+  float local = 0.0F;
+  for (std::uint32_t column = lane; column < width; column += 32U) {
+    local = fmaf(input[base + column], input[base + column], local);
+  }
+#pragma unroll
+  for (std::uint32_t stride = 16U; stride != 0U; stride >>= 1U) {
+    local += __shfl_down(local, stride, 32);
+  }
+  const float inverse =
+      rsqrtf(__shfl(local, 0, 32) / static_cast<float>(width) + epsilon);
+  for (std::uint32_t column = lane; column < width; column += 32U) {
+    output[VaePackedIndex(row, column, width)] =
+        input[base + column] * inverse * weight[column];
+  }
+}
+
+inline void LaunchRmsNormPacked(const float* input, const float* weight,
+                                float* output, std::uint32_t rows,
+                                std::uint32_t width, float epsilon,
+                                hipStream_t stream) {
+  constexpr std::uint32_t kRowsPerBlock = 8;
+  hipLaunchKernelGGL(RmsNormPackedKernel,
+                     dim3(PackedVaeRows(rows) / kRowsPerBlock),
+                     dim3(kRowsPerBlock * 32U), 0, stream, input, weight,
+                     output, rows, width, epsilon);
+}
+
+static __global__ void LayerNormPackedKernel(
+    const float* input, const float* weight, const float* bias, float* output,
+    std::uint32_t rows, std::uint32_t width, float epsilon) {
+  constexpr std::uint32_t kRowsPerBlock = 8;
+  const std::uint32_t lane = threadIdx.x & 31U;
+  const std::uint32_t wave = threadIdx.x >> 5U;
+  const std::uint32_t row = blockIdx.x * kRowsPerBlock + wave;
+  const bool active = row < rows;
+  const std::size_t base = static_cast<std::size_t>(row) * width;
+  float local_sum = 0.0F;
+  if (active) {
+    for (std::uint32_t column = lane; column < width; column += 32U) {
+      local_sum += input[base + column];
+    }
+  }
+  for (std::uint32_t stride = 16U; stride != 0; stride >>= 1U) {
+    const float peer = __shfl_down(local_sum, stride, 32);
+    if (lane < stride) {
+      local_sum += peer;
+    }
+  }
+  const float mean = __shfl(local_sum, 0, 32) / static_cast<float>(width);
+  float local_square = 0.0F;
+  if (active) {
+    for (std::uint32_t column = lane; column < width; column += 32U) {
+      const float centered = input[base + column] - mean;
+      local_square = fmaf(centered, centered, local_square);
+    }
+  }
+  for (std::uint32_t stride = 16U; stride != 0; stride >>= 1U) {
+    const float peer = __shfl_down(local_square, stride, 32);
+    if (lane < stride) {
+      local_square += peer;
+    }
+  }
+  const float variance =
+      __shfl(local_square, 0, 32) / static_cast<float>(width);
+  const float inverse = rsqrtf(variance + epsilon);
+  if (active) {
+    for (std::uint32_t column = lane; column < width; column += 32U) {
+      output[VaePackedIndex(row, column, width)] =
+          (input[base + column] - mean) * inverse * weight[column] +
+          bias[column];
+    }
+  } else {
+    for (std::uint32_t column = lane; column < width; column += 32U) {
+      output[VaePackedIndex(row, column, width)] = 0.0F;
+    }
+  }
+}
+
+inline void LaunchLayerNormPacked(const float* input, const float* weight,
+                                  const float* bias, float* output,
+                                  std::uint32_t rows, std::uint32_t width,
+                                  float epsilon, hipStream_t stream) {
+  constexpr std::uint32_t kRowsPerBlock = 8;
+  hipLaunchKernelGGL(LayerNormPackedKernel,
+                     dim3(PackedVaeRows(rows) / kRowsPerBlock),
+                     dim3(kRowsPerBlock * 32U), 0, stream, input, weight, bias,
+                     output, rows, width, epsilon);
+}
+
 static __global__ void VideoQkvRopeKernel(
     const float* qkv, const float* bias, const float* cosine, const float* sine,
     float* query, float* key, float* value, std::uint32_t rows,
@@ -548,13 +667,13 @@ inline void LaunchScaleAddFromBf16(float* residual, const std::uint16_t* branch,
   constexpr std::uint32_t kThreads = 256;
   if (width % 4U == 0U) {
     const std::uint32_t vectors = width / 4U;
-    hipLaunchKernelGGL(
-        ScaleAddFloat4FromBf16Kernel,
-        dim3((vectors + kThreads - 1U) / kThreads, rows), dim3(kThreads), 0,
-        stream, reinterpret_cast<float4*>(residual),
-        reinterpret_cast<const uint2*>(branch),
-        reinterpret_cast<const float4*>(bias),
-        reinterpret_cast<const float4*>(scale), rows, vectors);
+    hipLaunchKernelGGL(ScaleAddFloat4FromBf16Kernel,
+                       dim3((vectors + kThreads - 1U) / kThreads, rows),
+                       dim3(kThreads), 0, stream,
+                       reinterpret_cast<float4*>(residual),
+                       reinterpret_cast<const uint2*>(branch),
+                       reinterpret_cast<const float4*>(bias),
+                       reinterpret_cast<const float4*>(scale), rows, vectors);
     return;
   }
   hipLaunchKernelGGL(
@@ -678,29 +797,28 @@ static __global__ void SoftmaxBf16InPlaceKernel(std::uint16_t* scores,
     return;
   }
   std::uint16_t* row_scores =
-      scores +
-      (static_cast<std::size_t>(head) * rows + row) *
-          static_cast<std::size_t>(rows);
+      scores + (static_cast<std::size_t>(head) * rows + row) *
+                   static_cast<std::size_t>(rows);
   float local_maximum = -INFINITY;
   for (std::uint32_t column = threadIdx.x; column < rows;
        column += blockDim.x) {
-    const float value = __uint_as_float(
-        static_cast<std::uint32_t>(row_scores[column]) << 16U);
+    const float value =
+        __uint_as_float(static_cast<std::uint32_t>(row_scores[column]) << 16U);
     local_maximum = fmaxf(local_maximum, value);
   }
   const float maximum = SoftmaxWaveMaximum(local_maximum);
   float local_sum = 0.0F;
   for (std::uint32_t column = threadIdx.x; column < rows;
        column += blockDim.x) {
-    const float value = __uint_as_float(
-        static_cast<std::uint32_t>(row_scores[column]) << 16U);
+    const float value =
+        __uint_as_float(static_cast<std::uint32_t>(row_scores[column]) << 16U);
     local_sum += expf(value - maximum);
   }
   const float inverse_sum = 1.0F / SoftmaxWaveSum(local_sum);
   for (std::uint32_t column = threadIdx.x; column < rows;
        column += blockDim.x) {
-    const float value = __uint_as_float(
-        static_cast<std::uint32_t>(row_scores[column]) << 16U);
+    const float value =
+        __uint_as_float(static_cast<std::uint32_t>(row_scores[column]) << 16U);
     const float prob = expf(value - maximum) * inverse_sum;
     const std::uint32_t bits = __float_as_uint(prob);
     if ((bits & 0x7F800000U) == 0x7F800000U) {
@@ -769,12 +887,12 @@ inline void LaunchRmsNormBf16(const float* input, const float* weight,
 }
 
 __device__ __forceinline__ float ReadScalarAsF32(const float* ptr,
-                                               std::size_t idx) {
+                                                 std::size_t idx) {
   return ptr[idx];
 }
 
 __device__ __forceinline__ float ReadScalarAsF32(const std::uint16_t* ptr,
-                                               std::size_t idx) {
+                                                 std::size_t idx) {
   return Bf16ToFloatScalar(ptr[idx]);
 }
 
@@ -796,9 +914,8 @@ static __global__ void VideoQkvRopeBf16HeadMajorKernel(
       static_cast<std::size_t>(head) * head_dimension * 3U;
   const float query_value =
       ReadScalarAsF32(qkv, base + lane) + bias[bias_base + lane];
-  const float key_value =
-      ReadScalarAsF32(qkv, base + head_dimension + lane) +
-      bias[bias_base + head_dimension + lane];
+  const float key_value = ReadScalarAsF32(qkv, base + head_dimension + lane) +
+                          bias[bias_base + head_dimension + lane];
   __shared__ float query_squares[64];
   __shared__ float key_squares[64];
   query_squares[lane] = query_value * query_value;
@@ -822,10 +939,9 @@ static __global__ void VideoQkvRopeBf16HeadMajorKernel(
     const float pair_query =
         (ReadScalarAsF32(qkv, base + pair) + bias[bias_base + pair]) *
         query_inverse;
-    const float pair_key =
-        (ReadScalarAsF32(qkv, base + head_dimension + pair) +
-         bias[bias_base + head_dimension + pair]) *
-        key_inverse;
+    const float pair_key = (ReadScalarAsF32(qkv, base + head_dimension + pair) +
+                            bias[bias_base + head_dimension + pair]) *
+                           key_inverse;
     const float c = cosine[static_cast<std::size_t>(row) * rope_half + lane];
     const float s = sine[static_cast<std::size_t>(row) * rope_half + lane];
     transformed_query = transformed_query * c - pair_query * s;
@@ -835,10 +951,9 @@ static __global__ void VideoQkvRopeBf16HeadMajorKernel(
     const float pair_query =
         (ReadScalarAsF32(qkv, base + pair) + bias[bias_base + pair]) *
         query_inverse;
-    const float pair_key =
-        (ReadScalarAsF32(qkv, base + head_dimension + pair) +
-         bias[bias_base + head_dimension + pair]) *
-        key_inverse;
+    const float pair_key = (ReadScalarAsF32(qkv, base + head_dimension + pair) +
+                            bias[bias_base + head_dimension + pair]) *
+                           key_inverse;
     const float c = cosine[static_cast<std::size_t>(row) * rope_half + pair];
     const float s = sine[static_cast<std::size_t>(row) * rope_half + pair];
     transformed_query = transformed_query * c + pair_query * s;
@@ -849,9 +964,9 @@ static __global__ void VideoQkvRopeBf16HeadMajorKernel(
       (static_cast<std::size_t>(head) * rows + row) * head_dimension + lane;
   query[output] = FloatToBf16Scalar(transformed_query);
   key[output] = FloatToBf16Scalar(transformed_key);
-  value[output] =
-      FloatToBf16Scalar(ReadScalarAsF32(qkv, base + head_dimension * 2U + lane) +
-                        bias[bias_base + head_dimension * 2U + lane]);
+  value[output] = FloatToBf16Scalar(
+      ReadScalarAsF32(qkv, base + head_dimension * 2U + lane) +
+      bias[bias_base + head_dimension * 2U + lane]);
 }
 
 inline void LaunchVideoQkvRopeBf16HeadMajor(
@@ -959,12 +1074,12 @@ inline void LaunchSwiGluBf16FromBf16(const std::uint16_t* fused,
                                      hipStream_t stream) {
   constexpr std::uint32_t kThreads = 256;
   const std::uint32_t vectors = width / 4U;
-  hipLaunchKernelGGL(
-      SwiGluBf16Float4FromBf16Kernel,
-      dim3((vectors + kThreads - 1U) / kThreads, rows), dim3(kThreads), 0,
-      stream, reinterpret_cast<const uint2*>(fused),
-      reinterpret_cast<const float4*>(bias),
-      reinterpret_cast<uint2*>(output_bf16), rows, vectors);
+  hipLaunchKernelGGL(SwiGluBf16Float4FromBf16Kernel,
+                     dim3((vectors + kThreads - 1U) / kThreads, rows),
+                     dim3(kThreads), 0, stream,
+                     reinterpret_cast<const uint2*>(fused),
+                     reinterpret_cast<const float4*>(bias),
+                     reinterpret_cast<uint2*>(output_bf16), rows, vectors);
 }
 
 // Multi-query tiled BF16 WMMA FlashAttention for VisualVAE decoder
@@ -974,8 +1089,8 @@ inline void LaunchSwiGluBf16FromBf16(const std::uint16_t* fused,
 using VideoWmmaFragment = __attribute__((ext_vector_type(16))) short;
 using VideoWmmaAccumulator = __attribute__((ext_vector_type(8))) float;
 
-__device__ __forceinline__ VideoWmmaFragment LoadVideoFragment(
-    const std::uint16_t* source) {
+__device__ __forceinline__ VideoWmmaFragment
+LoadVideoFragment(const std::uint16_t* source) {
   union {
     VideoWmmaFragment fragment;
     uint4 words[2];
@@ -995,7 +1110,8 @@ static __global__ __launch_bounds__(256) void VideoWmmaFlashAttentionKernel(
   const int lane = tid % 32;
   const int wave = tid / 32;
   const int first_query = blockIdx.x * 128 + wave * 16;
-  const std::size_t head_base = static_cast<std::size_t>(blockIdx.y) * rows * 64;
+  const std::size_t head_base =
+      static_cast<std::size_t>(blockIdx.y) * rows * 64;
   query += head_base;
   key += head_base;
   value += head_base;
@@ -1015,8 +1131,8 @@ static __global__ __launch_bounds__(256) void VideoWmmaFlashAttentionKernel(
   float maximum = -INFINITY;
   float sum = 0.0F;
 
-  const int kv_row = tid / 8;         // 0..31
-  const int kv_col = (tid % 8) * 8;   // 0, 8, ..., 56
+  const int kv_row = tid / 8;        // 0..31
+  const int kv_col = (tid % 8) * 8;  // 0, 8, ..., 56
 
   for (std::uint32_t base = 0; base < rows; base += 32U) {
     const bool valid_kv = (base + static_cast<std::uint32_t>(kv_row)) < rows;
@@ -1027,7 +1143,8 @@ static __global__ __launch_bounds__(256) void VideoWmmaFlashAttentionKernel(
             : uint4{0, 0, 0, 0};
     *reinterpret_cast<uint4*>(staged_key[kv_row] + kv_col) = k_vec;
 
-    // Load V tile concurrently and transpose into [64][40] for vector fragment loads.
+    // Load V tile concurrently and transpose into [64][40] for vector fragment
+    // loads.
     union {
       uint4 packed;
       std::uint16_t h[8];
@@ -1060,7 +1177,8 @@ static __global__ __launch_bounds__(256) void VideoWmmaFlashAttentionKernel(
       for (int half = 0; half < 2; ++half) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          if (base + static_cast<std::uint32_t>(half * 16 + 2 * i + lane / 16) >=
+          if (base +
+                  static_cast<std::uint32_t>(half * 16 + 2 * i + lane / 16) >=
               rows) {
             scores[half][i] = -INFINITY;
           }
@@ -1184,8 +1302,8 @@ static __global__ void VideoFlashAttentionKernel(
   }
   __syncthreads();
 
-  const std::uint32_t k_idx = tid / 2U;    // 0..31
-  const std::uint32_t d_half = tid % 2U;   // 0..1
+  const std::uint32_t k_idx = tid / 2U;   // 0..31
+  const std::uint32_t d_half = tid % 2U;  // 0..1
   const std::uint32_t d_begin = d_half * 32U;
   const std::uint32_t d_end = d_begin + 32U;
 

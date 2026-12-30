@@ -22,6 +22,7 @@
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
+#include "src/models/minimax_h3/video_vae_conv.hip.hpp"
 #include "src/models/minimax_h3/video_vae_ops.hip.hpp"
 
 namespace {
@@ -594,12 +595,31 @@ void CheckFusedQkvNormRope() {
   }
 }
 
-void CheckNativeQkv() {
-  constexpr std::size_t rows = 129, padded = 160, guard = 16;
+// Element (row, column) of a tensor packed for the native projections.
+std::size_t PackedIndex(std::size_t rows, std::size_t row, std::size_t column) {
+  return (column / 16 * ops::PaddedRows(rows) + row / 16 * 16) * 16 +
+         column % 16 / 8 * 128 + row % 16 * 8 + column % 8;
+}
+
+// The layouts of LaunchQkv, for head dimension 128.
+std::size_t QueryIndex(std::size_t rows, std::size_t head, std::size_t row,
+                       std::size_t d) {
+  return (head * ops::PaddedRows(rows) + row / 16 * 16) * 128 + d / 16 * 256 +
+         d % 16 / 8 * 128 + row % 16 * 8 + d % 8;
+}
+
+std::size_t ValueIndex(std::size_t rows, std::size_t head, std::size_t row,
+                       std::size_t d) {
+  return (head * ops::PaddedRows(rows) + row / 16 * 16) * 128 + d / 16 * 256 +
+         (row % 16 / 8 ^ d % 16 / 8) * 128 + d % 16 * 8 + row % 8;
+}
+
+void CheckNativeQkv(std::size_t rows) {
+  constexpr std::size_t guard = 16;
   constexpr auto heads = h3::kDitAttentionHeads, dim = h3::kDitHeadDimension;
   constexpr auto m = heads * dim * 3, k = h3::kDitHiddenSize;
   const auto elements = rows * heads * dim,
-             packed_elements = padded * heads * dim;
+             packed_elements = ops::PaddedRows(rows) * heads * dim;
   std::vector<std::uint16_t> weights(m * k, 0), input(rows * k), raw(rows * m);
   for (std::size_t i = 0; i < input.size(); ++i)
     input[i] = ToBf16(float(int((i * 17) % 193) - 96) / 32);
@@ -624,10 +644,10 @@ void CheckNativeQkv() {
     sine[i] = ToBf16(std::sin(float(i) * 0.013F));
   }
   DeviceArray<std::uint16_t> dw(weights.size()), pw(weights.size()),
-      dx(input.size()), px(input.size()), dr(raw.size()), dqw(dim), dkw(dim),
-      dc(cosine.size()), ds(sine.size()), dq(elements + guard),
-      dk(elements + guard), dv(packed_elements + guard), rq(elements),
-      rk(elements), rv(elements);
+      dx(input.size()), px(ops::PaddedRows(rows) * std::size_t(k)),
+      dr(raw.size()), dqw(dim), dkw(dim), dc(cosine.size()), ds(sine.size()),
+      dq(packed_elements + guard), dk(packed_elements + guard),
+      dv(packed_elements + guard), rq(elements), rk(elements), rv(elements);
   CHECK(dw.CopyFrom(weights));
   CHECK(dx.CopyFrom(input));
   CHECK(dr.CopyFrom(raw));
@@ -635,12 +655,12 @@ void CheckNativeQkv() {
   CHECK(dkw.CopyFrom(kw));
   CHECK(dc.CopyFrom(cosine));
   CHECK(ds.CopyFrom(sine));
-  std::vector<std::uint16_t> query(elements + guard, 0x7fc1U), key(query),
-      value(packed_elements + guard, 0x7fc1U);
+  std::vector<std::uint16_t> query(packed_elements + guard, 0x7fc1U),
+      key(packed_elements + guard, 0x7fc1U), value(key);
   CHECK(dq.CopyFrom(query));
   CHECK(dk.CopyFrom(key));
   CHECK(dv.CopyFrom(value));
-  ops::LaunchPackDense(dw.get(), pw.get(), m, k, nullptr);
+  ops::LaunchPackQkvWeights(dw.get(), pw.get(), nullptr);
   ops::LaunchPackDense(dx.get(), px.get(), rows, k, nullptr);
   ops::LaunchQkv(pw.get(), px.get(), dqw.get(), dkw.get(), dc.get(), ds.get(),
                  dq.get(), dk.get(), dv.get(), rows, nullptr);
@@ -656,36 +676,38 @@ void CheckNativeQkv() {
   CHECK(rq.CopyTo(expected_q));
   CHECK(rk.CopyTo(expected_k));
   CHECK(rv.CopyTo(expected_v));
-  // The pinned rocBLAS and native WMMA agree byte-for-byte on this case,
-  // including up to 5.96e-8 at exact cancellation of the sparse CPU dots.
-  // That FP32 residual can select an adjacent BF16 after RoPE. Bound it
-  // against the independent dots; checkpoint replay separately requires
-  // identical complete block/forward bytes, and norm/RoPE has an FP64 oracle.
   const auto matches = [](std::uint16_t actual, std::uint16_t expected,
                           float cancellation_bound, bool normalized) {
     if (actual == expected)
       return true;
-    if (ToFloat(expected) == 0.0F)
-      return std::abs(ToFloat(actual)) <= cancellation_bound;
+    if (std::abs(ToFloat(actual) - ToFloat(expected)) <= cancellation_bound)
+      return true;
     return normalized && std::isfinite(ToFloat(actual)) &&
            std::abs(int(actual) - int(expected)) <= 1;
   };
   bool exact = true;
   for (std::size_t i = 0; i < elements; ++i) {
-    if (exact && (!matches(query[i], expected_q[i], 1.0e-6F, true) ||
-                  !matches(key[i], expected_k[i], 1.0e-6F, true))) {
-      std::cerr << "QKV norm/RoPE index=" << i << " query=" << ToFloat(query[i])
+    const std::size_t h = i / dim / rows, t = i / dim % rows, d = i % dim;
+    const auto got_q = query[QueryIndex(rows, h, t, d)];
+    // The reference rounds its key before the scale: half a step each.
+    const auto got_k = key[QueryIndex(rows, h, t, d)];
+    const float scaled_k = ToFloat(expected_k[i]) * ops::kKeyScale;
+    const bool same = matches(got_q, expected_q[i], 1.0e-6F, true) &&
+                      std::abs(ToFloat(got_k) - scaled_k) <=
+                          1.0e-6F + std::abs(scaled_k) * 0x1p-7F;
+    if (exact && !same) {
+      std::cerr << "QKV norm/RoPE head=" << h << " row=" << t
+                << " channel=" << d << " query=" << ToFloat(got_q)
                 << " expected=" << ToFloat(expected_q[i])
-                << " key=" << ToFloat(key[i])
-                << " expected=" << ToFloat(expected_k[i]) << '\n';
+                << " key=" << ToFloat(got_k) << " expected=" << scaled_k
+                << '\n';
     }
-    exact &= matches(query[i], expected_q[i], 1.0e-6F, true);
-    exact &= matches(key[i], expected_k[i], 1.0e-6F, true);
+    exact &= same;
   }
   for (std::size_t h = 0; h < heads; ++h)
     for (std::size_t d = 0; d < dim; ++d)
-      for (std::size_t t = 0; t < padded; ++t) {
-        const auto got = value[(h * dim + d) * padded + t];
+      for (std::size_t t = 0; t < ops::PaddedRows(rows); ++t) {
+        const auto got = value[ValueIndex(rows, h, t, d)];
         const auto expected =
             t < rows ? expected_v[(h * rows + t) * dim + d] : 0;
         const bool same =
@@ -698,19 +720,29 @@ void CheckNativeQkv() {
       }
   CHECK(exact);
   for (std::size_t i = 0; i < guard; ++i) {
-    CHECK(query[elements + i] == 0x7fc1U);
-    CHECK(key[elements + i] == 0x7fc1U);
+    CHECK(query[packed_elements + i] == 0x7fc1U);
+    CHECK(key[packed_elements + i] == 0x7fc1U);
     CHECK(value[packed_elements + i] == 0x7fc1U);
   }
 }
 
-void CheckNativeHiddenProjection(bool attention) {
+enum class Branch { kFeedForward, kAttention, kAttentionAlone };
+
+void CheckNativeHiddenProjection(Branch branch, std::size_t rows) {
   // Two nonzero coefficients per output give an independent exact result
-  // across every output tile and K group, including the partial 129-row tile.
-  constexpr std::size_t rows = 129, guard = 16;
+  // across every output tile and K group, including the partial row tile.
+  constexpr std::size_t guard = 16;
   constexpr auto m = h3::kDitHiddenSize;
-  const auto k = attention ? h3::kDitAttentionWidth : h3::kDitFeedForwardSize;
+  const auto k = branch == Branch::kFeedForward ? h3::kDitFeedForwardSize
+                                                : h3::kDitAttentionWidth;
   std::vector<std::uint16_t> weights(std::size_t(m) * k, 0), input(rows * k);
+  // The residual sits in the output buffer: the projection updates it in place.
+  std::vector<std::uint16_t> modulation(3 * h3::kDitModulationSlots * m);
+  std::vector<std::uint32_t> row_map(rows);
+  for (std::size_t i = 0; i < modulation.size(); ++i)
+    modulation[i] = ToBf16(float(int(i % 23) - 11) / 32);
+  for (std::size_t i = 0; i < rows; ++i)
+    row_map[i] = (i * 13) % 3;
   for (std::size_t i = 0; i < input.size(); ++i)
     input[i] = ToBf16(float(int((i * 17) % 193) - 96) / 64);
   for (std::size_t r = 0; r < m; ++r) {
@@ -718,19 +750,29 @@ void CheckNativeHiddenProjection(bool attention) {
     weights[r * k + ((r * 37) % k + k / 2) % k] = ToBf16(-0.25F);
   }
   DeviceArray<std::uint16_t> dw(weights.size()), packed_weight(weights.size()),
-      dx(input.size()), packed_input(input.size()), dy(rows * m + guard);
+      dx(input.size()), packed_input(ops::PaddedRows(rows) * std::size_t(k)),
+      dy(rows * m + guard), dm(modulation.size());
+  DeviceArray<std::uint32_t> dr(row_map.size());
   CHECK(dw.CopyFrom(weights));
   CHECK(dx.CopyFrom(input));
-  std::vector<std::uint16_t> result(rows * m + guard, 0x7fc1U);
-  CHECK(dy.CopyFrom(result));
+  CHECK(dm.CopyFrom(modulation));
+  CHECK(dr.CopyFrom(row_map));
+  std::vector<std::uint16_t> residual(rows * m + guard, 0x7fc1U);
+  if (branch != Branch::kAttentionAlone)
+    for (std::size_t i = 0; i < rows * m; ++i)
+      residual[i] = ToBf16(float(int((i * 7) % 211) - 105) / 128);
+  std::vector<std::uint16_t> result(residual.size());
+  CHECK(dy.CopyFrom(residual));
   ops::LaunchPackDense(dw.get(), packed_weight.get(), m, k, nullptr);
   ops::LaunchPackDense(dx.get(), packed_input.get(), rows, k, nullptr);
-  if (attention)
-    ops::LaunchAttentionOutput(packed_weight.get(), packed_input.get(),
+  if (branch == Branch::kAttentionAlone)
+    ops::LaunchAttentionBranch(packed_weight.get(), packed_input.get(),
                                dy.get(), rows, nullptr);
   else
-    ops::LaunchFfnDown(packed_weight.get(), packed_input.get(), dy.get(), rows,
-                       nullptr);
+    (branch == Branch::kAttention ? ops::LaunchAttentionOutput
+                                  : ops::LaunchFfnDown)(
+        packed_weight.get(), packed_input.get(), dy.get(), dm.get(), dr.get(),
+        dy.get(), rows, nullptr);
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(dy.CopyTo(result));
   bool exact = true;
@@ -739,7 +781,16 @@ void CheckNativeHiddenProjection(bool attention) {
       const auto first = (r * 37) % k, second = (first + k / 2) % k;
       const float expected = ToFloat(input[t * k + first]) * 0.5F -
                              ToFloat(input[t * k + second]) * 0.25F;
-      exact &= result[t * m + r] == ToBf16(expected);
+      if (branch == Branch::kAttentionAlone) {
+        exact &= result[t * m + r] == ToBf16(expected);
+        continue;
+      }
+      const std::size_t slot = branch == Branch::kAttention ? 2 : 5;
+      const auto gate =
+          modulation[(row_map[t] * h3::kDitModulationSlots + slot) * m + r];
+      exact &= result[t * m + r] ==
+               ToBf16(std::fma(ToFloat(ToBf16(expected)), ToFloat(gate),
+                               ToFloat(residual[t * m + r])));
     }
   }
   CHECK(exact);
@@ -747,56 +798,67 @@ void CheckNativeHiddenProjection(bool attention) {
     CHECK(result[i] == 0x7fc1U);
 }
 
-void CheckPackedAdaLn(bool attention) {
-  constexpr std::size_t rows = 129, width = h3::kDitHiddenSize, guard = 16;
+void CheckPackedAdaLn(bool attention, std::size_t rows) {
+  constexpr std::size_t width = h3::kDitHiddenSize, guard = 16;
+  constexpr auto slots = h3::kDitModulationSlots;
   std::vector<std::uint16_t> input(rows * width), weight(width),
-      modulation(3 * h3::kDitModulationSlots * width);
+      modulation(3 * slots * width);
   std::vector<std::uint32_t> row_map(rows);
-  std::vector<float> inverse(rows);
+  // Rows of different sizes, whose squares round in every sum of the norm.
   for (std::size_t i = 0; i < input.size(); ++i)
-    input[i] = ToBf16(float(int(i % 193) - 96) / 32);
+    input[i] = ToBf16((float(int((i * 31) % 193) - 96) + 0.37F) *
+                      std::exp2(float(int(i / width % 9) - 4)) / 32);
   for (std::size_t i = 0; i < width; ++i)
     weight[i] = ToBf16(float(3 + i % 7) / 8);
   for (std::size_t i = 0; i < modulation.size(); ++i)
     modulation[i] = ToBf16(float(int(i % 23) - 11) / 32);
-  for (std::size_t i = 0; i < rows; ++i) {
+  for (std::size_t i = 0; i < rows; ++i)
     row_map[i] = (i * 13) % 3;
-    inverse[i] = float(1 + i % 3) / 4;
-  }
+  const std::size_t packed_elements = ops::PaddedRows(rows) * width;
   DeviceArray<std::uint16_t> dx(input.size()), dw(weight.size()),
-      dm(modulation.size()), dy(input.size() + guard);
+      dm(modulation.size()), dy(packed_elements + guard),
+      reference(input.size());
   DeviceArray<std::uint32_t> dr(row_map.size());
-  DeviceArray<float> di(inverse.size());
-  std::vector<std::uint16_t> result(input.size() + guard, 0x7fc1U);
+  DeviceArray<float> di(rows);
+  std::vector<std::uint16_t> result(packed_elements + guard, 0x7fc1U);
   CHECK(dx.CopyFrom(input));
   CHECK(dw.CopyFrom(weight));
   CHECK(dm.CopyFrom(modulation));
   CHECK(dr.CopyFrom(row_map));
-  CHECK(di.CopyFrom(inverse));
   CHECK(dy.CopyFrom(result));
-  if (attention)
-    ops::LaunchPackedAttentionAdaLn(dx.get(), dw.get(), dm.get(), dr.get(),
-                                    di.get(), dy.get(), rows, nullptr);
-  else
-    ops::LaunchPackedMlpAdaLn(dx.get(), dw.get(), dm.get(), dr.get(), di.get(),
-                              dy.get(), rows, nullptr);
+  (attention ? ops::LaunchPackedAttentionAdaLn : ops::LaunchPackedMlpAdaLn)(
+      dx.get(), dw.get(), dm.get(), dr.get(), dy.get(), rows, nullptr);
+  const std::uint32_t shift_slot = attention ? 0 : 3;
+  ops::LaunchAdaLnSplit(dx.get(), dw.get(), dm.get(), dr.get(), di.get(),
+                        reference.get(), rows, width, slots, shift_slot,
+                        shift_slot + 1, h3::kDitNormEpsilon, nullptr);
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(dy.CopyTo(result));
-  bool exact = true;
-  for (std::size_t t = 0; t < rows; ++t)
+  std::vector<std::uint16_t> expected(input.size());
+  CHECK(reference.CopyTo(expected));
+  bool exact = true, accurate = true;
+  for (std::size_t t = 0; t < rows; ++t) {
+    double square = 0;
+    for (std::size_t c = 0; c < width; ++c)
+      square += std::pow(double(ToFloat(input[t * width + c])), 2);
+    const double inverse = 1 / std::sqrt(square / width + h3::kDitNormEpsilon);
+    const auto* factors = &modulation[row_map[t] * slots * width];
     for (std::size_t c = 0; c < width; ++c) {
-      const auto base = row_map[t] * h3::kDitModulationSlots * width;
-      const double norm = double(ToFloat(input[t * width + c])) * inverse[t] *
-                          ToFloat(weight[c]);
-      const double expected =
-          norm * (1.0 +
-                  ToFloat(modulation[base + (attention ? 1 : 4) * width + c])) +
-          ToFloat(modulation[base + (attention ? 0 : 3) * width + c]);
-      exact &= result[(c / 16 * rows + t) * 16 + c % 16] ==
-               ToBf16(static_cast<float>(expected));
+      const auto got = result[PackedIndex(rows, t, c)];
+      exact &= got == expected[t * width + c];
+      const double shift = ToFloat(factors[shift_slot * width + c]);
+      const double scaled =
+          ToFloat(input[t * width + c]) * inverse * ToFloat(weight[c]) *
+          (1.0 + ToFloat(factors[(shift_slot + 1) * width + c]));
+      // Half a BF16 step, and the FP32 rounding of the two terms.
+      accurate &= std::abs(ToFloat(got) - (scaled + shift)) <=
+                  std::abs(scaled + shift) * 0x1p-8 +
+                      (std::abs(scaled) + std::abs(shift)) * 0x1p-20;
     }
+  }
   CHECK(exact);
-  for (std::size_t i = input.size(); i < result.size(); ++i)
+  CHECK(accurate);
+  for (std::size_t i = packed_elements; i < result.size(); ++i)
     CHECK(result[i] == 0x7fc1U);
   // Diagnostic readback must restore the public row-major tensor layout.
   ops::LaunchUnpackDense(dy.get(), dx.get(), rows, width, nullptr);
@@ -805,13 +867,12 @@ void CheckPackedAdaLn(bool attention) {
   exact = true;
   for (std::size_t t = 0; t < rows; ++t)
     for (std::size_t c = 0; c < width; ++c)
-      exact &=
-          input[t * width + c] == result[(c / 16 * rows + t) * 16 + c % 16];
+      exact &= input[t * width + c] == result[PackedIndex(rows, t, c)];
   CHECK(exact);
 }
 
-void CheckNativeFfnUp() {
-  constexpr std::size_t rows = 129, guard = 16;
+void CheckNativeFfnUp(std::size_t rows) {
+  constexpr std::size_t guard = 16;
   constexpr auto m = h3::kDitFeedForwardSize, k = h3::kDitHiddenSize;
   std::vector<std::uint16_t> weights(std::size_t(m) * k * 2, 0),
       input(rows * k);
@@ -830,14 +891,15 @@ void CheckNativeFfnUp() {
       expected_fused[t * m * 2 + m + r] =
           ToBf16(std::fma(ToFloat(input[t * k + second]), -0.25F, 0.0F));
     }
+  const std::size_t padded = ops::PaddedRows(rows);
   DeviceArray<std::uint16_t> dw(weights.size()), packed_weight(weights.size()),
-      dx(input.size()), packed_input(input.size()), dy(rows * m + guard),
+      dx(input.size()), packed_input(padded * k), dy(padded * m + guard),
       d_expected_fused(expected_fused.size()), d_expected(rows * m);
   DeviceArray<float> lookup(65536);
   CHECK(dw.CopyFrom(weights));
   CHECK(dx.CopyFrom(input));
   CHECK(d_expected_fused.CopyFrom(expected_fused));
-  std::vector<std::uint16_t> result(rows * m + guard, 0x7fc1U);
+  std::vector<std::uint16_t> result(padded * m + guard, 0x7fc1U);
   CHECK(dy.CopyFrom(result));
   ops::LaunchBf16SiluLookup(lookup.get(), nullptr);
   ops::LaunchPackFfnUpWeights(dw.get(), packed_weight.get(), nullptr);
@@ -852,7 +914,7 @@ void CheckNativeFfnUp() {
   bool exact = true;
   for (std::size_t t = 0; t < rows; ++t)
     for (std::size_t r = 0; r < m; ++r) {
-      const auto actual = result[(r / 16 * rows + t) * 16 + r % 16];
+      const auto actual = result[PackedIndex(rows, t, r)];
       if (exact && actual != expected[t * m + r])
         std::cerr << "FFN up mismatch row=" << t << " channel=" << r
                   << " actual_bits=" << actual
@@ -860,12 +922,11 @@ void CheckNativeFfnUp() {
       exact &= actual == expected[t * m + r];
     }
   CHECK(exact);
-  for (std::size_t i = rows * m; i < result.size(); ++i)
+  for (std::size_t i = padded * m; i < result.size(); ++i)
     CHECK(result[i] == 0x7fc1U);
 }
 
-void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
-                          bool packed_output = false) {
+void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F) {
   constexpr std::uint32_t kHeads = 3, kDimension = 128;
   constexpr std::size_t kGuard = 16;
   const std::size_t elements = std::size_t(rows) * kHeads * kDimension;
@@ -880,59 +941,55 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
   std::vector<std::uint16_t> query(elements), key(elements), value(elements);
   for (std::size_t i = 0; i < elements; ++i) {
     query[i] = ToBf16(random(i * 3) * query_scale);
-    key[i] = ToBf16(random(i * 3 + 1) * query_scale);
+    key[i] = ToBf16(random(i * 3 + 1) * query_scale * ops::kKeyScale);
     value[i] = ToBf16(random(i * 3 + 2));
   }
-  DeviceArray<std::uint16_t> dq(elements), dk(elements), dv(elements);
-  DeviceArray<std::uint16_t> output(elements + kGuard);
   const std::size_t packed_elements =
-      std::size_t((rows + 31U) & ~31U) * kHeads * kDimension;
-  DeviceArray<std::uint16_t> packed(packed_elements + kGuard);
-  std::vector<std::uint16_t> packed_host(packed_elements + kGuard, 0x7fc1U);
-  if (packed_output) {
-    const auto stride = (rows + 31U) & ~31U;
-    for (std::uint32_t h = 0; h < kHeads; ++h)
-      for (std::uint32_t d = 0; d < kDimension; ++d)
-        for (std::uint32_t t = 0; t < stride; ++t)
-          packed_host[(std::size_t(h) * kDimension + d) * stride + t] =
-              t < rows ? value[(std::size_t(h) * rows + t) * kDimension + d]
-                       : 0;
-  }
-  CHECK(packed.CopyFrom(packed_host));
-  CHECK(dq.CopyFrom(query));
-  CHECK(dk.CopyFrom(key));
-  CHECK(dv.CopyFrom(value));
-  std::vector<std::uint16_t> actual(elements + kGuard, 0x7fc1U);
-  CHECK(output.CopyFrom(actual));
-  const auto run = [&] {
-    if (packed_output)
-      ops::LaunchProjectionAttention(dq.get(), dk.get(), packed.get(),
-                                     output.get(), rows, kHeads, nullptr);
-    else
-      ops::LaunchWmmaAttention(dq.get(), dk.get(), dv.get(), output.get(),
-                               packed.get(), rows, kHeads, nullptr);
+      std::size_t(ops::PaddedRows(rows)) * kHeads * kDimension;
+  // Only the tails of the values are zero.
+  std::vector<std::uint16_t> packed_query(packed_elements, 0x7fc1U),
+      packed_key(packed_elements, ToBf16(3.0F)),
+      packed_value(packed_elements, 0);
+  for (std::uint32_t h = 0; h < kHeads; ++h)
+    for (std::uint32_t t = 0; t < rows; ++t)
+      for (std::uint32_t d = 0; d < kDimension; ++d) {
+        const std::size_t i = (std::size_t(h) * rows + t) * kDimension + d;
+        packed_query[QueryIndex(rows, h, t, d)] = query[i];
+        packed_key[QueryIndex(rows, h, t, d)] = key[i];
+        packed_value[ValueIndex(rows, h, t, d)] = value[i];
+      }
+  DeviceArray<std::uint16_t> dq(packed_elements), dk(packed_elements),
+      dv(packed_elements), output(packed_elements + kGuard);
+  CHECK(dq.CopyFrom(packed_query));
+  CHECK(dk.CopyFrom(packed_key));
+  CHECK(dv.CopyFrom(packed_value));
+  std::vector<std::uint16_t> packed(packed_elements + kGuard, 0x7fc1U);
+  CHECK(output.CopyFrom(packed));
+  std::vector<std::uint16_t> actual(elements);
+  const auto run = [&](std::vector<std::uint16_t>* result) {
+    ops::LaunchWmmaAttention(dq.get(), dk.get(), dv.get(), output.get(), rows,
+                             kHeads, nullptr);
     CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(output.CopyTo(packed));
+    for (std::uint32_t t = 0; t < rows; ++t)
+      for (std::uint32_t c = 0; c < kHeads * kDimension; ++c)
+        (*result)[std::size_t(t) * kHeads * kDimension + c] =
+            packed[PackedIndex(rows, t, c)];
   };
-  run();
-  CHECK(output.CopyTo(actual));
-  CHECK(packed.CopyTo(packed_host));
-  for (std::size_t i = packed_elements; i < packed_host.size(); ++i)
-    CHECK(packed_host[i] == 0x7fc1U);
+  run(&actual);
   for (std::size_t i = 0; i < elements; ++i) {
     if (!std::isfinite(ToFloat(actual[i]))) {
       CHECK(false);
       return;
     }
   }
-  for (std::size_t i = elements; i < actual.size(); ++i)
-    CHECK(actual[i] == 0x7fc1U);
-  run();
-  std::vector<std::uint16_t> replay(actual.size());
-  CHECK(output.CopyTo(replay));
+  for (std::size_t i = packed_elements; i < packed.size(); ++i)
+    CHECK(packed[i] == 0x7fc1U);
+  std::vector<std::uint16_t> replay(elements);
+  run(&replay);
   CHECK(replay == actual);
 
   // Independent dense FP64 softmax/PV, including the final key and query tails.
-  // Do not compare against another optimized Gufo attention implementation.
   double error_squared = 0, norm_squared = 0, max_error = 0, max_reference = 0;
   for (std::uint32_t head = 0; head < kHeads; ++head) {
     for (std::uint32_t row : {0U, rows / 2, rows - 1}) {
@@ -945,7 +1002,7 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
               double(ToFloat(
                   query[(std::size_t(head) * rows + row) * kDimension + d])) *
               ToFloat(key[(std::size_t(head) * rows + k) * kDimension + d]);
-        probabilities[k] = dot / std::sqrt(double(kDimension));
+        probabilities[k] = dot * std::log(2.0);
         maximum = std::max(maximum, probabilities[k]);
       }
       double denominator = 0;
@@ -959,11 +1016,7 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
           reference +=
               probabilities[k] / denominator *
               ToFloat(value[(std::size_t(head) * rows + k) * kDimension + d]);
-        const auto index =
-            packed_output ? ((std::size_t(head) * kDimension + d) / 16 * rows +
-                             row) * 16 +
-                                d % 16
-                          : (std::size_t(row) * kHeads + head) * kDimension + d;
+        const auto index = (std::size_t(row) * kHeads + head) * kDimension + d;
         const double delta = ToFloat(actual[index]) - reference;
         error_squared += delta * delta;
         norm_squared += reference * reference;
@@ -975,8 +1028,7 @@ void CheckNativeAttention(std::uint32_t rows, float query_scale = 1.7F,
   const double relative_l2 = std::sqrt(error_squared / norm_squared);
   const double relative_max = max_error / max_reference;
   std::cout << "H3 native attention FP64 teacher rows=" << rows
-            << " scale=" << query_scale << " packed=" << packed_output
-            << " relative_l2=" << relative_l2
+            << " scale=" << query_scale << " relative_l2=" << relative_l2
             << " relative_max=" << relative_max << '\n';
   CHECK(relative_l2 < 0.004);
   CHECK(relative_max < 0.01);
@@ -986,30 +1038,30 @@ void CheckSparseAttentionOver65536Rows() {
   constexpr std::uint32_t kRows = 70000U;
   constexpr std::uint32_t kHeads = 1U;
   constexpr std::uint32_t kDim = 128U;
-  constexpr std::uint32_t kPaddedRows = (kRows + 31U) & ~31U;
-  const std::size_t qk_count = static_cast<std::size_t>(kHeads) * kRows * kDim;
-  const std::size_t v_count =
-      static_cast<std::size_t>(kHeads) * kPaddedRows * kDim;
-  std::vector<std::uint16_t> q(qk_count, ToBf16(0.25F));
-  std::vector<std::uint16_t> k(qk_count, ToBf16(0.25F));
-  std::vector<std::uint16_t> v(v_count, ToBf16(0.5F));
+  const std::size_t packed_count =
+      static_cast<std::size_t>(ops::PaddedRows(kRows)) * kHeads * kDim;
+  std::vector<std::uint16_t> q(packed_count, ToBf16(0.25F));
+  std::vector<std::uint16_t> k(packed_count, ToBf16(0.25F * ops::kKeyScale));
+  std::vector<std::uint16_t> v(packed_count, ToBf16(0.5F));
   for (std::uint32_t r = 0; r < kRows; ++r) {
-    v[r * 16U + 0] = ToBf16(r < 3200U ? 1.0F : 0.25F);
+    v[ValueIndex(kRows, 0, r, 0)] = ToBf16(r < 3200U ? 1.0F : 0.25F);
   }
-  DeviceArray<std::uint16_t> d_q(qk_count), d_k(qk_count), d_pv(v_count),
-      d_out(qk_count);
+  DeviceArray<std::uint16_t> d_q(packed_count), d_k(packed_count),
+      d_pv(packed_count), d_out(packed_count);
   CHECK(d_q.CopyFrom(q));
   CHECK(d_k.CopyFrom(k));
   CHECK(d_pv.CopyFrom(v));
-  ops::LaunchProjectionAttention(d_q.get(), d_k.get(), d_pv.get(), d_out.get(),
-                                 kRows, kHeads, nullptr, 3200U);
+  const ops::SparseAttentionHints hints{
+      .protected_prefix_rows = 3200U,
+  };
+  ops::LaunchWmmaAttention(d_q.get(), d_k.get(), d_pv.get(), d_out.get(), kRows,
+                           kHeads, nullptr, hints);
   CHECK(hipGetLastError() == hipSuccess);
   CHECK(hipDeviceSynchronize() == hipSuccess);
-  std::vector<std::uint16_t> out(qk_count);
+  std::vector<std::uint16_t> out(packed_count);
   CHECK(d_out.CopyTo(out));
-  for (std::size_t idx : {std::size_t{0}, std::size_t{1024},
-                          qk_count - 16U}) {
-    CHECK(std::isfinite(ToFloat(out[idx])));
+  for (std::uint32_t r : {0U, 1024U, kRows - 1U}) {
+    CHECK(std::isfinite(ToFloat(out[PackedIndex(kRows, r, 0)])));
   }
 }
 
@@ -1056,15 +1108,13 @@ void CheckSparseAttentionHints28k() {
   constexpr std::uint32_t kRows = 28000U;
   constexpr std::uint32_t kHeads = 1U;
   constexpr std::uint32_t kDim = 128U;
-  constexpr std::uint32_t kPaddedRows = (kRows + 31U) & ~31U;
-  const std::size_t qk_count = static_cast<std::size_t>(kHeads) * kRows * kDim;
-  const std::size_t v_count =
-      static_cast<std::size_t>(kHeads) * kPaddedRows * kDim;
-  std::vector<std::uint16_t> q(qk_count, ToBf16(0.25F));
-  std::vector<std::uint16_t> k(qk_count, ToBf16(0.25F));
-  std::vector<std::uint16_t> v(v_count, ToBf16(0.5F));
-  DeviceArray<std::uint16_t> d_q(qk_count), d_k(qk_count), d_pv(v_count),
-      d_out(qk_count);
+  const std::size_t packed_count =
+      static_cast<std::size_t>(ops::PaddedRows(kRows)) * kHeads * kDim;
+  std::vector<std::uint16_t> q(packed_count, ToBf16(0.25F));
+  std::vector<std::uint16_t> k(packed_count, ToBf16(0.25F * ops::kKeyScale));
+  std::vector<std::uint16_t> v(packed_count, ToBf16(0.5F));
+  DeviceArray<std::uint16_t> d_q(packed_count), d_k(packed_count),
+      d_pv(packed_count), d_out(packed_count);
   CHECK(d_q.CopyFrom(q));
   CHECK(d_k.CopyFrom(k));
   CHECK(d_pv.CopyFrom(v));
@@ -1075,15 +1125,14 @@ void CheckSparseAttentionHints28k() {
       .video_begin_row = 3910U,
       .video_frame_rows = 390U,
   };
-  ops::LaunchProjectionAttention(d_q.get(), d_k.get(), d_pv.get(), d_out.get(),
-                                 kRows, kHeads, nullptr, hints);
+  ops::LaunchWmmaAttention(d_q.get(), d_k.get(), d_pv.get(), d_out.get(), kRows,
+                           kHeads, nullptr, hints);
   CHECK(hipGetLastError() == hipSuccess);
   CHECK(hipDeviceSynchronize() == hipSuccess);
-  std::vector<std::uint16_t> out(qk_count);
+  std::vector<std::uint16_t> out(packed_count);
   CHECK(d_out.CopyTo(out));
-  for (std::size_t idx : {std::size_t{0}, std::size_t{3100 * 16},
-                          std::size_t{3910 * 16}, qk_count - 16U}) {
-    CHECK(std::isfinite(ToFloat(out[idx])));
+  for (std::uint32_t r : {0U, 3100U, 3910U, kRows - 1U}) {
+    CHECK(std::isfinite(ToFloat(out[PackedIndex(kRows, r, 0)])));
   }
 }
 
@@ -1194,6 +1243,334 @@ void CheckVideoVaeFromBf16Ops() {
   CHECK(va == vb);
 }
 
+void CheckRef2vaWmmaAttention() {
+  const auto random = [](std::uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return (static_cast<int>(x % 20001) - 10000) * 0.00015F;
+  };
+  const auto verify_fp64 = [&](std::string_view label,
+                               std::span<const std::uint16_t> q,
+                               std::span<const std::uint16_t> k,
+                               std::span<const std::uint16_t> v,
+                               std::span<const std::uint16_t> actual,
+                               std::uint32_t rows, std::uint32_t q_heads,
+                               std::uint32_t kv_heads, std::uint32_t dim,
+                               bool causal, std::uint32_t q_stride,
+                               std::uint32_t kv_stride, std::uint32_t q_off,
+                               std::uint32_t k_off, std::uint32_t v_off) {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+    const std::uint32_t group = q_heads / kv_heads;
+    double err_sq = 0.0, ref_sq = 0.0, max_err = 0.0, max_ref = 0.0;
+    for (std::uint32_t h :
+         {0U, q_heads / 2U, q_heads - 1U}) {
+      const std::uint32_t kh = h / group;
+      for (std::uint32_t r : {0U, rows / 2U, rows - 1U}) {
+        const std::uint32_t end = causal ? r + 1U : rows;
+        std::vector<double> probs(end);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (std::uint32_t j = 0; j < end; ++j) {
+          double dot = 0.0;
+          for (std::uint32_t d = 0; d < dim; ++d) {
+            dot += static_cast<double>(
+                       ToFloat(q[static_cast<std::size_t>(r) * q_stride +
+                                 q_off + h * dim + d])) *
+                   static_cast<double>(
+                       ToFloat(k[static_cast<std::size_t>(j) * kv_stride +
+                                 k_off + kh * dim + d]));
+          }
+          probs[j] = dot * scale;
+          mx = std::max(mx, probs[j]);
+        }
+        double denom = 0.0;
+        for (double& p : probs) {
+          p = std::exp(p - mx);
+          denom += p;
+        }
+        for (std::uint32_t d = 0; d < dim; ++d) {
+          double ref = 0.0;
+          for (std::uint32_t j = 0; j < end; ++j) {
+            ref += (probs[j] / denom) *
+                   static_cast<double>(
+                       ToFloat(v[static_cast<std::size_t>(j) * kv_stride +
+                                 v_off + kh * dim + d]));
+          }
+          const double got =
+              ToFloat(actual[(static_cast<std::size_t>(r) * q_heads + h) * dim +
+                             d]);
+          const double diff = got - ref;
+          err_sq += diff * diff;
+          ref_sq += ref * ref;
+          max_err = std::max(max_err, std::abs(diff));
+          max_ref = std::max(max_ref, std::abs(ref));
+        }
+      }
+    }
+    const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1.0e-18));
+    const double rel_max = max_err / std::max(max_ref, 1.0e-12);
+    std::cout << label << " rows=" << rows << " relative_l2=" << rel_l2
+              << " relative_max=" << rel_max << '\n';
+    CHECK(rel_l2 < 0.005);
+    CHECK(rel_max < 0.015);
+  };
+
+  // Vision tower attention: 16 heads, head_dim 72, packed [row][Q,K,V][16][72].
+  for (std::uint32_t rows : {33U, 129U}) {
+    constexpr std::uint32_t kHeads = 16U, kDim = 72U, kHidden = kHeads * kDim;
+    const std::size_t qkv_elems = static_cast<std::size_t>(rows) * 3U * kHidden;
+    std::vector<std::uint16_t> qkv(qkv_elems);
+    for (std::size_t i = 0; i < qkv_elems; ++i)
+      qkv[i] = ToBf16(random(static_cast<std::uint32_t>(i * 7U + rows)));
+    DeviceArray<std::uint16_t> d_qkv(qkv_elems),
+        d_out(static_cast<std::size_t>(rows) * kHidden),
+        d_scratch(ops::VisionAttentionScratch(rows));
+    CHECK(d_qkv.CopyFrom(qkv));
+    ops::LaunchVisionWmmaAttention(d_qkv.get(), d_out.get(), d_scratch.get(),
+                                   rows, nullptr);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<std::uint16_t> out(static_cast<std::size_t>(rows) * kHidden);
+    CHECK(d_out.CopyTo(out));
+    verify_fp64("H3 vision WMMA attention", qkv, qkv, qkv, out, rows, kHeads,
+                kHeads, kDim, false, 3U * kHidden, 3U * kHidden, 0U, kHidden,
+                2U * kHidden);
+  }
+
+  // Prompt encoder causal GQA: 64 Q heads, 8 KV heads, head_dim 128.
+  for (std::uint32_t rows : {33U, 129U}) {
+    constexpr std::uint32_t kQH = 64U, kKVH = 8U, kDim = 128U;
+    std::vector<std::uint16_t> q(static_cast<std::size_t>(rows) * kQH * kDim),
+        k(static_cast<std::size_t>(rows) * kKVH * kDim), v(k.size());
+    for (std::size_t i = 0; i < q.size(); ++i)
+      q[i] = ToBf16(random(static_cast<std::uint32_t>(i * 3U + 11U)));
+    for (std::size_t i = 0; i < k.size(); ++i) {
+      k[i] = ToBf16(random(static_cast<std::uint32_t>(i * 5U + 17U)));
+      v[i] = ToBf16(random(static_cast<std::uint32_t>(i * 11U + 23U)));
+    }
+    DeviceArray<std::uint16_t> dq(q.size()), dk(k.size()), dv(v.size()),
+        d_out(q.size()), d_scratch(ops::CausalAttentionScratch(rows));
+    CHECK(dq.CopyFrom(q));
+    CHECK(dk.CopyFrom(k));
+    CHECK(dv.CopyFrom(v));
+    ops::LaunchCausalWmmaAttention(dq.get(), dk.get(), dv.get(), d_out.get(),
+                                   d_scratch.get(), rows, nullptr);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<std::uint16_t> out(q.size());
+    CHECK(d_out.CopyTo(out));
+    verify_fp64("H3 prompt causal WMMA attention", q, k, v, out, rows, kQH,
+                kKVH, kDim, true, kQH * kDim, kKVH * kDim, 0U, 0U, 0U);
+  }
+
+  // Text refiner noncausal attention: 56 heads, head_dim 128.
+  {
+    constexpr std::uint32_t rows = 129U, kHeads = 56U, kDim = 128U;
+    std::vector<std::uint16_t> q(static_cast<std::size_t>(rows) * kHeads *
+                                 kDim),
+        k(q.size()), v(q.size());
+    for (std::size_t i = 0; i < q.size(); ++i) {
+      q[i] = ToBf16(random(static_cast<std::uint32_t>(i * 3U + 29U)));
+      k[i] = ToBf16(random(static_cast<std::uint32_t>(i * 7U + 31U)));
+      v[i] = ToBf16(random(static_cast<std::uint32_t>(i * 13U + 37U)));
+    }
+    DeviceArray<std::uint16_t> dq(q.size()), dk(k.size()), dv(v.size()),
+        d_out(q.size()), d_scratch(ops::RefinerAttentionScratch(rows));
+    CHECK(dq.CopyFrom(q));
+    CHECK(dk.CopyFrom(k));
+    CHECK(dv.CopyFrom(v));
+    ops::LaunchRefinerWmmaAttention(dq.get(), dk.get(), dv.get(), d_out.get(),
+                                    d_scratch.get(), rows, nullptr);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<std::uint16_t> out(q.size());
+    CHECK(d_out.CopyTo(out));
+    verify_fp64("H3 refiner WMMA attention", q, k, v, out, rows, kHeads, kHeads,
+                kDim, false, kHeads * kDim, kHeads * kDim, 0U, 0U, 0U);
+  }
+}
+
+void CheckVideoVaeConv() {
+  namespace conv = gufo::minimax_h3::video_vae_conv;
+  const auto random = [](std::uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return (static_cast<int>(x % 2001) - 1000) * 0.001F;
+  };
+  const auto reflect = [](int index, int extent) {
+    while (index < 0 || index >= extent) {
+      if (index < 0)
+        index = -index;
+      if (index >= extent)
+        index = 2 * (extent - 1) - index;
+    }
+    return index;
+  };
+  DeviceArray<float> scratch(conv::kScratchBytes / sizeof(float));
+
+  const auto run_case = [&](std::string_view name, int frames, int h, int w,
+                            int in_ch, int out_ch, int kernel, int taps,
+                            int time_stride, int stride, bool winograd,
+                            bool accumulate, bool with_norm) {
+    const conv::Shape shape{.inputs = in_ch,
+                            .outputs = out_ch,
+                            .kernel = kernel,
+                            .taps = taps,
+                            .winograd = winograd};
+    const int terms = shape.terms();
+    const int k2 = kernel * kernel;
+    const std::size_t in_elems =
+        static_cast<std::size_t>(frames) * h * w * terms;
+    const std::size_t w_elems =
+        static_cast<std::size_t>(out_ch) * in_ch * taps * k2;
+    std::vector<float> input(in_elems, 0.0F), weight(w_elems), bias(out_ch),
+        factors(static_cast<std::size_t>(frames) * 2 * terms, 0.0F);
+    for (int t = 0; t < frames; ++t)
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          for (int c = 0; c < in_ch; ++c)
+            input[((static_cast<std::size_t>(t) * h + y) * w + x) * terms + c] =
+                random(static_cast<std::uint32_t>(
+                    ((t * h + y) * w + x) * in_ch + c + 17));
+    for (std::size_t i = 0; i < w_elems; ++i)
+      weight[i] = random(static_cast<std::uint32_t>(i * 3 + 101)) * 0.5F;
+    for (int c = 0; c < out_ch; ++c)
+      bias[c] = random(static_cast<std::uint32_t>(c * 5 + 211)) * 0.25F;
+    if (with_norm) {
+      for (int t = 0; t < frames; ++t)
+        for (int c = 0; c < in_ch; ++c) {
+          factors[(static_cast<std::size_t>(t) * 2) * terms + c] = 0.8F;
+          factors[(static_cast<std::size_t>(t) * 2 + 1) * terms + c] = -0.15F;
+        }
+    }
+    const conv::Plane in_plane{frames, h, w};
+    const conv::Convolution desc{.weights = nullptr,
+                                 .plane = in_plane,
+                                 .time_stride = time_stride,
+                                 .stride = stride};
+    // Compute expected output plane matching OutputPlane.
+    const int out_frames = (frames + time_stride - 1) / time_stride;
+    const int out_h = h / stride;
+    const int out_w = w / stride;
+    const std::size_t out_elems =
+        static_cast<std::size_t>(out_frames) * out_h * out_w * out_ch;
+    std::vector<float> initial(out_elems, 0.0F);
+    if (accumulate) {
+      for (std::size_t i = 0; i < out_elems; ++i)
+        initial[i] = random(static_cast<std::uint32_t>(i * 7 + 307));
+    }
+
+    DeviceArray<float> d_in(in_elems), d_w(w_elems),
+        d_packed(conv::PackedWeightBytes(shape) / sizeof(float)), d_b(out_ch),
+        d_out(out_elems), d_factors(factors.size());
+    CHECK(d_in.CopyFrom(input));
+    CHECK(d_w.CopyFrom(weight));
+    CHECK(d_b.CopyFrom(bias));
+    CHECK(d_out.CopyFrom(initial));
+    CHECK(d_factors.CopyFrom(factors));
+    conv::LaunchPackWeights(d_w.get(), shape, d_packed.get(), nullptr);
+    const conv::Weights weights{.packed = d_packed.get(),
+                                .bias = d_b.get(),
+                                .shape = shape};
+    conv::Convolution run = desc;
+    run.weights = &weights;
+    run.input = d_in.get();
+    run.factors = with_norm ? d_factors.get() : nullptr;
+    run.output = d_out.get();
+    run.accumulate = accumulate;
+    const std::size_t stat_elems = conv::StatisticsElements(run);
+    DeviceArray<float2> d_stats(stat_elems);
+    run.statistics = d_stats.get();
+    conv::LaunchConvolution(run, scratch.get(), nullptr);
+    CHECK(hipGetLastError() == hipSuccess);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> got(out_elems);
+    CHECK(d_out.CopyTo(got));
+
+    // Independent FP64 reference.
+    const int pad = stride == 1 ? kernel / 2 : 0;
+    double err_sq = 0.0, ref_sq = 0.0, max_err = 0.0;
+    for (int ot = 0; ot < out_frames; ++ot) {
+      for (int oy = 0; oy < out_h; ++oy) {
+        for (int ox = 0; ox < out_w; ++ox) {
+          for (int oc = 0; oc < out_ch; ++oc) {
+            double acc = bias[oc];
+            for (int ic = 0; ic < in_ch; ++ic) {
+              for (int tap = 0; tap < taps; ++tap) {
+                const int it = ot * time_stride - (taps - 1) + tap;
+                if (it < 0 || it >= frames)
+                  continue;
+                for (int ky = 0; ky < kernel; ++ky) {
+                  const int iy = reflect(oy * stride - pad + ky, h);
+                  for (int kx = 0; kx < kernel; ++kx) {
+                    const int ix = reflect(ox * stride - pad + kx, w);
+                    double x =
+                        input[((static_cast<std::size_t>(it) * h + iy) * w +
+                               ix) *
+                                  terms +
+                              ic];
+                    if (with_norm) {
+                      const double s =
+                          factors[(static_cast<std::size_t>(it) * 2) * terms +
+                                  ic];
+                      const double b =
+                          factors[(static_cast<std::size_t>(it) * 2 + 1) *
+                                      terms +
+                                  ic];
+                      const double v = x * s + b;
+                      x = v / (1.0 + std::exp(-v));
+                    }
+                    const double wt =
+                        weight[(((static_cast<std::size_t>(oc) * in_ch + ic) *
+                                     taps +
+                                 tap) *
+                                    kernel +
+                                ky) *
+                                   kernel +
+                               kx];
+                    acc += x * wt;
+                  }
+                }
+              }
+            }
+            const std::size_t out_idx =
+                ((static_cast<std::size_t>(ot) * out_h + oy) * out_w + ox) *
+                    out_ch +
+                oc;
+            const double ref = accumulate ? acc + initial[out_idx] : acc;
+            const double diff = got[out_idx] - ref;
+            err_sq += diff * diff;
+            ref_sq += ref * ref;
+            max_err = std::max(max_err, std::abs(diff));
+          }
+        }
+      }
+    }
+    const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1.0e-18));
+    std::cout << name << " relative_l2=" << rel_l2 << " max_err=" << max_err
+              << '\n';
+    CHECK(rel_l2 < 1.0e-5);
+  };
+
+  // Winograd F(4x4, 3x3) with fused norm+SiLU+accumulate+stats and causal taps.
+  run_case("H3 VisualVAE Winograd 3D+norm+accum", 5, 8, 8, 32, 128, 3, 3, 1, 1,
+           true, true, true);
+  // Plain 3-channel padded conv_in.
+  run_case("H3 VisualVAE direct conv_in 3->128", 3, 8, 8, 3, 128, 3, 3, 1, 1,
+           false, false, false);
+  // Causal strided 3D downsample.
+  run_case("H3 VisualVAE direct downsample s2 t2", 5, 8, 8, 32, 32, 3, 3, 2, 2,
+           false, false, false);
+  // 1x1 shortcut / quant_conv.
+  run_case("H3 VisualVAE direct 1x1", 2, 8, 8, 32, 48, 1, 1, 1, 1, false, false,
+           false);
+}
+
 bool HasGfx1151() {
   int device = 0;
   hipDeviceProp_t properties{};
@@ -1213,21 +1590,27 @@ int CheckAnalytic() {
   CheckPatchAndFinalProjection();
   CheckGroupedQkvAndAttention();
   CheckFusedQkvNormRope();
-  CheckNativeQkv();
-  CheckNativeHiddenProjection(false);
-  CheckNativeHiddenProjection(true);
-  CheckPackedAdaLn(false);
-  CheckPackedAdaLn(true);
-  CheckNativeFfnUp();
+  // One row tile and its tail, and several passes.
+  for (std::size_t rows : {129U, 4097U}) {
+    CheckNativeQkv(rows);
+    CheckNativeHiddenProjection(Branch::kFeedForward, rows);
+    CheckNativeHiddenProjection(Branch::kAttention, rows);
+    CheckNativeHiddenProjection(Branch::kAttentionAlone, rows);
+    CheckNativeFfnUp(rows);
+  }
+  for (const std::size_t rows : {1U, 129U, 1872U}) {
+    CheckPackedAdaLn(false, rows);
+    CheckPackedAdaLn(true, rows);
+  }
   for (std::uint32_t rows : {1U, 8U, 9U, 31U, 32U, 33U, 63U, 64U, 65U, 127U,
                              128U, 129U, 528U, 4096U, 4097U})
     CheckNativeAttention(rows);
   CheckNativeAttention(33, 0.0F);
   CheckNativeAttention(65, 6.0F);
-  CheckNativeAttention(129, 1.7F, true);
-  CheckNativeAttention(4097, 1.7F, true);
   CheckSparseAttentionOver65536Rows();
   CheckSparseAttentionHints28k();
+  CheckRef2vaWmmaAttention();
+  CheckVideoVaeConv();
   CheckApplyBf16WeightLoras();
   CheckVideoVaeFromBf16Ops();
   if (failures != 0) {

@@ -3,6 +3,7 @@
 //
 //   nemochonk_nano_rollback_check --model GGUF --ids IDS [--mtp MTP_GGUF]
 //                                 [--prompt N] [--steps S] [--seed X]
+//                                 [--expert-cache-bytes N]
 //
 // The reference decodes the tokens after the prompt one at a time (two spans
 // of them as prompt passes) and records the logits and the recurrent state
@@ -10,9 +11,9 @@
 // branch of a tree, and must leave exactly that state, whether something
 // reads it (the kept rows are settled) or the next pass starts from it (the
 // pass applies them). Covered:
-// 1. Every (rows, keep) of a chain and every (tree mode, accepted row), each
-//    followed by a state read, by a one-token Decode, and by each width of
-//    Verify.
+// 1. Every (rows, keep) of a chain (for the widths only a copy has, some) and
+//    every (tree mode, accepted row), each followed by a state read, by a
+//    one-token Decode, and by each width of Verify.
 // 2. `--steps` random steps over several sessions: Verify, trees, Decode of
 //    1..3 rows, DecodeBatch, VerifyBatch with mixed rows and keeps, state
 //    reads, prompt passes on both sides of a verification, verifications
@@ -23,6 +24,7 @@
 // Without --prompt the check runs from each of kPrompts: its tokens then
 // cross position 256 and 2,048 (where the indexer starts to select keys) and
 // run past both.
+// --expert-cache-bytes streams the routed experts through a cache of N bytes.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -33,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <gufo/ext/experimental/expert_stream.hpp>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -207,6 +210,7 @@ long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
 int main(int argc, char** argv) {
   std::string model, mtp, ids_path;
   std::vector<std::size_t> prompts(std::begin(kPrompts), std::end(kPrompts));
+  ExpertStreaming streaming;
   int steps = 400;
   unsigned seed = 1;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -223,6 +227,9 @@ int main(int argc, char** argv) {
       steps = std::atoi(v.c_str());
     } else if (a == "--seed") {
       seed = static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10));
+    } else if (a == "--expert-cache-bytes") {
+      streaming.stream = true;
+      streaming.cache_bytes = std::strtoull(v.c_str(), nullptr, 10);
     } else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -247,9 +254,18 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string err;
-  auto e = Engine::Load(model, prompt + Check::kLength + 64, &err, mtp);
+  auto e = Engine::Load(model, prompt + Check::kLength + 64, &err, mtp, {},
+                        streaming);
   if (!e) {
     std::fprintf(stderr, "%s\n", err.c_str());
+    return 1;
+  }
+  // Without serving nothing else fills the cache, and every use would miss.
+  if (auto* store = e->expert_store();
+      store && !gufo::expert_stream::FitAvailable(
+                   store, gufo::ext::HostAvailableBytes(),
+                   std::uint64_t{4} << 30)) {
+    std::fprintf(stderr, "cannot fill the expert cache\n");
     return 1;
   }
   long bad = 0;
@@ -285,17 +301,18 @@ long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
           c.Decode(*s, 1);
     };
     int width = 1;
-    const auto outcome = [&](auto&& run, const std::string& what) {
-      room(8);
+    const auto outcome = [&](auto&& run, const std::string& what,
+                             std::size_t kept = Engine::kMaxVerifyRows) {
+      room(kept);
       run();
       c.Read(*s, what);
-      room(8);
+      room(kept);
       run();
       room(1);
       c.Decode(*s, 1);
-      room(8);
+      room(kept);
       run();
-      room(8);
+      room(Engine::kMaxVerifyRows);
       c.Verify(*s, width, 1);
       width = width % Engine::kMaxVerifyRows + 1;
       c.Read(*s, what + " and a verify");
@@ -305,6 +322,13 @@ long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
         outcome(
             [&] { c.Verify(*s, rows, keep); },
             "verify " + std::to_string(rows) + " keep " + std::to_string(keep));
+    // Copies: wider than any other verification, a session alone.
+    for (const int rows : {9, 12, Engine::kMaxCopyRows})
+      for (const int keep : {1, 8, 9, rows})
+        outcome(
+            [&] { c.Verify(*s, rows, keep); },
+            "verify " + std::to_string(rows) + " keep " + std::to_string(keep),
+            static_cast<std::size_t>(keep));
     for (int mode = 1; mode <= 2; ++mode)
       for (int row = 0; row < 4; ++row)
         outcome([&] { c.Tree(*s, mode, row); },
@@ -313,7 +337,8 @@ long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
   std::printf("single steps: %s\n", c.bad == 0 ? "yes" : "NO");
 
   // 3. Every width at each position in turn, all its rows compared.
-  for (int rows = 1; rows <= Engine::kMaxVerifyRows; ++rows) {
+  for (int rows = 1; rows <= Engine::kMaxCopyRows;
+       rows += rows < Engine::kMaxVerifyRows ? 1 : 4) {
     auto s = c.Fresh();
     while (c.At(*s) < 24)
       c.Verify(*s, rows, 1, true);
@@ -348,7 +373,8 @@ long Run(Engine* e, const std::vector<std::int32_t>& ids, std::size_t prompt,
     const std::size_t left = c.Boundary(c.At(s)) - c.At(s);
     const int op = pick(21);
     if (op < 9) {
-      const int rows = 1 + pick(Engine::kMaxVerifyRows);
+      const int rows =
+          1 + pick(op < 2 ? Engine::kMaxCopyRows : Engine::kMaxVerifyRows);
       const int most = static_cast<int>(std::min<std::size_t>(left, rows));
       c.Verify(s, rows, 1 + pick(most));
     } else if (op < 12) {

@@ -14,6 +14,8 @@ param(
   [string]$SeedVr2Dir = "",
   [string]$UpscaleCacheDir = "",
   [string]$DefaultUpscaler = "quality",
+  [switch]$NoTeaCache,
+  [Nullable[double]]$TeaCacheThreshold = $null,
   [switch]$NoWebUi,
   [switch]$NoBrowser
 )
@@ -31,6 +33,8 @@ $ErrorActionPreference = "Stop"
   -SeedVr2Dir $SeedVr2Dir `
   -UpscaleCacheDir $UpscaleCacheDir `
   -DefaultUpscaler $DefaultUpscaler `
+  -NoTeaCache:$NoTeaCache `
+  -TeaCacheThreshold $TeaCacheThreshold `
   -NoWebUi:$NoWebUi `
   -NoBrowser:$NoBrowser
 

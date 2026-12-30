@@ -306,6 +306,14 @@ bool VideoVaeDecoder::DecodeSelected(std::span<const float>,
   return false;
 }
 
+bool VideoVaeDecoder::Reconfigure(const GenerationGeometry&,
+                                  std::string* error) {
+  if (error != nullptr) {
+    *error = "MiniMax H3 VisualVAE requires a HIP-enabled build";
+  }
+  return false;
+}
+
 const GenerationGeometry& VideoVaeDecoder::geometry() const noexcept {
   static const GenerationGeometry empty;
   return empty;

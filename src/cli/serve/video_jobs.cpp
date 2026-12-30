@@ -669,8 +669,7 @@ struct VideoJobService::Impl {
       }
       s3_corrector_disabled_by_cli = options.no_s3_corrector;
       s3_corrector_default =
-          !options.no_s3_corrector &&
-          (is_sulphur || !options.s3_corrector_path.empty());
+          !options.no_s3_corrector && !options.s3_corrector_path.empty();
       if (options.validate_model_inventory && !options.no_s3_corrector &&
           !options.s3_corrector_path.empty() && !s3_corrector_available) {
         initialization_error =

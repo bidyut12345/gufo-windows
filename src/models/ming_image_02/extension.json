@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "name": "ming_image_02",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "ming_image_02_register",
+  "registration_target": "gufo_ming_image_02",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "ming-image-02",
+      "capability": "image_generation",
+      "keys": [
+        "safetensors:ming_image_02",
+        "safetensors:MingImage02Design"
+      ],
+      "model_ids": [
+        "ming-image-0.2-design"
+      ],
+      "target": "gufo_ming_image_02_hip",
+      "entry": "ming_image_02_provider_register"
+    }
+  ],
+  "models": [
+    {
+      "id": "ming-image-0.2-design",
+      "provider": "ming-image-02",
+      "license": "mit",
+      "description": "Ming-Image 0.2 Design, S3-DiT 6B + BailingMM2 MoE + RGBA VAE",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "inclusionAI/Ming-Image-0.2-Design",
+            "revision": "main"
+          }
+        }
+      ]
+    }
+  ],
+  "targets": {
+    "gufo_ming_image_02": {
+      "requires": []
+    },
+    "gufo_ming_image_02_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "Ming-Image-0.2-Design",
+    "inputs": "BF16/INT8 safetensors; text-to-image, img2img and RGBA generation",
+    "guide": "docs/models/ming-image-0.2-design.md"
+  },
+  "tests": [],
+  "test_labels": [
+    "ming-image-0.2"
+  ]
+}

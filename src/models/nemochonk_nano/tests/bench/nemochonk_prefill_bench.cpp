@@ -4,6 +4,7 @@
 //   nemochonk_nano_prefill_bench [--check-only | --bench-only] [--quick]
 //                                [--packed]
 //                                [--dense | --moe | --attn]
+//                                [--route FILE]... [--sustain]
 //
 // Invariance: the outputs of 2048 tokens computed in batches of 1, 7, 64,
 // 333, 512 and 2048 rows (the head: 64 tokens) must be byte-identical (dense,
@@ -34,6 +35,8 @@ namespace {
 // --route <file>: int32 [4096][10] ids of recorded routing for the MoE
 // timings.
 std::vector<std::string> g_routes;
+// --sustain: time the routes at the clock the device holds under load.
+bool g_sustain = false;
 }  // namespace
 
 namespace {
@@ -154,7 +157,10 @@ DevFp4 MakeFp4(int n, int k, int ebase, std::uint64_t seed) {
     const std::size_t nb = std::min(chunk, blocks * 16 - o);
     h.resize(nb);
     for (std::size_t i = 0; i < nb; i += 8) {
-      const std::uint64_t v = r.Next();
+      std::uint64_t v = r.Next();
+      // As repacked: no -0 nibbles.
+      constexpr std::uint64_t k7 = 0x7777777777777777ull;
+      v &= (((v & k7) + k7) & ~k7) | k7;
       for (int b = 0; b < 8 && i + b < nb; ++b)
         h[i + b] = static_cast<std::uint8_t>(v >> (8 * b));
     }
@@ -315,6 +321,41 @@ void CheckDense(const Shape& sh) {
   FreeQ8(w);
 }
 
+/// The scales by chunk (Q8Matrix::dc) give the bytes the scales by row give:
+/// the whole matrix, and its rows from n / 3 on.
+void CheckChunkedScales(const Shape& sh) {
+  const int tokens = 333;
+  DevQ8 w = MakeQ8(sh.n, sh.k, 2000 + sh.n + sh.k);
+  const std::vector<float> hx = Activations(tokens, sh.k, sh.in, sh.n);
+  float* x = DevAlloc<float>(hx.size());
+  Up(x, hx);
+  const std::size_t ny = static_cast<std::size_t>(tokens) * sh.n;
+  float* y = DevAlloc<float>(ny);
+  __half* dc = DevAlloc<__half>(static_cast<std::size_t>(sh.n) * (sh.k / 32));
+  hipk::ChunkQ8Scales(nullptr, w.m, dc);
+  hipk::Q8Matrix chunked = w.m;
+  chunked.d = nullptr;
+  chunked.dc = dc;
+  chunked.dc_rows = sh.n;
+  const auto run = [&](const hipk::Q8Matrix& m, int row0) {
+    HIPC(hipMemset(y, 0xFF, ny * sizeof(float)));
+    hipk::GemmQ8(nullptr, m, x, sh.k, y + row0, sh.n, tokens,
+                 hipk::Epilogue::kStore, hipk::ActPrecision::kF16);
+    return Down(y, ny);
+  };
+  const int row0 = sh.n / 3;
+  const bool whole = Same(run(chunked, 0), run(w.m, 0));
+  const bool view = Same(run(hipk::Q8Rows(chunked, row0, sh.n - row0), row0),
+                         run(hipk::Q8Rows(w.m, row0, sh.n - row0), row0));
+  failures += !whole + !view;
+  std::printf("check %-11s scales by chunk: whole %s, rows %d.. %s\n", sh.name,
+              whole ? "PASS" : "FAIL", row0, view ? "PASS" : "FAIL");
+  (void)hipFree(x);
+  (void)hipFree(y);
+  (void)hipFree(dc);
+  FreeQ8(w);
+}
+
 /// kAdd and kRelu2 epilogues against GemvQ8's, on one shape, invariance too.
 void CheckEpilogues() {
   const int n = 4096, k = 3072, tokens = 2 * kTokens;
@@ -421,6 +462,39 @@ float HalfToFloat(std::uint16_t h) {
   float f;
   std::memcpy(&f, &bits, 4);
   return f;
+}
+
+/// F16 inputs give the bytes the same values give as F32: another load loop in
+/// the kernel, the same arithmetic. 333 tokens: whole and partial blocks.
+void CheckHalfInputs(const Shape& sh) {
+  const int tokens = 333;
+  DevQ8 w = MakeQ8(sh.n, sh.k, 3000 + sh.n + sh.k);
+  std::vector<float> hx = Activations(tokens, sh.k, sh.in, sh.n);
+  std::vector<std::uint16_t> hh(hx.size());
+  for (std::size_t i = 0; i < hx.size(); ++i) {
+    hh[i] = HalfBits(hx[i]);
+    hx[i] = HalfToFloat(hh[i]);
+  }
+  float* x = DevAlloc<float>(hx.size());
+  auto* x16 = DevAlloc<std::uint16_t>(hh.size());
+  Up(x, hx);
+  Up(x16, hh);
+  const std::size_t ny = static_cast<std::size_t>(tokens) * sh.n;
+  float* y = DevAlloc<float>(ny);
+  HIPC(hipMemset(y, 0xFF, ny * sizeof(float)));
+  hipk::GemmQ8(nullptr, w.m, x, sh.k, y, sh.n, tokens, hipk::Epilogue::kStore,
+               hipk::ActPrecision::kF16);
+  const std::vector<float> ref = Down(y, ny);
+  HIPC(hipMemset(y, 0xFF, ny * sizeof(float)));
+  hipk::GemmQ8(nullptr, w.m, reinterpret_cast<const _Float16*>(x16), sh.k, y,
+               sh.n, tokens, hipk::Epilogue::kStore);
+  const bool same = Same(Down(y, ny), ref);
+  failures += !same;
+  std::printf("check %-11s F16 inputs: %s\n", sh.name, same ? "PASS" : "FAIL");
+  (void)hipFree(x);
+  (void)hipFree(x16);
+  (void)hipFree(y);
+  FreeQ8(w);
 }
 
 // In kF16 mode h is F16 in bucket order per call: row i of the call's region
@@ -677,6 +751,63 @@ void BenchDense() {
   (void)hipFree(y);
 }
 
+/// The production pair (folded scales, F16 latent) on the --route files in
+/// turn, timed after the clock settles under load (--sustain).
+void BenchMoeSustained(const DevFp4& up, const DevFp4& down, MoeBufs& b) {
+  constexpr int kRows = 2 * kTokens;  // the resident pass
+  std::vector<std::int32_t*> ids;
+  std::vector<void*> scratch;
+  for (const std::string& path : g_routes) {
+    std::vector<std::int32_t> h(static_cast<std::size_t>(kRows) * kUsed);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr || std::fread(h.data(), 4, h.size(), f) != h.size()) {
+      std::printf("cannot read %d tokens from %s\n", kRows, path.c_str());
+      return;
+    }
+    std::fclose(f);
+    ids.push_back(DevAlloc<std::int32_t>(h.size()));
+    Up(ids.back(), h);
+    scratch.push_back(DevAlloc<std::uint8_t>(hipk::MoeGemmScratchBytes()));
+  }
+  Up(b.wts, RouteWeights(kRows, 12));
+  const std::vector<float> lat = Activations(kRows, kLatent, Dist::kNormal, 13);
+  std::vector<__half> l16(lat.size());
+  for (std::size_t i = 0; i < lat.size(); ++i)
+    l16[i] = __float2half(0.05f * lat[i]);  // up's outputs below 10, as real
+  auto* lat16 = DevAlloc<__half>(l16.size());
+  Up(lat16, l16);
+  // Up's exponents packed, as the engine loads them.
+  hipk::Mxfp4Experts packed = up.m;
+  if (!hipk::TryPackMxfp4E2(nullptr, packed, kExperts))
+    std::printf("exponents not packed\n");
+  const int n = static_cast<int>(ids.size());
+  constexpr auto kFold = hipk::ActPrecision::kF16Fold;
+  const auto run_up = [&](int i) {
+    hipk::MoeUpGemm(nullptr, packed, reinterpret_cast<const _Float16*>(lat16),
+                    ids[i % n], b.h, kRows, scratch[i % n], kFold);
+  };
+  const auto run_down = [&](int i) {
+    hipk::MoeDownGemm(nullptr, down.m, b.h, ids[i % n], b.wts, b.ys, b.out,
+                      kRows, scratch[i % n], kFold);
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4)) {
+    for (int i = 0; i < n; ++i) {
+      run_up(i);
+      run_down(i);
+    }
+    HIPC(hipDeviceSynchronize());
+  }
+  const double flop = 2.0 * kRows * kUsed * kFf * kLatent;
+  for (int rep = 0; rep < 3; ++rep) {
+    const double tu = TimeUs(run_up, 4 * n), td = TimeUs(run_down, 4 * n);
+    std::printf(
+        "sustained %d routes: up %8.1f us %6.2f TF/s, down %8.1f us "
+        "%6.2f TF/s\n",
+        n, tu, flop / tu / 1e6, td, flop / td / 1e6);
+  }
+}
+
 /// The MoE GEMMs on recorded routing (--route files of int32 [tokens][10]).
 void BenchMoeRoutes(const DevFp4& up, const DevFp4& down, MoeBufs& b) {
   std::printf("\n%-24s %4s | %8s %8s %8s %6s | mode\n", "routing", "rows",
@@ -728,7 +859,8 @@ void BenchMoeRoutes(const DevFp4& up, const DevFp4& down, MoeBufs& b) {
 
 void BenchMoe(const DevFp4& up, const DevFp4& down, MoeBufs& b) {
   if (!g_routes.empty())
-    return BenchMoeRoutes(up, down, b);
+    return g_sustain ? BenchMoeSustained(up, down, b)
+                     : BenchMoeRoutes(up, down, b);
   std::printf("\n%-8s %4s | %8s %8s %8s %6s %7s | %8s (decode up+down)\n",
               "routing", "rows", "up us", "down us", "total", "TF/s", "GB/s",
               "us");
@@ -1193,6 +1325,8 @@ int main(int argc, char** argv) {
       g_packed = true;
     else if (a == "--route" && i + 1 < argc)
       g_routes.push_back(argv[++i]);
+    else if (a == "--sustain")
+      g_sustain = true;
     else if (a == "--quick")
       g_quick = true;
     else if (a == "--attn")
@@ -1205,6 +1339,10 @@ int main(int argc, char** argv) {
   if (check && dense) {
     for (const Shape& sh : kShapes)
       CheckDense(sh);
+    for (const Shape& sh : kShapes)
+      CheckChunkedScales(sh);
+    for (const Shape& sh : kShapes)
+      CheckHalfInputs(sh);
     CheckEpilogues();
   }
   if (bench && dense)

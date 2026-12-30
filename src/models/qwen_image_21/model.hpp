@@ -85,14 +85,26 @@ struct SamplingConfig {
                                    int image_tokens) const;
 };
 
+/// First-Block TeaCache settings for multi-step denoising acceleration.
+/// Default values balance quality and speed: enabled automatically for
+/// schedules with at least 10 steps (e.g. Base 40-step) at threshold 0.12,
+/// while leaving 8-step distilled Turbo exact unless explicitly tuned.
+struct TeaCacheConfig {
+  bool enabled{true};
+  float threshold{0.12F};
+  int min_steps{10};
+};
+
 class Model {
 public:
-  explicit Model(const std::filesystem::path& root);
+  explicit Model(const std::filesystem::path& root,
+                 TeaCacheConfig teacache = {});
   ~Model();
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
-  /// One execution at a time. Requests have independent RNG and prefix caches.
+  /// One execution at a time. Requests have independent RNG; the conditioning
+  /// of the last one is kept, and reusing it does not change an image.
   Result Generate(const Request& request,
                   const CancellationCheck& cancelled = {},
                   const Observer& observer = {});

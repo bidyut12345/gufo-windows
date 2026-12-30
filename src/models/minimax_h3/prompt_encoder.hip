@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
+#include "src/models/minimax_h3/attention.hip.hpp"
 #include "src/models/minimax_h3/image_processor.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
@@ -45,7 +46,9 @@ using Clock = std::chrono::steady_clock;
 
 constexpr float kRmsEpsilon = 1.0e-6F;
 constexpr float kRopeTheta = 5'000'000.0F;
-constexpr std::size_t kMaximumPromptTokens = 32768;
+constexpr std::size_t kMaximumPromptTokens = 262144;
+// Rows of one dense product. The feed-forward buffers hold this many.
+constexpr std::size_t kDenseRows = 8192;
 
 std::atomic<std::uint64_t> g_registered_host_bytes{0};
 std::atomic<bool> g_prompt_encoder_active{false};
@@ -844,13 +847,13 @@ struct Activations {
   DeviceBuffer projection;
   DeviceBuffer gate;
   DeviceBuffer up;
-  DeviceBuffer mlp;
+  DeviceBuffer attention_scratch;
 
   [[nodiscard]] std::uint64_t Bytes() const noexcept {
     return ids.bytes() + hidden.bytes() + norm.bytes() + query.bytes() +
            key.bytes() + rope_cosine.bytes() + rope_sine.bytes() +
            value.bytes() + attention.bytes() + projection.bytes() +
-           gate.bytes() + up.bytes() + mlp.bytes();
+           gate.bytes() + up.bytes() + attention_scratch.bytes();
   }
 };
 
@@ -892,10 +895,14 @@ bool AllocateActivations(std::size_t tokens, Activations* activations,
          allocate_bf16(&activations->projection,
                        tokens * kPromptEncoderHiddenSize) &&
          allocate_bf16(&activations->gate,
-                       tokens * kPromptEncoderIntermediateSize) &&
+                       std::min(tokens, kDenseRows) *
+                           kPromptEncoderIntermediateSize) &&
          allocate_bf16(&activations->up,
-                       tokens * kPromptEncoderIntermediateSize) &&
-         allocate_bf16(&activations->mlp, tokens * kPromptEncoderHiddenSize);
+                       std::min(tokens, kDenseRows) *
+                           kPromptEncoderIntermediateSize) &&
+         allocate_bf16(&activations->attention_scratch,
+                       dit_ops::CausalAttentionScratch(
+                           static_cast<std::uint32_t>(tokens)));
 }
 
 struct LayerEvents {
@@ -1075,15 +1082,12 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
                   activations->rope_sine.As<float>(), token_count,
                   kPromptEncoderQueryHeads, kPromptEncoderKeyValueHeads,
                   kPromptEncoderHeadDimension, stream);
-  ops::LaunchCausalGqa(
+  dit_ops::LaunchCausalWmmaAttention(
       activations->query.As<std::uint16_t>(),
       activations->key.As<std::uint16_t>(),
       activations->value.As<std::uint16_t>(),
-      activations->attention.As<std::uint16_t>(), token_count,
-      kPromptEncoderQueryHeads, kPromptEncoderKeyValueHeads,
-      kPromptEncoderHeadDimension,
-      1.0F / std::sqrt(static_cast<float>(kPromptEncoderHeadDimension)),
-      stream);
+      activations->attention.As<std::uint16_t>(),
+      activations->attention_scratch.As<std::uint16_t>(), token_count, stream);
   const std::uint16_t* output_weight =
       proj_bf16("self_attn.o_proj.weight", kPromptEncoderHiddenSize,
                 kPromptEncoderQueryHeads * kPromptEncoderHeadDimension);
@@ -1104,48 +1108,53 @@ bool RunLayer(const LoadedBatch& weights, std::size_t layer, std::size_t tokens,
   ops::LaunchRmsNorm(activations->hidden.As<std::uint16_t>(), post_norm,
                      activations->norm.As<std::uint16_t>(), token_count,
                      kPromptEncoderHiddenSize, kRmsEpsilon, stream);
-  const std::uint16_t* gate_weight =
-      proj_bf16("mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
-                kPromptEncoderHiddenSize);
-  if (gate_weight == nullptr ||
-      !gemm->Run(gate_weight, activations->norm.As<std::uint16_t>(),
-                 activations->gate.As<std::uint16_t>(), tokens,
-                 kPromptEncoderIntermediateSize, kPromptEncoderHiddenSize,
-                 stream, error)) {
-    (void)hipEventDestroy(stop_event);
-    (void)hipEventDestroy(start_event);
-    return false;
-  }
-  const std::uint16_t* up_weight =
-      proj_bf16("mlp.up_proj.weight", kPromptEncoderIntermediateSize,
-                kPromptEncoderHiddenSize);
-  if (up_weight == nullptr ||
-      !gemm->Run(up_weight, activations->norm.As<std::uint16_t>(),
-                 activations->up.As<std::uint16_t>(), tokens,
-                 kPromptEncoderIntermediateSize, kPromptEncoderHiddenSize,
-                 stream, error)) {
-    (void)hipEventDestroy(stop_event);
-    (void)hipEventDestroy(start_event);
-    return false;
-  }
-  ops::LaunchSwiGlu(activations->gate.As<std::uint16_t>(),
-                    activations->up.As<std::uint16_t>(),
-                    activations->gate.As<std::uint16_t>(),
-                    tokens * kPromptEncoderIntermediateSize, stream);
-  const std::uint16_t* down_weight =
-      proj_bf16("mlp.down_proj.weight", kPromptEncoderHiddenSize,
-                kPromptEncoderIntermediateSize);
-  if (down_weight == nullptr ||
-      !gemm->Run(down_weight, activations->gate.As<std::uint16_t>(),
-                 activations->mlp.As<std::uint16_t>(), tokens,
-                 kPromptEncoderHiddenSize, kPromptEncoderIntermediateSize,
-                 stream, error)) {
-    (void)hipEventDestroy(stop_event);
-    (void)hipEventDestroy(start_event);
-    return false;
+  for (std::size_t first = 0; first < tokens; first += kDenseRows) {
+    const std::size_t rows = std::min(kDenseRows, tokens - first);
+    const std::size_t offset = first * kPromptEncoderHiddenSize;
+    const std::uint16_t* gate_weight =
+        proj_bf16("mlp.gate_proj.weight", kPromptEncoderIntermediateSize,
+                  kPromptEncoderHiddenSize);
+    if (gate_weight == nullptr ||
+        !gemm->Run(gate_weight,
+                   activations->norm.As<std::uint16_t>() + offset,
+                   activations->gate.As<std::uint16_t>(), rows,
+                   kPromptEncoderIntermediateSize, kPromptEncoderHiddenSize,
+                   stream, error)) {
+      (void)hipEventDestroy(stop_event);
+      (void)hipEventDestroy(start_event);
+      return false;
+    }
+    const std::uint16_t* up_weight =
+        proj_bf16("mlp.up_proj.weight", kPromptEncoderIntermediateSize,
+                  kPromptEncoderHiddenSize);
+    if (up_weight == nullptr ||
+        !gemm->Run(up_weight, activations->norm.As<std::uint16_t>() + offset,
+                   activations->up.As<std::uint16_t>(), rows,
+                   kPromptEncoderIntermediateSize, kPromptEncoderHiddenSize,
+                   stream, error)) {
+      (void)hipEventDestroy(stop_event);
+      (void)hipEventDestroy(start_event);
+      return false;
+    }
+    ops::LaunchSwiGlu(activations->gate.As<std::uint16_t>(),
+                      activations->up.As<std::uint16_t>(),
+                      activations->gate.As<std::uint16_t>(),
+                      rows * kPromptEncoderIntermediateSize, stream);
+    const std::uint16_t* down_weight =
+        proj_bf16("mlp.down_proj.weight", kPromptEncoderHiddenSize,
+                  kPromptEncoderIntermediateSize);
+    if (down_weight == nullptr ||
+        !gemm->Run(down_weight, activations->gate.As<std::uint16_t>(),
+                   activations->projection.As<std::uint16_t>() + offset, rows,
+                   kPromptEncoderHiddenSize, kPromptEncoderIntermediateSize,
+                   stream, error)) {
+      (void)hipEventDestroy(stop_event);
+      (void)hipEventDestroy(start_event);
+      return false;
+    }
   }
   ops::LaunchAdd(activations->hidden.As<std::uint16_t>(),
-                 activations->mlp.As<std::uint16_t>(),
+                 activations->projection.As<std::uint16_t>(),
                  activations->hidden.As<std::uint16_t>(),
                  tokens * kPromptEncoderHiddenSize, stream);
   const hipError_t launch_status = hipGetLastError();
@@ -2373,13 +2382,13 @@ bool RunDecodeLayer(const LoadedBatch& weights, std::size_t layer,
                 kPromptEncoderIntermediateSize);
   if (down_w == nullptr ||
       !gemm->Run(down_w, activations->gate.As<std::uint16_t>(),
-                 activations->mlp.As<std::uint16_t>(), 1U,
+                 activations->projection.As<std::uint16_t>(), 1U,
                  kPromptEncoderHiddenSize, kPromptEncoderIntermediateSize,
                  stream, error)) {
     return false;
   }
   ops::LaunchAdd(activations->hidden.As<std::uint16_t>(),
-                 activations->mlp.As<std::uint16_t>(),
+                 activations->projection.As<std::uint16_t>(),
                  activations->hidden.As<std::uint16_t>(),
                  kPromptEncoderHiddenSize, stream);
   if (hipGetLastError() != hipSuccess) {

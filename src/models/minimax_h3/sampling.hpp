@@ -80,6 +80,9 @@ struct SigmaSchedule {
 [[nodiscard]] std::optional<SigmaSchedule> BuildTruncatedServingSchedule(
     int evaluations, float start_sigma, const GenerationGeometry& geometry,
     std::string* error = nullptr);
+[[nodiscard]] std::optional<SigmaSchedule> BuildHyperFlowSchedule(
+    std::span<const float> raw_sigmas, float video_shift, float audio_shift,
+    std::string* error = nullptr);
 
 struct TimeRowSchedule {
   std::vector<std::uint32_t> video_rows;
@@ -91,6 +94,10 @@ struct TimeRowSchedule {
   // Empty when no Ref2VA audio references ride the sequence; otherwise one
   // row id per step holding max(audio timestep, kH3AudioConditionTimestep).
   std::vector<std::uint32_t> audio_condition_rows;
+  // Populated by BuildTwoTimeRowSchedule for HyperFlow two-time (t, r)
+  // conditioning: one (t, r) pair per unique time row.
+  std::vector<float> row_t;
+  std::vector<float> row_r;
   std::uint32_t time_rows{0};
 };
 
@@ -99,6 +106,9 @@ struct TimeRowSchedule {
 [[nodiscard]] std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
     const SigmaSchedule& schedule, std::string* error = nullptr);
 [[nodiscard]] std::optional<TimeRowSchedule> BuildConditionedTimeRowSchedule(
+    const SigmaSchedule& schedule, bool has_video_condition,
+    bool has_audio_condition, std::string* error = nullptr);
+[[nodiscard]] std::optional<TimeRowSchedule> BuildTwoTimeRowSchedule(
     const SigmaSchedule& schedule, bool has_video_condition,
     bool has_audio_condition, std::string* error = nullptr);
 
@@ -311,6 +321,16 @@ struct EulerStepPlan {
                                      int total_latent_frames,
                                      int clamp_latent_frames, int channels,
                                      float sigma, void* stream,
+                                     std::string* error = nullptr);
+
+// Overwrites the leading contiguous `clamp_elements` floats of patchified
+// `video_sample_f32` ([total_latent_frames, H/2, W/2, 96], time outermost)
+// with `(1 - sigma) * clean_rows_f32 + sigma * noise_rows_f32`.
+[[nodiscard]] bool HipMixDrivenVideo(void* video_sample_f32,
+                                     const void* clean_rows_f32,
+                                     const void* noise_rows_f32,
+                                     std::size_t clamp_elements, float sigma,
+                                     void* stream,
                                      std::string* error = nullptr);
 
 }  // namespace gufo::minimax_h3

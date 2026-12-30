@@ -70,20 +70,21 @@ std::pair<double, std::size_t> Switch(hip::Runtime& rt, Terms terms) {
           names.size()};
 }
 
-// Row-major values of a weight; PackDense16 stores 16-column panels, each
-// row-major: packed[(c / 16) * rows * 16 + r * 16 + c % 16] = w[r][c].
+// Row-major values of a weight; PackDense16 stores 16-column panels of 16x16
+// fragments, each with the first eight values of its rows ahead of the others.
 std::vector<float> Unpacked(const hip::Matrix& matrix,
                             const std::vector<float>& values) {
   if (!matrix.packed)
     return values;
   const auto rows = static_cast<std::size_t>(matrix.rows);
   const auto cols = static_cast<std::size_t>(matrix.cols);
-  if (cols % 16 != 0 || values.size() != rows * cols)
+  if (rows % 16 != 0 || cols % 16 != 0 || values.size() != rows * cols)
     throw std::logic_error("unexpected packed weight layout");
   std::vector<float> result(values.size());
   for (std::size_t r = 0; r < rows; ++r)
     for (std::size_t c = 0; c < cols; ++c)
-      result[r * cols + c] = values[c / 16 * rows * 16 + r * 16 + c % 16];
+      result[r * cols + c] = values[(c / 16 * rows + r / 16 * 16) * 16 +
+                                    c % 16 / 8 * 128 + r % 16 * 8 + c % 8];
   return result;
 }
 

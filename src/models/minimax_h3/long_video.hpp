@@ -80,6 +80,7 @@ struct PlannedLongVideoSegment {
   int output_frames{0};
   int generate_frames{0};
   int overlap_frames{0};
+  int video_overlap_latents{0};
   int trim_leading_frames{0};
   int output_start_frame{0};
   int audio_gen_latents{0};
@@ -128,6 +129,9 @@ struct LongVideoTelemetry {
 [[nodiscard]] std::optional<std::vector<PlannedLongVideoSegment>>
 PlanLongVideoSegments(const LongVideoRequest& request,
                       std::string* error = nullptr);
+
+[[nodiscard]] std::uint64_t ResolveLongVideoSegmentSeed(
+    const LongVideoRequest& request, std::size_t segment_index) noexcept;
 
 [[nodiscard]] bool GenerateLongVideo(const LongVideoRequest& request,
                                      const CancellationToken* cancellation,

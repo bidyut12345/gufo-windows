@@ -47,6 +47,10 @@ public:
   /// Resolve a pointer within the supplied mappings without reading its pages.
   bool CopyMapped(const void* source, std::size_t size, void* device,
                   std::string* error);
+  /// Position after the last queued copy, for Wait.
+  std::uint64_t Position() const;
+  /// Waits for every copy queued before `position`, including on failure.
+  bool Wait(std::uint64_t position, std::string* error);
   /// Waits for every queued copy, including on failure.
   bool Finish(std::string* error);
 

@@ -74,6 +74,10 @@ struct E8m0Range {
   return k % 256 == 0 ? k + 64 : k;
 }
 
+/// Writes w.d in the order of Q8Matrix::dc to `dc` (n k / 32 values, k a
+/// multiple of 64).
+void ChunkQ8Scales(hipStream_t s, const Q8Matrix& w, __half* dc);
+
 /// y[t*ldy + r] = epilogue(sum_k W[r][k] x[t*ldx + k]) for r < w.n, t < rows
 /// (any rows >= 1). w.k must be a multiple of 64; x rows 16-byte aligned
 /// (ldx a multiple of 4). Epilogues as GemvQ8.
@@ -164,11 +168,11 @@ void MoeCombine(hipStream_t s, const float* yslot, const float* weights,
 /// Attention with Attention()'s semantics (16 query heads of 256 over one
 /// F16 K/V head, NoPE, scale 1/16; with `sel` non-null token t attends to
 /// keys sel[t][0..count[t]) in ascending order, else to keys 0..pos0 + t) on
-/// WMMA. Online softmax over blocks of 64 consecutive entries of the token's
-/// key list (keys at absolute positions 64 b.. when dense) in a fixed order;
-/// Q and P enter as F16 (kF16: rounded once, as llama.cpp) or F16 hi + lo
-/// (kF16x2; lo scaled by 2^11 into its own accumulator) against the exact
-/// F16 K and V. A row's output
+/// WMMA. sel_ld is a multiple of 64: whole blocks of a list are read. Online
+/// softmax over blocks of 64 consecutive entries of the token's key list (keys
+/// at absolute positions 64 b.. when dense) in a fixed order; Q and P enter as
+/// F16 (kF16: rounded once, as llama.cpp) or F16 hi + lo (kF16x2; lo scaled by
+/// 2^11 into its own accumulator) against the exact F16 K and V. A row's output
 /// depends only on its query, its key list and the cache: bit-identical
 /// whatever rows share the launch (not bit-equal to Attention()). q rows of
 /// stride ldq (16-byte aligned), out [rows][16 * 256].

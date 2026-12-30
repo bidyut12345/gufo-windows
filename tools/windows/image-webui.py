@@ -1404,7 +1404,7 @@ $("confirmUpscaleDlgBtn").onclick = async () => {
 
 function syncDefaultSteps(modelId) {
   if (!$("steps").dataset.touched) {
-    $("steps").value = /turbo/i.test(modelId || "") ? "8" : "40";
+    $("steps").value = /turbo/i.test(modelId || "") ? "8" : (/ming/i.test(modelId || "") ? "12" : "40");
   }
 }
 syncDefaultSteps($("modelName").value);
@@ -2560,7 +2560,7 @@ $("studioForm").onsubmit = async (e) => {
   const model = $("modelName").value.trim() || "qwen-image-2.1-turbo";
   const size = getSizeValue();
   const stepsStr = $("steps").value.trim();
-  const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : 40);
+  const stepsNum = stepsStr ? parseInt(stepsStr, 10) : (/turbo/i.test(model) ? 8 : (/ming/i.test(model) ? 12 : 40));
   const guidance = parseFloat($("guidance").value || "1");
   const strength = parseFloat($("strength").value || "1");
   const count = parseInt($("count").value || "1", 10);

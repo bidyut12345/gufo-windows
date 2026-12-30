@@ -104,7 +104,7 @@
       "providers": [
         "nemochonk-nano"
       ],
-      "help": "Keep dense weights resident and stream routed experts from the SSD through a bounded cache; automatic when the model does not fit memory"
+      "help": "Keep dense weights resident and stream routed experts from the SSD through a bounded cache; automatic when the model does not fit memory; false keeps every expert in memory or fails to load"
     },
     {
       "name": "--expert-cache-bytes",
@@ -118,6 +118,19 @@
         "nemochonk-nano"
       ],
       "help": "Streamed expert cache bytes; implies --stream-experts (default: what the sessions leave)"
+    },
+    {
+      "name": "--lora",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "nemochonk-nano"
+      ],
+      "help": "NInfer direction adapter GGUF path (optional :SCALE[:STREAM_SCALE] suffix)"
     }
   ],
   "targets": {
@@ -182,6 +195,13 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_restore_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_vision_check": {
       "requires": [
         "hip",
@@ -197,6 +217,41 @@
       "role": "test"
     },
     "nemochonk_nano_prefill_bench": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_activations_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_vision_kernels_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_indexer_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_recurrence_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_waits_test": {
       "requires": [
         "hip",
         "testing"
@@ -240,16 +295,14 @@
   "tests": [
     {
       "target": "nemochonk_nano_probe_test",
-      "ctest": "nemochonk_nano\\.probe",
-      "check_pr": true
+      "ctest": "nemochonk_nano\\.probe"
     },
     {
       "target": "nemochonk_nano_text_test",
-      "ctest": "nemochonk_nano\\.text",
-      "check_pr": true
+      "ctest": "nemochonk_nano\\.text"
     }
   ],
   "test_labels": [
-    "nemochonk_nano"
+    "nemochonk-nano"
   ]
 }

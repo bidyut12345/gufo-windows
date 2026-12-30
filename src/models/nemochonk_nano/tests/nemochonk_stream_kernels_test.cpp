@@ -3,6 +3,10 @@
 // and norm) and the prompt-pass GEMMs (MoeUpGemm, MoeDownGemm) must give the
 // same results, bit for bit. Random experts, scattered in a slot buffer in a
 // permuted order; never loads the model.
+//
+// With `--queues N`, under GPU_MAX_HW_QUEUES=N, it checks StreamsConcurrent
+// instead: two streams that share the only hardware queue are not concurrent,
+// two streams with a queue each are.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -16,6 +20,7 @@
 #include <vector>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_prefetch.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_prefill.hpp"
 
 namespace hipk = gufo::models::nemochonk::hipk;
@@ -204,6 +209,24 @@ void Decode(const Experts& up, const Experts& down, int rows) {
   }
   Same("MoeUp", rows, h_out[0], h_out[1]);
   Same("MoeDown", rows, latn_out[0], latn_out[1]);
+  // Cached and read experts in two launches, as a block with misses runs.
+  std::vector<std::int32_t> part[2] = {ids, ids};
+  for (std::size_t i = 0; i < ids.size(); ++i)
+    part[ids[i] % 3 == 0 ? 0 : 1][i] = -1;
+  HIPC(hipMemset(h, 0xff, entries * kFf * sizeof(float)));
+  HIPC(hipMemset(yslot, 0xff, entries * kLatent * sizeof(float)));
+  std::int32_t* gpart[2] = {Upload(part[0]), Upload(part[1])};
+  for (const std::int32_t* g : gpart) {
+    hipk::MoeUp(nullptr, up.streamed, glat, g, h, rows);
+    hipk::MoeDownSlots(nullptr, down.streamed, h, g, yslot, rows);
+  }
+  hipk::MoeCombineNorm(nullptr, yslot, gw, gnorm, latn, kLatent, 1e-5f, rows);
+  HIPC(hipDeviceSynchronize());
+  Same("split up", rows, h_out[0], Down(h, entries * kFf));
+  Same("split down", rows, latn_out[0],
+       Down(latn, static_cast<std::size_t>(rows) * kLatent));
+  for (std::int32_t* g : gpart)
+    (void)hipFree(g);
   for (void* p : {static_cast<void*>(gids), static_cast<void*>(gw),
                   static_cast<void*>(glat), static_cast<void*>(gnorm),
                   static_cast<void*>(h), static_cast<void*>(yslot),
@@ -245,9 +268,32 @@ void Prefill(const Experts& up, const Experts& down, int rows) {
     (void)hipFree(p);
 }
 
+int Queues(int queues) {
+  // As in Engine::Load, the first two streams of the process.
+  hipStream_t main = nullptr, side = nullptr;
+  HIPC(hipStreamCreateWithFlags(&main, hipStreamNonBlocking));
+  HIPC(hipStreamCreateWithFlags(&side, hipStreamNonBlocking));
+  bool ok = !hipk::StreamsConcurrent(nullptr, side) &&
+            !hipk::StreamsConcurrent(main, nullptr) &&
+            !hipk::StreamsConcurrent(main, main);
+  // A busy GPU can delay one of the two kernels past the check's window, so
+  // separate queues need one success. A shared queue must never have one.
+  int concurrent = 0;
+  for (int i = 0; i < 5; ++i)
+    concurrent += hipk::StreamsConcurrent(main, side) ? 1 : 0;
+  ok = ok && (queues == 1 ? concurrent == 0 : concurrent > 0);
+  HIPC(hipStreamDestroy(side));
+  HIPC(hipStreamDestroy(main));
+  std::printf("%s: %d queues, concurrent in %d of 5 checks\n",
+              ok ? "PASS" : "FAIL", queues, concurrent);
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--queues")
+    return Queues(std::atoi(argv[2]));
   const Experts up = Make(kFf, kLatent, false, 121, 21);
   const Experts down = Make(kLatent, kFf, true, 119, 22);
   for (int rows : {1, 2, 3, 4, 7, 16})
@@ -257,6 +303,84 @@ int main() {
   for (const Experts* x : {&up, &down})
     for (void* p : x->owned)
       (void)hipFree(p);
+  // Direction edit (writer + fused add + HC streams) accuracy & row invariance.
+  {
+    constexpr int kEmbd = 3072;
+    constexpr int kLdy = hipk::ActStride(kEmbd);
+    constexpr int kRows = 17;
+    constexpr int kRank = 3;
+    Rng rng(903);
+    std::vector<float> basis(static_cast<std::size_t>(kRank) * kEmbd);
+    for (int r = 0; r < kRank; ++r) {
+      double norm2 = 0.0;
+      for (int d = 0; d < kEmbd; ++d) {
+        const float v = rng.Normal();
+        basis[static_cast<std::size_t>(r) * kEmbd + d] = v;
+        norm2 += static_cast<double>(v) * v;
+      }
+      const float inv = static_cast<float>(1.0 / std::sqrt(norm2));
+      for (int d = 0; d < kEmbd; ++d)
+        basis[static_cast<std::size_t>(r) * kEmbd + d] *= inv;
+    }
+    std::vector<float> strength = {1.15f, 1.25f, 0.9f};
+    std::vector<float> sstrength = {0.3f, 0.2f, 0.4f};
+    std::vector<float> y_init(static_cast<std::size_t>(kRows) * kLdy, -55.0f);
+    std::vector<float> add_init(static_cast<std::size_t>(kRows) * kLdy, 0.0f);
+    for (int t = 0; t < kRows; ++t)
+      for (int d = 0; d < kEmbd; ++d) {
+        y_init[static_cast<std::size_t>(t) * kLdy + d] = rng.Normal();
+        add_init[static_cast<std::size_t>(t) * kLdy + d] = rng.Normal() * 0.5f;
+      }
+    std::vector<float> ref = y_init;
+    for (int t = 0; t < kRows; ++t) {
+      std::vector<double> orig(kEmbd);
+      for (int d = 0; d < kEmbd; ++d)
+        orig[d] = static_cast<double>(
+                      y_init[static_cast<std::size_t>(t) * kLdy + d]) +
+                  static_cast<double>(
+                      add_init[static_cast<std::size_t>(t) * kLdy + d]);
+      double dots[kRank] = {};
+      for (int r = 0; r < kRank; ++r)
+        for (int d = 0; d < kEmbd; ++d)
+          dots[r] += static_cast<double>(
+                         basis[static_cast<std::size_t>(r) * kEmbd + d]) *
+                     orig[d];
+      for (int d = 0; d < kEmbd; ++d) {
+        double val = orig[d];
+        for (int r = 0; r < kRank; ++r)
+          val -= static_cast<double>(strength[r]) * dots[r] *
+                 static_cast<double>(
+                     basis[static_cast<std::size_t>(r) * kEmbd + d]);
+        ref[static_cast<std::size_t>(t) * kLdy + d] = static_cast<float>(val);
+      }
+    }
+    auto* d_b = Upload(basis);
+    auto* d_s = Upload(strength);
+    auto* d_ss = Upload(sstrength);
+    hipk::DirectionSite site{d_b, d_s, d_ss, kRank, true, true};
+    auto* d_y = Upload(y_init);
+    auto* d_add = Upload(add_init);
+    hipk::ApplyDirectionEdit(nullptr, site, d_y, kLdy, kRows, d_add);
+    HIPC(hipDeviceSynchronize());
+    const auto got = Down(d_y, y_init.size());
+    double max_err = 0.0;
+    for (int t = 0; t < kRows; ++t)
+      for (int d = 0; d < kEmbd; ++d)
+        max_err = std::max(
+            max_err,
+            std::abs(static_cast<double>(
+                         got[static_cast<std::size_t>(t) * kLdy + d]) -
+                     ref[static_cast<std::size_t>(t) * kLdy + d]));
+    if (!(max_err < 1e-4)) {
+      std::printf("ApplyDirectionEdit(+add) max_err=%g\n", max_err);
+      ++failures;
+    }
+    (void)hipFree(d_add);
+    (void)hipFree(d_y);
+    (void)hipFree(d_ss);
+    (void)hipFree(d_s);
+    (void)hipFree(d_b);
+  }
   if (failures != 0) {
     std::printf("FAIL: %d comparisons differ\n", failures);
     return 1;

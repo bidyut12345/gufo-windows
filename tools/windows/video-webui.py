@@ -1017,7 +1017,7 @@ textarea { min-height: 104px; resize: vertical; }
             <li><strong>Hybrid vs Force Dense Attention</strong>: By default, Gufo automatically uses exact dense attention on early face/layout steps and late skin-detail steps, and fast sparse attention in between. Check <em>Force Dense Attention</em> to run dense on every step (matching ComfyUI).</li>
             <li><strong>TeaCache</strong>: Caches and reuses DiT block residuals across similar adjacent denoising steps for speed (checked by default). Uncheck <em>TeaCache</em> to compute all 50 DiT blocks on every step for maximum fidelity.</li>
             <li><strong>Late-Step HF Detail Boost (0&ndash;1.5)</strong>: Adds natural pore/eye crispness in late steps (<code>0.18</code> default; set <code>0</code> to turn off).</li>
-            <li><strong>S3 Velocity Corrector (Sulphur-3)</strong>: Automatically enabled when serving Sulphur-3 models to refine post-CFG latent velocities (unless started with <code>--no-s3-corrector</code>); toggle here per job.</li>
+            <li><strong>S3 Velocity Corrector (Sulphur-3)</strong>: Disabled by default (pass <code>--s3-corrector &lt;path&gt;</code> to enable by default, or toggle here per job).</li>
             <li><strong>Face RoI Refine Pass</strong>: Tracks each face, crops/upscales to Face Refine Size (default <code>384&times;384</code>), runs a <code>6</code>-step conditioned portrait pass (<code>0.45</code> denoise), and blends seamlessly.</li>
           </ul>
         </details>

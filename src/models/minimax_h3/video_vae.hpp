@@ -126,6 +126,9 @@ public:
                                     VideoVaeTelemetry* telemetry,
                                     std::string* error = nullptr);
 
+  [[nodiscard]] bool Reconfigure(const GenerationGeometry& geometry,
+                                 std::string* error = nullptr);
+
   [[nodiscard]] const GenerationGeometry& geometry() const noexcept;
   [[nodiscard]] int output_frames() const noexcept;
   [[nodiscard]] int tile_pixels() const noexcept;

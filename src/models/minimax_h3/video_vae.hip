@@ -21,6 +21,7 @@
 
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
+#include "src/models/minimax_h3/video_vae_dense.hip.hpp"
 #include "src/models/minimax_h3/video_vae_ops.hip.hpp"
 
 namespace gufo::minimax_h3 {
@@ -896,7 +897,83 @@ struct VideoVaeDecoder::Impl {
                    cancellation, error)) {
       return false;
     }
+    if (fp32 && !PackWeightsForDense(error)) {
+      return false;
+    }
     base_telemetry.load_ms = Milliseconds(begin, Clock::now());
+    return true;
+  }
+
+  bool PackWeightsForDense(std::string* error) {
+    using namespace video_vae_ops;
+    const auto build_order = [&](std::uint32_t columns, auto source,
+                                 DeviceBuffer* output) {
+      std::vector<std::uint32_t> values(columns);
+      for (std::uint32_t column = 0; column < columns; ++column) {
+        values[column] = source(column);
+      }
+      if (!output->Allocate(columns * sizeof(std::uint32_t), error) ||
+          !CopyAsync(output->data(), values.data(), output->bytes(),
+                     hipMemcpyHostToDevice, "copy H3 VisualVAE weight order",
+                     error)) {
+        return false;
+      }
+      const hipError_t status = hipStreamSynchronize(stream);
+      if (status != hipSuccess) {
+        SetError(error,
+                 HipError("synchronize H3 VisualVAE weight order", status));
+        return false;
+      }
+      return true;
+    };
+    DeviceBuffer natural, qkv_order, swiglu_order;
+    if (!build_order(
+            kOutputPatch, [](std::uint32_t column) { return column; },
+            &natural) ||
+        !build_order(
+            kAttentionWidth * 3U,
+            [](std::uint32_t column) {
+              return PackedQkvColumn(column, kHeads);
+            },
+            &qkv_order) ||
+        !build_order(
+            kFeedForward * 2U,
+            [](std::uint32_t column) {
+              return PackedSwiGluColumn(column, kFeedForward);
+            },
+            &swiglu_order)) {
+      return false;
+    }
+    std::map<std::size_t, DeviceBuffer> spares;
+    const auto pack = [&](DeviceBuffer& weight, const DeviceBuffer& source,
+                          std::uint32_t columns, std::uint32_t channels) {
+      DeviceBuffer& spare = spares[weight.bytes()];
+      if (spare.bytes() == 0 && !spare.Allocate(weight.bytes(), error)) {
+        return false;
+      }
+      LaunchPackWeight(weight.As<float>(), source.As<std::uint32_t>(),
+                       spare.As<float>(), columns, channels, stream);
+      std::swap(weight, spare);
+      return CheckLaunch("pack H3 VisualVAE weight", error);
+    };
+    for (BlockWeights& block : blocks) {
+      if (!pack(block.qkv_weight, qkv_order, kAttentionWidth * 3U, kHidden) ||
+          !pack(block.qkv_bias, qkv_order, kAttentionWidth * 3U, 1) ||
+          !pack(block.output_weight, natural, kHidden, kAttentionWidth) ||
+          !pack(block.fc1_weight, swiglu_order, kFeedForward * 2U, kHidden) ||
+          !pack(block.fc1_bias, swiglu_order, kFeedForward * 2U, 1) ||
+          !pack(block.fc2_weight, natural, kHidden, kFeedForward)) {
+        return false;
+      }
+    }
+    if (!pack(output_weight, natural, kOutputPatch, kHidden)) {
+      return false;
+    }
+    const hipError_t status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("pack H3 VisualVAE weights", status));
+      return false;
+    }
     return true;
   }
 
@@ -914,9 +991,9 @@ struct VideoVaeDecoder::Impl {
     const auto bf16 = [](std::size_t elements) {
       return elements * sizeof(std::uint16_t);
     };
-    const auto act_bytes = [&](std::size_t elements) {
-      return fp32 ? f32(elements) : bf16(elements);
-    };
+    const std::size_t packed_rows = video_vae_ops::PackedRows(sequence);
+    const std::size_t packed_query_rows =
+        video_vae_ops::PackedQueryRows(sequence);
     if (!latent_mean.Allocate(f32(mean.size()), error) ||
         !latent_std.Allocate(f32(deviation.size()), error) ||
         !normalized_latent.Allocate(f32(latent_elements), error) ||
@@ -928,26 +1005,31 @@ struct VideoVaeDecoder::Impl {
                                error) ||
         !hidden.Allocate(f32(static_cast<std::size_t>(sequence) * kHidden),
                          error) ||
-        !norm.Allocate(hidden.bytes(), error) ||
+        !norm.Allocate(fp32 ? f32(packed_rows * kHidden) : hidden.bytes(),
+                       error) ||
         (!fp32 &&
          !norm_bf16.Allocate(bf16(static_cast<std::size_t>(sequence) * kHidden),
                              error)) ||
-        !qkv.Allocate(act_bytes(static_cast<std::size_t>(sequence) *
-                                kAttentionWidth * 3U),
-                      error) ||
+        (!fp32 && !qkv.Allocate(bf16(static_cast<std::size_t>(sequence) *
+                                     kAttentionWidth * 3U),
+                                error)) ||
         !query.Allocate(
-            act_bytes(static_cast<std::size_t>(sequence) * kAttentionWidth),
+            fp32 ? f32(packed_query_rows * kAttentionWidth)
+                 : bf16(static_cast<std::size_t>(sequence) * kAttentionWidth),
             error) ||
-        !key.Allocate(query.bytes(), error) ||
-        !value.Allocate(query.bytes(), error) ||
-        !attention_heads.Allocate(query.bytes(), error) ||
-        !branch.Allocate(
-            act_bytes(static_cast<std::size_t>(sequence) * kHidden), error) ||
-        !fc1.Allocate(
-            act_bytes(static_cast<std::size_t>(sequence) * kFeedForward * 2U),
-            error) ||
+        !key.Allocate(fp32 ? f32(packed_rows * kAttentionWidth) : query.bytes(),
+                      error) ||
+        !value.Allocate(key.bytes(), error) ||
+        !attention_heads.Allocate(key.bytes(), error) ||
+        (!fp32 &&
+         !branch.Allocate(bf16(static_cast<std::size_t>(sequence) * kHidden),
+                          error)) ||
+        (!fp32 && !fc1.Allocate(bf16(static_cast<std::size_t>(sequence) *
+                                     kFeedForward * 2U),
+                                error)) ||
         !activated.Allocate(
-            act_bytes(static_cast<std::size_t>(sequence) * kFeedForward),
+            fp32 ? f32(packed_rows * kFeedForward)
+                 : bf16(static_cast<std::size_t>(sequence) * kFeedForward),
             error) ||
         !rope_cos.Allocate(f32(static_cast<std::size_t>(sequence) * kRopeHalf),
                            error) ||
@@ -1110,51 +1192,33 @@ struct VideoVaeDecoder::Impl {
       }
       BlockWeights& weight = blocks[block];
       if (fp32) {
-        video_vae_ops::LaunchRmsNorm(hidden.As<float>(),
-                                     weight.norm1.As<float>(), norm.As<float>(),
-                                     sequence, kHidden, kNormEpsilon, stream);
-        if (!Matmul(norm, weight.qkv_weight, &qkv, sequence, kHidden,
-                    kAttentionWidth * 3U, error)) {
-          return false;
-        }
-        video_vae_ops::LaunchVideoQkvRope(
-            qkv.As<float>(), weight.qkv_bias.As<float>(), rope_cos.As<float>(),
+        video_vae_ops::LaunchRmsNormPacked(
+            hidden.As<float>(), weight.norm1.As<float>(), norm.As<float>(),
+            sequence, kHidden, kNormEpsilon, stream);
+        video_vae_ops::LaunchQkvProjection(
+            norm.As<float>(), weight.qkv_weight.As<float>(),
+            weight.qkv_bias.As<float>(), rope_cos.As<float>(),
             rope_sin.As<float>(), query.As<float>(), key.As<float>(),
-            value.As<float>(), sequence, kHeads, kHeadDimension, kRopeHalf,
-            kNormEpsilon, stream);
-        video_vae_ops::LaunchVideoFlashAttention(
+            value.As<float>(), sequence, kHeads, kNormEpsilon, stream);
+        video_vae_ops::LaunchVideoAttention(
             query.As<float>(), key.As<float>(), value.As<float>(),
-            attention_heads.As<float>(), sequence, kHeads,
-            1.0F / std::sqrt(static_cast<float>(kHeadDimension)), stream);
-        if (!CheckLaunch("H3 VisualVAE FP32 FlashAttention", error) ||
-            !Matmul(attention_heads, weight.output_weight, &branch, sequence,
-                    kAttentionWidth, kHidden, error)) {
-          return false;
-        }
-        video_vae_ops::LaunchScaleAdd(hidden.As<float>(), branch.As<float>(),
-                                      weight.output_bias.As<float>(),
-                                      weight.scale1.As<float>(), sequence,
-                                      kHidden, stream);
-        video_vae_ops::LaunchRmsNorm(hidden.As<float>(),
-                                     weight.norm2.As<float>(), norm.As<float>(),
-                                     sequence, kHidden, kNormEpsilon, stream);
-        if (!CheckLaunch("H3 VisualVAE FP32 attention residual/norm", error) ||
-            !Matmul(norm, weight.fc1_weight, &fc1, sequence, kHidden,
-                    kFeedForward * 2U, error)) {
-          return false;
-        }
-        video_vae_ops::LaunchSwiGlu(
-            fc1.As<float>(), weight.fc1_bias.As<float>(), activated.As<float>(),
-            sequence, kFeedForward, stream);
-        if (!CheckLaunch("H3 VisualVAE FP32 SwiGLU", error) ||
-            !Matmul(activated, weight.fc2_weight, &branch, sequence,
-                    kFeedForward, kHidden, error)) {
-          return false;
-        }
-        video_vae_ops::LaunchScaleAdd(
-            hidden.As<float>(), branch.As<float>(), weight.fc2_bias.As<float>(),
-            weight.scale2.As<float>(), sequence, kHidden, stream);
-        if (!CheckLaunch("H3 VisualVAE FP32 MLP residual", error)) {
+            attention_heads.As<float>(), sequence, kHeads, stream);
+        video_vae_ops::LaunchResidualProjection(
+            attention_heads.As<float>(), weight.output_weight.As<float>(),
+            weight.output_bias.As<float>(), weight.scale1.As<float>(),
+            hidden.As<float>(), sequence, kHidden, kAttentionWidth, stream);
+        video_vae_ops::LaunchRmsNormPacked(
+            hidden.As<float>(), weight.norm2.As<float>(), norm.As<float>(),
+            sequence, kHidden, kNormEpsilon, stream);
+        video_vae_ops::LaunchSwiGluProjection(
+            norm.As<float>(), weight.fc1_weight.As<float>(),
+            weight.fc1_bias.As<float>(), activated.As<float>(), sequence,
+            kFeedForward, kHidden, stream);
+        video_vae_ops::LaunchResidualProjection(
+            activated.As<float>(), weight.fc2_weight.As<float>(),
+            weight.fc2_bias.As<float>(), weight.scale2.As<float>(),
+            hidden.As<float>(), sequence, kHidden, kFeedForward, stream);
+        if (!CheckLaunch("H3 VisualVAE native FP32 block", error)) {
           return false;
         }
       } else {
@@ -1212,14 +1276,27 @@ struct VideoVaeDecoder::Impl {
       }
       base_telemetry.dispatches += 8;
     }
-    video_vae_ops::LaunchLayerNorm(
-        hidden.As<float>(), final_norm_weight.As<float>(),
-        final_norm_bias.As<float>(), norm.As<float>(), sequence, kHidden,
-        kNormEpsilon, stream);
-    if (!CheckLaunch("H3 VisualVAE output norm", error) ||
-        !Linear(norm, output_weight, output_bias, &projected, sequence, kHidden,
-                kOutputPatch, error)) {
-      return false;
+    if (fp32) {
+      video_vae_ops::LaunchLayerNormPacked(
+          hidden.As<float>(), final_norm_weight.As<float>(),
+          final_norm_bias.As<float>(), norm.As<float>(), sequence, kHidden,
+          kNormEpsilon, stream);
+      video_vae_ops::LaunchOutputProjection(
+          norm.As<float>(), output_weight.As<float>(), output_bias.As<float>(),
+          projected.As<float>(), sequence, kOutputPatch, kHidden, stream);
+      if (!CheckLaunch("H3 VisualVAE native FP32 output", error)) {
+        return false;
+      }
+    } else {
+      video_vae_ops::LaunchLayerNorm(
+          hidden.As<float>(), final_norm_weight.As<float>(),
+          final_norm_bias.As<float>(), norm.As<float>(), sequence, kHidden,
+          kNormEpsilon, stream);
+      if (!CheckLaunch("H3 VisualVAE output norm", error) ||
+          !Linear(norm, output_weight, output_bias, &projected, sequence,
+                  kHidden, kOutputPatch, error)) {
+        return false;
+      }
     }
     if (!CopyAsync(local_frames_device.data(), local_frames.data(),
                    local_frames.size_bytes(), hipMemcpyHostToDevice,
@@ -1394,8 +1471,13 @@ bool VideoVaeDecoder::DecodeSelected(std::span<const float> normalized_latent,
     SetError(error, "MiniMax H3 VisualVAE cancelled before decode");
     return false;
   }
+  const std::size_t expected_latent_bytes =
+      static_cast<std::size_t>(kH3VideoVaeLatentChannels) *
+      impl_->geometry.temporal.video_latent_frames *
+      impl_->geometry.latent_height * impl_->geometry.latent_width *
+      sizeof(float);
   if (impl_ == nullptr || output == nullptr || frame_indices.empty() ||
-      normalized_latent.size_bytes() != impl_->normalized_latent.bytes() ||
+      normalized_latent.size_bytes() != expected_latent_bytes ||
       frame_indices.front() < 0 ||
       frame_indices.back() >= impl_->output_frame_count ||
       !std::ranges::is_sorted(frame_indices) ||
@@ -1405,8 +1487,8 @@ bool VideoVaeDecoder::DecodeSelected(std::span<const float> normalized_latent,
     return false;
   }
   if (!impl_->CopyAsync(impl_->normalized_latent.data(),
-                        normalized_latent.data(),
-                        normalized_latent.size_bytes(), hipMemcpyHostToDevice,
+                        normalized_latent.data(), expected_latent_bytes,
+                        hipMemcpyHostToDevice,
                         "copy H3 VisualVAE normalized latent", error)) {
     return false;
   }
@@ -1499,6 +1581,43 @@ bool VideoVaeDecoder::DecodeSelected(std::span<const float> normalized_latent,
   impl_->base_telemetry.swap_bytes =
       std::max(impl_->base_telemetry.swap_bytes, ReadSwapBytes());
   impl_->PublishTelemetry(telemetry);
+  return true;
+}
+
+bool VideoVaeDecoder::Reconfigure(const GenerationGeometry& geometry,
+                                  std::string* error) {
+  if (impl_ == nullptr) {
+    SetError(error, "invalid MiniMax H3 VisualVAE decoder");
+    return false;
+  }
+  auto plan = ResolveVideoVaePlan(geometry, error);
+  if (!plan) {
+    return false;
+  }
+  if (plan->y_axis.length != impl_->y_axis.length ||
+      plan->x_axis.length != impl_->x_axis.length ||
+      plan->patches != impl_->patches || plan->sequence != impl_->sequence ||
+      plan->tile_latent_height != impl_->tile_latent_height ||
+      plan->tile_latent_width != impl_->tile_latent_width) {
+    SetError(error,
+             "MiniMax H3 VisualVAE reconfigure requires matching spatial tile "
+             "geometry");
+    return false;
+  }
+  const std::size_t latent_elements =
+      static_cast<std::size_t>(kH3VideoVaeLatentChannels) *
+      geometry.temporal.video_latent_frames * geometry.latent_height *
+      geometry.latent_width;
+  const std::size_t latent_bytes = latent_elements * sizeof(float);
+  if (latent_bytes > impl_->normalized_latent.bytes() &&
+      !impl_->normalized_latent.Allocate(latent_bytes, error)) {
+    return false;
+  }
+  impl_->geometry = geometry;
+  impl_->chunks = plan->chunks;
+  impl_->output_frame_count = plan->output_frames;
+  impl_->y_axis = std::move(plan->y_axis);
+  impl_->x_axis = std::move(plan->x_axis);
   return true;
 }
 

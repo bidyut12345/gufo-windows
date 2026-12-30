@@ -21,8 +21,8 @@ bool ProbeNemoChonk(std::string_view model_root) {
     if (!std::filesystem::is_regular_file(path))
       return false;
     std::string error;
-    const auto reader = core::GgufReader::OpenFile(
-        path, &error, {.allow_unsized_tensors = true});
+    const auto reader =
+        core::GgufReader::OpenFile(path, &error, {.allow_unsized_tensors = true});
     return reader && ProbeNemoChonkGguf(*reader);
   } catch (...) {
     return false;

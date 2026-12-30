@@ -1,347 +1,270 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/models/qwen_image_21/hip/attention.hpp"
 #include "src/models/qwen_image_21/hip/bf16.hpp"
-#include "src/models/qwen_image_21/hip/runtime.hpp"
+#include "src/models/qwen_image_21/hip/wmma.hpp"
 
 namespace gufo::models::qwen_image_21::hip {
 namespace {
 
-using Fragment = __attribute__((ext_vector_type(16))) short;
-using Accumulator = __attribute__((ext_vector_type(8))) float;
+__device__ __forceinline__ Accumulator Fp16Product(Fragment a, Fragment b,
+                                                   Accumulator c) {
+  using Matrix = __attribute__((ext_vector_type(16))) _Float16;
+  OpaqueVector(a);
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((Matrix)a, (Matrix)b, c);
+}
 
-__device__ Fragment Load(const std::uint16_t* x) {
+__device__ __forceinline__ unsigned Pack(_Float16 low, _Float16 high) {
   union {
-    Fragment b;
-    uint4 u[2];
+    _Float16 f[2];
+    unsigned u;
   } value;
-  value.u[0] = *reinterpret_cast<const uint4*>(x);
-  value.u[1] = *reinterpret_cast<const uint4*>(x + 8);
-  return value.b;
+  value.f[0] = low;
+  value.f[1] = high;
+  return value.u;
 }
 
-// One head's key/value segments, copied out of the kernel arguments once.
-// Row r of segment i is at keys[i] + (shift[i] + r) * 128. Selecting among
-// registers avoids per-row loads of the argument struct, which a per-lane
-// segment index otherwise turns into dependent global loads.
-struct HeadSegments {
-  const std::uint16_t* keys[3];
-  const std::uint16_t* values[3];
-  std::ptrdiff_t shift[3];
-  int end[2];
-};
+// total + low + high.
+__device__ __forceinline__ float Add(unsigned packed, float total) {
+  using Pair = __attribute__((ext_vector_type(2))) _Float16;
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(Pair, packed), Pair{1, 1},
+                                total, false);
+}
 
-__device__ HeadSegments ForHead(const KeySegments& s, int head) {
-  HeadSegments h;
+// A probability is 2^((dot + bias) * kScoreScale). When one overflows FP16, a
+// new bias puts the largest at 2^kTop.
+constexpr float kTop = 8;
+
+// Online softmax over packed 16-key blocks. Every wave owns 16 queries and
+// both matrix products: QK in BF16 and PV in FP16, both accumulating in FP32.
+// Scores, normalization and sums stay in FP32; only the probability operand
+// is rounded (to nearest, 11 significant bits; the output keeps 8).
+template<int Channels, bool Masked>
+__global__ __launch_bounds__(256) void PackedAttention(
+    const std::uint16_t* queries, int query_stride, KeySpans keys,
+    std::uint16_t* output, int heads, int rows, const int* limits) {
+  static_assert(Channels == 128 || Channels == 72);
+  constexpr int kSteps = (Channels + 15) / 16;
+  // Fragments in registers; a divisor of the 2 * kSteps of a block.
+  constexpr int kAhead = Channels == 128 ? 4 : 5;
+  // Scores are dot products divided by sqrt(channels), here as base-two
+  // exponents.
+  constexpr float kScoreScale =
+      (Channels == 128 ? 0.08838834764831845F : 0.11785113019775793F) *
+      1.4426950408889634F;
+  const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  const int slot = lane % 16, half = lane / 16;
+  const int head = blockIdx.y;
+  const int first = blockIdx.x * 128 + wave * 16;
+  if (first >= rows)
+    return;
+  const int query = first + slot;
+  unsigned offset = slot * 16;
+  // Lanes 0-15 of a product hold its even rows and lanes 16-31 its odd rows,
+  // and each half reads its own copy of both operands. The PV product
+  // therefore takes the keys of its own parity first in either half.
+  unsigned own_keys = offset + half * 256, other_keys = offset + !half * 256;
+  Fragment q[kSteps];
+  {
+    auto source =
+        (Bytes)(queries + (std::size_t(head) * query_stride + first / 16) *
+                              HeadBlock(Channels));
 #pragma unroll
-  for (int i = 0; i < 3; ++i) {
-    h.keys[i] = s.keys[i];
-    h.values[i] = s.values[i];
-    h.shift[i] = static_cast<std::ptrdiff_t>(head) * s.stride[i] -
-                 (i == 0 ? 0 : s.end[i - 1]);
+    for (int d = 0; d < kSteps; ++d, source += 512)
+      q[d] = Load(source, offset);
   }
-  h.end[0] = s.end[0];
-  h.end[1] = s.end[1];
-  return h;
-}
-
-// Selects among values, not among array elements: a select of element
-// addresses becomes a runtime index into the (then spilled) arrays.
-template<typename T>
-__device__ T Pick(int row, int end0, int end1, T a, T b, T c) {
-  return row < end0 ? a : (row < end1 ? b : c);
-}
-
-template<bool Value>
-__device__ const std::uint16_t* SegmentRow(const HeadSegments& h, int row) {
-  const std::uint16_t* base =
-      Value ? Pick(row, h.end[0], h.end[1], h.values[0], h.values[1],
-                   h.values[2])
-            : Pick(row, h.end[0], h.end[1], h.keys[0], h.keys[1], h.keys[2]);
-  const std::ptrdiff_t shift =
-      Pick(row, h.end[0], h.end[1], h.shift[0], h.shift[1], h.shift[2]);
-  return base + (shift + row) * 128;
-}
-
-// Row `row` when rows [row, row + 32) share one segment (the last segment
-// also covers rows past the key count, which callers never read), else
-// nullptr. `row` is uniform, so the common case is one scalar pointer.
-template<bool Value>
-__device__ const std::uint16_t* BlockRows(const HeadSegments& h, int row) {
-  if ((row < h.end[0] && row + 32 > h.end[0]) ||
-      (row >= h.end[0] && row < h.end[1] && row + 32 > h.end[1]))
-    return nullptr;
-  return SegmentRow<Value>(h, row);
-}
-
-// Online softmax with BF16 QK matrix instructions and an FP32 value product.
-// No probability narrowing and no global score/probability allocation.
-// Each block owns 128 queries by all 128 output channels, consuming 32 keys at
-// a time. Split value staging into two halves to bound LDS usage.
-// Segmented reads keys and values from `segments` (cached condition rows
-// and the new rows) instead of one contiguous head-major copy.
-template<bool Masked, bool Segmented>
-__device__ __forceinline__ void
-FusedAttentionBody(const std::uint16_t* queries, const std::uint16_t* keys,
-                   const std::uint16_t* values, hip_bfloat16* output,
-                   int heads, int rows, int count, int query_start,
-                   int query_count, const int* limits,
-                   const KeySegments& segments) {
-  __shared__ float p[32][129], v[16][129], stats[128][3];
-  __shared__ int last_key;
-  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
-  const int col = blockIdx.x * 128, head = blockIdx.y;
-  const int query_end = query_start + query_count;
-  queries += static_cast<std::size_t>(head) * rows * 128;
-  [[maybe_unused]] HeadSegments segs{};
-  if constexpr (Segmented) {
-    segs = ForHead(segments, head);
-  } else {
-    keys += static_cast<std::size_t>(head) * count * 128;
-    values += static_cast<std::size_t>(head) * count * 128;
-  }
-  // Segmented: stage value rows [first, first + 32) (first is uniform).
-  const auto stage = [&](int first, int z) -> unsigned short {
-    const int i = tid + z * 256;
-    return first + i / 128 < count
-               ? SegmentRow<true>(segs, first + i / 128)[i % 128]
-               : 0;
-  };
-  if (tid < 128) {
-    stats[tid][0] = -INFINITY;
-    stats[tid][1] = 0;
-  }
+  // The keys that this query sees, and those that any of the wave sees.
+  int limit = 1, last = 0;
   if constexpr (Masked) {
-    if (tid < 32) {
-      int visible = 0;
+    if (query < rows)
+      limit = limits[query];
+    last = __builtin_amdgcn_readfirstlane(limits[min(first + 15, rows - 1)]);
+  }
+  Accumulator value[kSteps]{};
+  // The infinite sum rebases on the first block.
+  float bias = 0, sum = INFINITY;
+  int base = 0;
+  for (int s = 0; s < 3; ++s) {
+    int count = keys.rows[s];
+    if constexpr (Masked)
+      count = min(count, last - base);
+    if (count <= 0)
+      continue;
+    auto next =
+        (Bytes)(keys.data[s] + std::size_t(head / keys.repeat) *
+                                   keys.stride[s] * 2 * HeadBlock(Channels));
+    // The matrix instructions of a block read its fragments in order.
+    // Loads run kAhead instructions early and pass the end of the span.
+    Fragment ring[kAhead];
+    const auto load = [&](int i) {
+      Barrier();
+      if (i % kSteps == 0)
+        OpaqueScalar(next);
+      if (i % (2 * kSteps) < kSteps) {
+        OpaqueVector(offset);
+        ring[i % kAhead] = Load(next, offset);
+      } else {
+        OpaqueVector(own_keys);
+        OpaqueVector(other_keys);
+        ring[i % kAhead] = Load(next, own_keys, next, other_keys);
+      }
+      next += 512;
+      Barrier();
+    };
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i)
+      load(i);
+    for (int start = 0; start < count; start += 16) {
+      Accumulator dot;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        dot[i] = bias;
+#pragma unroll
+      for (int d = 0; d < kSteps; ++d) {
+        dot = Bf16Product(ring[d % kAhead], q[d], dot);
+        load(d + kAhead);
+      }
+      if constexpr (Masked) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          if (base + start + 2 * i + half >= min(limit, base + count))
+            dot[i] = -INFINITY;
+      } else if (start + 16 > count) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          if (start + 2 * i + half >= count)
+            dot[i] = -INFINITY;
+      }
+      unsigned p[4];
+      const auto probabilities = [&] {
+        float total = sum;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          p[i] = Pack(static_cast<_Float16>(
+                          __builtin_amdgcn_exp2f(dot[2 * i] * kScoreScale)),
+                      static_cast<_Float16>(__builtin_amdgcn_exp2f(
+                          dot[2 * i + 1] * kScoreScale)));
+          total = Add(p[i], total);
+        }
+        return total;
+      };
+      float total = probabilities();
+      const auto rebase = [&] {
+        bool overflow = !isfinite(total);
+        overflow |= Exchange(unsigned(overflow)) != 0;
+        float top = dot[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i)
+          top = fmaxf(top, dot[i]);
+        top = fmaxf(top, Exchange(top));
+        const bool empty = !isfinite(sum);
+        const float shift = overflow ? kTop / kScoreScale - top : 0;
+        const float correction =
+            empty ? 0 : __builtin_amdgcn_exp2f(shift * kScoreScale);
+        sum = empty ? 0 : sum * correction;
+#pragma unroll
+        for (int c = 0; c < kSteps; ++c)
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            value[c][i] *= correction;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          dot[i] += shift;
+        bias += shift;
+        total = probabilities();
+      };
+      if (__builtin_amdgcn_ballot_w32(!isfinite(total)))
+        rebase();
+      sum = total;
+      Fragment row;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const int q = query_start + col + tid + i * 32;
-        if (q < query_end)
-          visible = max(visible, limits[q]);
+        row[i] = p[i];
+        row[4 + i] = Exchange(p[i]);
       }
+      // The sums round by the values of keys without probability, too. Where
+      // some limit falls into the block, every limit takes a product of its
+      // own, without the values past it.
+      const int visible = Masked ? min(limit, base + count) - base - start : 16;
+      const bool ends = Masked && __builtin_amdgcn_ballot_w32(
+                                      visible > 0 && visible < 16) != 0;
+      const auto below = [&](int end) {
+        Fragment mask;
 #pragma unroll
-      for (int offset = 16; offset; offset /= 2)
-        visible = max(visible, __shfl_xor(visible, offset, 32));
-      if (tid == 0)
-        last_key = visible;
+        for (int i = 0; i < 4; ++i) {
+          const int key = 4 * i + half;
+          mask[i] =
+              (key < end ? 0xffffU : 0U) | (key + 2 < end ? 0xffff0000U : 0U);
+          mask[4 + i] = Exchange(mask[i]);
+        }
+        return mask;
+      };
+#pragma unroll
+      for (int c = 0; c < kSteps; ++c) {
+        const auto& values = ring[(c + kSteps) % kAhead];
+        Accumulator sums = value[c];
+        if (!ends)
+          sums = Fp16Product(values, row, value[c]);
+        else
+#pragma nounroll
+          for (int end = 1; end <= 16; ++end) {
+            const bool own = min(visible, 16) == end;
+            if (!__builtin_amdgcn_ballot_w32(own))
+              continue;
+            const auto product =
+                Fp16Product(values & below(end), row, value[c]);
+            if (own)
+              sums = product;
+          }
+        value[c] = sums;
+        load(c + kSteps + kAhead);
+      }
     }
+    base += count;
   }
-  __syncthreads();
-  float accum[8][8]{};
-  const int visible = Masked ? last_key : count;
-  // Keep the next tile in registers while QK, softmax and FP32 PV execute.
-  unsigned short prefetch_v[16];
-  if constexpr (Segmented) {
-    if (const auto* rows = BlockRows<true>(segs, 0)) {
+  sum += Exchange(sum);
+  const std::size_t stride = PaddedRows(rows) * 16;
 #pragma unroll
-      for (int z = 0; z < 16; ++z) {
-        const int i = tid + z * 256;
-        prefetch_v[z] = i / 128 < count ? rows[i] : 0;
-      }
-    } else {
+  for (int c = 0; c < kSteps; ++c) {
+    unsigned own[4];
 #pragma unroll
-      for (int z = 0; z < 16; ++z)
-        prefetch_v[z] = stage(0, z);
-    }
-  } else {
-#pragma unroll
-    for (int z = 0; z < 16; ++z) {
-      const int i = tid + z * 256;
-      prefetch_v[z] =
-          i / 128 < count
-              ? values[static_cast<std::size_t>(i / 128) * 128 + i % 128]
-              : 0;
-    }
+    for (int i = 0; i < 4; ++i)
+      own[i] = unsigned(Bf16(value[c][2 * i] / sum).data) |
+               unsigned(Bf16(value[c][2 * i + 1] / sum).data) << 16;
+    const uint4 run = HalfRow(own, half);
+    const int channel = c * 16 + half * 8;
+    // 128-wide heads fill whole fragments of PackDense16.
+    auto* target =
+        Channels == 128
+            ? output + (head * kSteps + c) * stride + first * 16 + half * 128 +
+                  slot * 8
+            : output + (std::size_t(query) * heads + head) * Channels + channel;
+    if (query < rows && channel < Channels)
+      *reinterpret_cast<uint4*>(target) = run;
   }
-  for (int base = 0; base < visible; base += 32) {
-    for (int qoff = 0; qoff < 128; qoff += 64) {
-      Accumulator dot{};
-      const int qr = query_start + col + qoff + (wave / 2) * 16 + lane % 16;
-      const int kr = base + (wave % 2) * 16 + lane % 16;
-      [[maybe_unused]] const std::uint16_t* key_row = nullptr;
-      if constexpr (Segmented) {
-        const auto* block = BlockRows<false>(segs, base);
-        key_row = block ? block + static_cast<std::size_t>(kr - base) * 128
-                        : SegmentRow<false>(segs, kr);
-      }
-// Keep two fragment pairs live; full unrolling raises register pressure.
-#pragma unroll 2
-      for (int d = 0; d < 128; d += 16) {
-        Fragment q{};
-        if (qr < query_end)
-          q = Load(queries + static_cast<std::size_t>(qr) * 128 + d);
-        Fragment k{};
-        if (kr < count) {
-          if constexpr (Segmented)
-            k = Load(key_row + d);
-          else
-            k = Load(keys + static_cast<std::size_t>(kr) * 128 + d);
-        }
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q, k, dot);
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const int q = qoff + (wave / 2) * 16 + 2 * i + lane / 16;
-        const int k = (wave % 2) * 16 + lane % 16;
-        int limit = count;
-        if constexpr (Masked) {
-          const int position = query_start + col + q;
-          if (position < query_end)
-            limit = limits[position];
-        }
-        p[k][q] = base + k < limit ? dot[i] * 0.08838834764831845F : -INFINITY;
-      }
-    }
-    __syncthreads();
-    for (int qoff = 0; qoff < 128; qoff += 64) {
-      const int q = qoff + tid / 4, l = tid % 4;
-      float maximum = -INFINITY;
-#pragma unroll
-      for (int k = l; k < 32; k += 4)
-        maximum = fmaxf(maximum, p[k][q]);
-      maximum = fmaxf(maximum, __shfl_xor(maximum, 2, 4));
-      maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 4));
-      const float previous = stats[q][0];
-      maximum = fmaxf(maximum, previous);
-      const float correction = expf(previous - maximum);
-      float sum = 0;
-#pragma unroll
-      for (int k = l; k < 32; k += 4) {
-        const float value = expf(p[k][q] - maximum);
-        p[k][q] = value;
-        sum += value;
-      }
-      sum += __shfl_xor(sum, 2, 4);
-      sum += __shfl_xor(sum, 1, 4);
-      if (l == 0) {
-        stats[q][0] = maximum;
-        stats[q][1] = stats[q][1] * correction + sum;
-        stats[q][2] = correction;
-      }
-    }
-    unsigned short current_v[16];
-#pragma unroll
-    for (int z = 0; z < 16; z++)
-      current_v[z] = prefetch_v[z];
-    if constexpr (Segmented) {
-      if (const auto* rows = BlockRows<true>(segs, base + 32)) {
-#pragma unroll
-        for (int z = 0; z < 16; ++z) {
-          const int i = tid + z * 256;
-          prefetch_v[z] = base + 32 + i / 128 < count ? rows[i] : 0;
-        }
-      } else {
-#pragma unroll
-        for (int z = 0; z < 16; ++z)
-          prefetch_v[z] = stage(base + 32, z);
-      }
-    } else {
-#pragma unroll
-      for (int z = 0; z < 16; ++z) {
-        const int i = tid + z * 256;
-        prefetch_v[z] =
-            base + 32 + i / 128 < count
-                ? values[std::size_t(base + 32 + i / 128) * 128 + i % 128]
-                : 0;
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int y = 0; y < 8; y++)
-#pragma unroll
-      for (int x = 0; x < 8; x++)
-        accum[y][x] *= stats[tid / 16 + y * 16][2];
-    // Unroll so that each current_v index is a constant. With a runtime
-    // index, clang 23 selects each value with a chain of compares.
-#pragma unroll
-    for (int half = 0; half < 2; half++) {
-#pragma unroll
-      for (int z = 0; z < 8; z++) {
-        const int i = tid + z * 256;
-        v[i / 128][i % 128] =
-            __uint_as_float(unsigned(current_v[half * 8 + z]) << 16);
-      }
-      __syncthreads();
-#pragma unroll 2
-      for (int k = 0; k < 16; k++)
-#pragma unroll
-        for (int y = 0; y < 8; y++) {
-          float probability = p[half * 16 + k][tid / 16 + y * 16];
-#pragma unroll
-          for (int x = 0; x < 8; x++)
-            accum[y][x] =
-                fmaf(v[k][tid % 16 + x * 16], probability, accum[y][x]);
-        }
-      __syncthreads();
-    }
-    __syncthreads();
-  }
-#pragma unroll
-  for (int y = 0; y < 8; ++y)
-#pragma unroll
-    for (int x = 0; x < 8; ++x) {
-      const int query = query_start + col + tid / 16 + y * 16;
-      if (query < query_end)
-        output[(static_cast<std::size_t>(query) * heads + head) * 128 +
-               tid % 16 + x * 16] =
-            Bf16(accum[y][x] / stats[tid / 16 + y * 16][1]);
-    }
 }
 
-template<bool Masked>
-__global__ void FusedAttention(const std::uint16_t* queries,
-                               const std::uint16_t* keys,
-                               const std::uint16_t* values,
-                               hip_bfloat16* output, int heads, int rows,
-                               int count, int query_start, int query_count,
-                               const int* limits) {
-  FusedAttentionBody<Masked, false>(queries, keys, values, output, heads, rows,
-                                    count, query_start, query_count, limits,
-                                    {});
-}
-
-// The segment selection needs a few more registers; without the bound the
-// masked variant spills under the default 1024-thread budget.
-template<bool Masked>
-__global__ __launch_bounds__(256) void FusedAttentionSegmented(
-    const std::uint16_t* queries, KeySegments segments, hip_bfloat16* output,
-    int heads, int rows, int query_start, int query_count, const int* limits) {
-  FusedAttentionBody<Masked, true>(queries, nullptr, nullptr, output, heads,
-                                   rows, segments.end[2], query_start,
-                                   query_count, limits, segments);
-}
 }  // namespace
 
-void FusedAttention128(const std::uint16_t* queries, const std::uint16_t* keys,
-                       const std::uint16_t* values, std::uint16_t* output,
-                       int heads, int rows, int count, int query_start,
-                       hipStream_t stream, int query_count, const int* limits) {
-  const dim3 grid((query_count + 127) / 128, heads);
+void Attention128(const std::uint16_t* queries, int query_stride,
+                  const KeySpans& keys, std::uint16_t* output, int heads,
+                  int rows, hipStream_t stream, const int* limits) {
+  const dim3 grid((rows + 127) / 128, heads);
   if (limits)
-    FusedAttention<true><<<grid, 256, 0, stream>>>(
-        queries, keys, values, reinterpret_cast<hip_bfloat16*>(output), heads,
-        rows, count, query_start, query_count, limits);
+    PackedAttention<128, true><<<grid, 256, 0, stream>>>(
+        queries, query_stride, keys, output, heads, rows, limits);
   else
-    FusedAttention<false><<<grid, 256, 0, stream>>>(
-        queries, keys, values, reinterpret_cast<hip_bfloat16*>(output), heads,
-        rows, count, query_start, query_count, nullptr);
+    PackedAttention<128, false><<<grid, 256, 0, stream>>>(
+        queries, query_stride, keys, output, heads, rows, nullptr);
 }
 
-void FusedAttention128Segmented(const std::uint16_t* queries,
-                                const KeySegments& segments,
-                                std::uint16_t* output, int heads, int rows,
-                                int query_start, int query_count,
-                                hipStream_t stream, const int* limits) {
-  const dim3 grid((query_count + 127) / 128, heads);
-  if (limits)
-    FusedAttentionSegmented<true><<<grid, 256, 0, stream>>>(
-        queries, segments, reinterpret_cast<hip_bfloat16*>(output), heads,
-        rows, query_start, query_count, limits);
-  else
-    FusedAttentionSegmented<false><<<grid, 256, 0, stream>>>(
-        queries, segments, reinterpret_cast<hip_bfloat16*>(output), heads,
-        rows, query_start, query_count, nullptr);
+void Attention72(const std::uint16_t* queries, int query_stride,
+                 const KeySpans& keys, std::uint16_t* output, int heads,
+                 int rows, hipStream_t stream) {
+  PackedAttention<72, false>
+      <<<dim3((rows + 127) / 128, heads), 256, 0, stream>>>(
+          queries, query_stride, keys, output, heads, rows, nullptr);
 }
 
 }  // namespace gufo::models::qwen_image_21::hip

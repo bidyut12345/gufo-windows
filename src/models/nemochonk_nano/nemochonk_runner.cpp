@@ -19,9 +19,9 @@
 #include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/experimental/admission_query.hpp>
-#include "src/models/nemochonk_nano/compat/device_error.hpp"
 #include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host.hpp>
@@ -41,6 +41,9 @@
 #include <string_view>
 #include <vector>
 
+#include "src/models/nemochonk_nano/compat/device_error.hpp"
+#include "src/models/nemochonk_nano/compat/prompt_views.hpp"
+#include "src/models/nemochonk_nano/compat/store_setup.hpp"
 #include "src/models/nemochonk_nano/nemochonk_cache_adapter.hpp"
 #include "src/models/nemochonk_nano/nemochonk_coupled.hpp"
 #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
@@ -68,17 +71,17 @@ constexpr std::string_view kModelId = "nemochonk-nano-95b-a7b-q4";
 constexpr std::string_view kStateAbi = "nemochonk-hip-v1";
 /// Layer groups a pass may be split into (40 trunk blocks).
 constexpr std::size_t kMaxLayerGroups = 8;
+/// Images of a request decoded at a time: a 32-megapixel one takes up to
+/// 224 MiB meanwhile.
+constexpr std::size_t kDecodeThreads = 4;
 /// Streamed experts: host memory left free after the expert cache (the first
 /// prompt's buffers, transient peaks, margin against swap), and the automatic
 /// RAM prompt-cache budget per session, which would otherwise take half of
 /// the memory the cache grows into.
 constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
 constexpr std::size_t kStreamedPromptCacheShareBytes = std::size_t{1} << 30;
-/// Prompt tokens of a pass while another request could join or decodes: an
-/// arrival waits for at most one such pass (about 0.9 s). Prefill runs as fast
-/// in these passes as in Engine::kPassRows ones (2,346 against 2,341 tok/s on
-/// a 30,000-token prompt).
-constexpr std::size_t kSharedPassTokens = Engine::kSharedPassRows;
+// The least RAM prompt cache worth keeping the experts in memory for.
+constexpr std::size_t kMinPromptCacheBytes = std::size_t{256} << 20;
 
 void HipCheck(hipError_t e, const char* what) {
   if (e != hipSuccess) {
@@ -155,25 +158,37 @@ std::optional<float> NemoChonkSampledScreen(
   return d - 1e-3F * (1.0F + std::fabs(d));
 }
 
+/// Whether a verification under `sampler` (neither coupled nor guided) reads
+/// more of its rows than their argmax.
+bool NemoChonkReadsRows(const sampling::SamplerState& sampler) {
+  const auto& c = sampler.config();
+  return c.uses_random_sampling() || c.penalties_enabled() || c.logprobs ||
+         c.constraint != nullptr || c.reasoning_budget != nullptr;
+}
+
 /// Coupled (Gumbel-max) sampling for `sampler` (nemochonk_coupled.hpp):
 /// temperature with or without min-p, and nothing else that reads the
-/// logits (top-k, top-p, min_keep, penalties, logprobs); under a grammar or
-/// a reasoning budget (NemoChonkGuided) only with min-p. Keyed by the sampler's
-/// RNG state, which coupled selection never advances.
+/// logits (top-k, top-p, min_keep, penalties); under a grammar or a
+/// reasoning budget (NemoChonkGuided) only with min-p. With logprobs the
+/// same tokens, from whole rows (no screen), so asking for logprobs never
+/// changes the text. Keyed by the sampler's RNG state, which
+/// coupled selection never advances.
 std::optional<CoupledSampling> NemoChonkCoupled(
     const sampling::SamplerState& sampler, std::size_t vocab) {
   const auto& c = sampler.config();
-  if (!(c.temperature > 0.0F) || !std::isfinite(c.temperature) || c.logprobs ||
+  if (!(c.temperature > 0.0F) || !std::isfinite(c.temperature) ||
       c.top_k != 0 || c.top_p < 1.0F || c.min_keep > 1 ||
       c.penalties_enabled() ||
       ((c.constraint != nullptr || c.reasoning_budget != nullptr) &&
        c.min_p <= 0.0F))
     return std::nullopt;
-  const auto out = MakeCoupledSampling(
+  auto out = MakeCoupledSampling(
       sampler.rng_state(), c.temperature, c.min_p,
       static_cast<std::uint32_t>(std::min<std::size_t>(vocab, Config::kVocab)));
   if (!std::isfinite(out.delta) && c.min_p > 0.0F)
     return std::nullopt;
+  if (c.logprobs)
+    out.screen.reset();
   return out;
 }
 
@@ -195,10 +210,13 @@ std::optional<Guided> NemoChonkGuided(const sampling::SamplerState& sampler,
 }
 
 /// The sampler the core verifier runs a coupled or guided step with: greedy,
-/// so it compares each draft with its row's prediction (the pick).
-sampling::SamplerState CoupledVerifierSampler() {
+/// so it compares each draft with its row's prediction (the pick), and with
+/// the request's logprobs count.
+sampling::SamplerState CoupledVerifierSampler(
+    std::optional<std::uint32_t> logprobs = std::nullopt) {
   sampling::SamplingConfig g;
   g.seed = 0;
+  g.logprobs = logprobs;
   return sampling::SamplerState(g);
 }
 
@@ -355,7 +373,7 @@ public:
       spec_ = std::make_unique<NemoChonkVerifyShared>(*access_->engine, *tok_);
     picker_ = std::make_unique<CoupledPicker>();
     if (vision_) {
-      vision_identity_ = "nemochonk-vision-v1:" + vision_->identity();
+      vision_identity_ = "nemochonk-vision-v2:" + vision_->identity();
       const auto img = tok_->FindSpecial(nt::control::kImg);
       const auto brk = tok_->FindSpecial(nt::control::kImgBreak);
       const auto end = tok_->FindSpecial(nt::control::kImgEnd);
@@ -407,11 +425,13 @@ public:
     v.top_p = 1.0F;
     v.min_p = 0.005F;
     d.sampling_defaults = sampling::TextSamplingDefaults{v, v, v};
-    // Shared passes of kSharedPassTokens, split by blocks so another
-    // session's decode step can run between groups (serial: one session a
-    // step).
+    // Prompt tokens of a pass while another request could join or decodes: an
+    // arrival waits for at most one such pass (with resident experts about
+    // 1.4 s; 2,048-token passes prefill 6 to 11% slower). Split by blocks so
+    // another session's decode step can run between groups (serial: one
+    // session a step).
     d.scheduling = g::TextSchedulingProfile{
-        .pass_tokens = kSharedPassTokens,
+        .pass_tokens = engine().SharedPassRows(),
         .max_layer_groups = kMaxLayerGroups,
         .max_yield_decode_width =
             static_cast<std::size_t>(Engine::kMaxDecodeBatch)};
@@ -484,7 +504,8 @@ public:
   /// The model may think again after text (the template renders assistant
   /// content as alternating [THINK] blocks and text).
   [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
-    return {std::string(dialect::kThinkOpen), std::string(dialect::kThinkClose)};
+    return {std::string(dialect::kThinkOpen),
+            std::string(dialect::kThinkClose)};
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return static_cast<std::uint32_t>(tok_->VocabSize());
@@ -513,21 +534,27 @@ public:
       const g::ChatRequest& request) const override {
     // Images: decoded first (each one's grid sets its tokens), in the order
     // the adapter numbers them.
-    std::vector<std::unique_ptr<ImageEntry>> images;
+    const auto parts = ga::Images(request);
+    std::vector<std::unique_ptr<ImageEntry>> images(parts.size());
+    v::ParallelRanges(
+        parts.size(), 1, kDecodeThreads,
+        [&](std::size_t begin, std::size_t end) {
+          for (std::size_t i = begin; i < end; ++i) {
+            const auto& bytes = parts[i]->bytes;
+            if (!vision_)
+              throw std::invalid_argument(
+                  "image input requires the model's mmproj (--mmproj)");
+            if (!bytes || bytes->empty())
+              throw std::invalid_argument("empty image");
+            // detail is ignored, as by the official server: every image is
+            // read at its own size up to 1540 pixels a side.
+            images[i] = std::make_unique<ImageEntry>();
+            images[i]->image = Decoded(*bytes);
+          }
+        });
     std::vector<nt::ImageTokens> grids;
-    for (const auto* part : ga::Images(request)) {
-      if (!vision_)
-        throw std::invalid_argument(
-            "image input requires the model's mmproj (--mmproj)");
-      if (!part->bytes || part->bytes->empty())
-        throw std::invalid_argument("empty image");
-      // detail is ignored, as by the official server: every image is read
-      // at its own size up to 1540 pixels a side.
-      auto entry = std::make_unique<ImageEntry>();
-      entry->image = Decoded(*part->bytes);
+    for (const auto& entry : images)
       grids.push_back({entry->image->grid.cols, entry->image->grid.rows});
-      images.push_back(std::move(entry));
-    }
     // The template writes <s> itself; nothing is added around it.
     const nt::Rendered rendered = ga::Render(request);
     nt::PromptTokens pt;
@@ -648,18 +675,23 @@ public:
   }
   /// A new request on a reused prefix: a selection the last request made
   /// (with its own sampler) is not this one's, and the draft policy starts
-  /// over.
+  /// over. A restore leaves the session's token history as its last request
+  /// left it, and a whole restored prompt runs no prefill that would set it:
+  /// the prefix is the history, so that a restored session finds the draft
+  /// lookups of one that never left the prompt.
   void PreparePrefixReuse(
       g::TextRunnerState& state,
-      std::span<const g::TextRunnerToken> /*prefix*/) const override {
+      std::span<const g::TextRunnerToken> prefix) const override {
     auto& st = Require(state);
+    st.session().SetHistory(
+        std::vector<std::int32_t>(prefix.begin(), prefix.end()));
     st.pending.reset();
     if (st.verifier)
       st.verifier->BeginRequest();
+    StartPromptViews(st, prefix);
   }
 
-  /// Nothing runs: the wide prefill scratch gives its pages back until the
-  /// next long prompt.
+  /// Reclaim wide scratch left by a prompt that stopped between passes.
   void Idle() const override {
     const std::lock_guard lock(access_->mutex);
     (void)hipStreamSynchronize(access_->engine->stream());
@@ -737,8 +769,9 @@ public:
       auto& e = *access_->engine;
       e.Decode(session, std::span<const std::int32_t>(&id, 1), nullptr,
                st.decode_screen);
-      HipCheck(hipStreamSynchronize(e.stream()), "decode");
+      e.Synchronize("decode");
     } catch (...) {
+      SettleEngine();
       st.Invalidate();
       throw;
     }
@@ -792,8 +825,9 @@ public:
     try {
       const std::lock_guard lock(access_->mutex);
       e.DecodeBatch(sessions, ids, screen);
-      HipCheck(hipStreamSynchronize(e.stream()), "batched decode");
+      e.Synchronize("batched decode");
     } catch (...) {
+      SettleEngine();
       for (std::size_t i = 0; i < states.size(); ++i) {
         states[i]->Invalidate();
         if (failures[i] == nullptr)
@@ -839,9 +873,17 @@ public:
           Advance(st, steps[i].selections.front().token);
           continue;
         }
+        // A guided step's tree reports no logprobs: one token at a time.
+        if (working[i].config().logprobs &&
+            NemoChonkGuided(working[i], tok_->VocabSize())) {
+          Advance(st, steps[i].selections.front().token);
+          continue;
+        }
         budgets[i] = static_cast<std::uint32_t>(budget);
         current[i][0] =
             static_cast<sampling::TokenId>(steps[i].selections.front().token);
+        verifier_samplers[i] =
+            CoupledVerifierSampler(working[i].config().logprobs);
         spec.push_back(i);
       } catch (...) {
         steps[i].failure = std::current_exception();
@@ -851,19 +893,16 @@ public:
     for (std::size_t g0 = 0; g0 < spec.size(); g0 += group_width) {
       const auto group =
           std::span(spec).subspan(g0, std::min(group_width, spec.size() - g0));
-      // One verification pass for the group: every session drafts, its
-      // rows an equal share of kMaxBatchRows, and the sessions' MTP steps
-      // run together (NemoChonkMtpDraftBackend::ProposeBatch). Per-request
-      // decode over HTTP against drafting at most two sessions: C3 35.1 ->
-      // 47.6-50.9 tok/s, C4 32.0-32.9 -> 37.8-38.7, C8 24.0-24.3 ->
-      // 24.8-26.1.
-      const auto lane_rows = static_cast<std::uint32_t>(
-          static_cast<std::size_t>(Engine::kMaxBatchRows) / group.size());
+      // One verification pass for the group: the sessions' MTP steps run
+      // together, and the pass's rows go to the likeliest drafts of any
+      // session (NemoChonkMtpDraftBackend::ProposeBatch).
       std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
       for (const std::size_t i : group) {
         auto& st = Require(decodes[i].state.get());
         const auto coupled = NemoChonkCoupled(working[i], tok_->VocabSize());
-        st.executor->SetSampledScreen(NemoChonkSampledScreen(working[i]));
+        st.executor->SetSampled(NemoChonkReadsRows(working[i]),
+                                NemoChonkSampledScreen(working[i]),
+                                MakeFilteredRows(working[i].config()));
         const auto guided = NemoChonkGuided(working[i], tok_->VocabSize());
         st.executor->SetCoupled(coupled);
         st.executor->SetGuided(guided, working[i]);
@@ -872,16 +911,19 @@ public:
         requests.push_back(
             {*st.verifier, current[i],
              static_cast<std::uint32_t>(st.session().position()), current[i][0],
-             tok_->eos_id(), std::min(budgets[i], lane_rows),
-             coupled || guided ? verifier_samplers[i] : working[i]});
+             tok_->eos_id(), budgets[i],
+             coupled || guided ? verifier_samplers[i] : working[i],
+             &failures[i]});
       }
       std::vector<speculative::SpeculativeVerifier::StepResult> results;
       try {
         const std::lock_guard lock(access_->mutex);
+        spec_->SetBatchSessions(group.size());
         results = speculative::SpeculativeVerifier::VerifyBatch(requests);
         spec_->SettleAll();
       } catch (...) {
         spec_->Abandon();
+        SettleEngine();
         for (const std::size_t i : group) {
           auto& st = Require(decodes[i].state.get());
           st.pending.reset();
@@ -918,7 +960,11 @@ public:
   [[nodiscard]] g::TextDecodeStep DecodeStep(
       g::TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!spec_ || max_tokens < 2)
+    // A guided step's tree reports no logprobs: such requests decode one
+    // token at a time.
+    if (!spec_ || max_tokens < 2 ||
+        (sampler.config().logprobs &&
+         NemoChonkGuided(sampler, tok_->VocabSize())))
       return g::TextModelRunner::DecodeStep(state, max_tokens, sampler);
     auto& st = Require(state);
     g::TextDecodeStep step;
@@ -933,6 +979,7 @@ public:
         speculative::SpeculativeVerifier::StepResult result;
         try {
           const std::lock_guard lock(access_->mutex);
+          spec_->SetBatchSessions(1);
           std::optional<speculative::SpeculativeVerifier::StepResult> tree;
           // Coupled sampling verifies like greedy decoding, with each row's
           // coupled pick as its prediction (the tree included).
@@ -942,7 +989,8 @@ public:
           st.executor->SetGuided(guided, working);
           st.drafter->SetCoupled(coupled);
           st.drafter->SetGuided(guided, working);
-          if (coupled || guided ||
+          // The tree reports no logprobs.
+          if (((coupled || guided) && !working.config().logprobs) ||
               (working.config().can_use_unmodified_argmax() &&
                !working.config().logprobs))
             tree = st.executor->TryVerifyGreedyTree(
@@ -951,8 +999,10 @@ public:
           if (tree.has_value()) {
             result = std::move(*tree);
           } else {
-            st.executor->SetSampledScreen(NemoChonkSampledScreen(working));
-            auto greedy = CoupledVerifierSampler();
+            st.executor->SetSampled(NemoChonkReadsRows(working),
+                                    NemoChonkSampledScreen(working),
+                                    MakeFilteredRows(working.config()));
+            auto greedy = CoupledVerifierSampler(working.config().logprobs);
             result = st.verifier->VerifyStep(
                 current, static_cast<std::uint32_t>(st.session().position()),
                 current[0], tok_->eos_id(), static_cast<std::uint32_t>(budget),
@@ -961,6 +1011,7 @@ public:
           }
         } catch (...) {
           spec_->Abandon();
+          SettleEngine();
           st.pending.reset();
           st.Invalidate();
           throw;
@@ -974,6 +1025,13 @@ public:
 
 private:
   [[nodiscard]] const Engine& engine() const { return *access_->engine; }
+
+  /// After a failed step (the engine lock not held): nothing of it reaches
+  /// the next one.
+  void SettleEngine() const {
+    const std::lock_guard lock(access_->mutex);
+    access_->engine->Settle();
+  }
 
   /// The step's first token (SelectNext's), published. False at a stop.
   [[nodiscard]] bool Anchor(NemoChonkState& st, sampling::SamplerState& working,
@@ -1042,10 +1100,43 @@ private:
   /// Engine::PassLimit() and `max_input_tokens`).
   [[nodiscard]] static std::size_t PassTokens(
       const Engine& e, std::span<const g::TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens) {
-    return std::min<std::size_t>({prompt.size() - offset,
-                                  std::max<std::size_t>(max_input_tokens, 1),
-                                  e.PassLimit()});
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries = {}) {
+    // A capture lies before the pass's end.
+    const std::size_t cover = boundaries.empty() || boundaries.back() < offset
+                                  ? 0
+                                  : boundaries.back() - offset + 1;
+    return e.PromptPassRows(prompt.size() - offset,
+                            std::max<std::size_t>(max_input_tokens, 1), cover);
+  }
+
+  /// Views of `prompt` for the session's context copies (MTP drafting), built
+  /// in the background; the slot keeps those of its latest prompt.
+  void StartPromptViews(NemoChonkState& st,
+                        std::span<const g::TextRunnerToken> prompt) const {
+    if (!spec_ || prompt.empty())
+      return;
+    auto& slot = st.slot();
+    if (const auto views = slot.prompt_views(); views && views->IsOf(prompt))
+      return;
+    speculative::ViewTokenizer tokenizer;
+    tokenizer.append = [tok = tok_](std::uint32_t id, std::string& text) {
+      if (id >= tok->VocabSize() || tok->IsSpecial(id))
+        return false;
+      text += tok->TokenBytes(id);
+      return true;
+    };
+    tokenizer.encode = [tok = tok_](std::string_view text,
+                                    std::vector<std::uint32_t>& ids) {
+      tok->EncodeOrdinary(text, &ids);
+    };
+    std::shared_ptr<const speculative::PromptViews> views;
+    try {
+      views = std::make_shared<speculative::PromptViews>(prompt,
+                                                         std::move(tokenizer));
+    } catch (const std::exception&) {
+    }
+    slot.SetPromptViews(std::move(views));
   }
 
   /// One engine pass from the session's position. Logits only for the
@@ -1059,13 +1150,14 @@ private:
       const InPassConsumer& consume) const {
     auto& st = Require(state);
     auto& session = st.session();
+    StartPromptViews(st, prompt);
     if (offset != session.position())
       throw std::logic_error(
           "NemoChonk prefill offset does not match the session position");
     if (offset >= prompt.size())
       throw std::logic_error("NemoChonk prefill has no input");
     const std::size_t n =
-        PassTokens(engine(), prompt, offset, max_input_tokens);
+        PassTokens(engine(), prompt, offset, max_input_tokens, boundaries);
     if (offset + n > max_context_)
       throw std::runtime_error("NemoChonk prompt exceeds the context");
     const auto& e0 = engine();
@@ -1126,6 +1218,11 @@ private:
       st.Invalidate();
       throw;
     }
+    // Both paths synchronize the prefill pass before returning, and any
+    // in-pass checkpoint consumers have returned. Decode uses its own
+    // scratch, so give the wide mapping back before generation starts.
+    if (last)
+      access_->engine->ReleasePrefillScratch();
     st.slot().has_logits = last;
     return {.consumed_tokens = n, .decode_ready = last};
   }
@@ -1141,10 +1238,16 @@ private:
     if (const auto g = NemoChonkGuided(sampler, tok_->VocabSize());
         g && logits == st.session().logits()) {
       st.decode_screen = g->screen;
-      return Selection(st,
-                       static_cast<g::TextRunnerToken>(GuidedSelect(
-                           e, st.session(), *picker_, *g, sampler)),
-                       {});
+      const auto token = static_cast<g::TextRunnerToken>(
+          GuidedSelect(e, st.session(), *picker_, *g, sampler));
+      if (!sampler.config().logprobs)
+        return Selection(st, token, {});
+      if (st.session().logits_screened())
+        e.FullLogits(st.session());
+      return Selection(
+          st, token,
+          sampling::CollectLogprobs(HostLogits(st, st.session().logits()),
+                                    token, sampler.config().logprobs));
     }
     st.decode_screen = NemoChonkDecodeScreen(sampler);
     // Coupled sampling: the row's coupled pick for this position, on the
@@ -1158,8 +1261,15 @@ private:
       float value = 0.0F;
       picker_->Pick(e.stream(), logits, 1, &pos, *c, &id, &value);
       if (id >= 0 && static_cast<std::size_t>(id) < tok_->VocabSize() &&
-          std::isfinite(value))
-        return Selection(st, static_cast<g::TextRunnerToken>(id), {});
+          std::isfinite(value)) {
+        const auto token = static_cast<g::TextRunnerToken>(id);
+        if (!sampler.config().logprobs)
+          return Selection(st, token, {});
+        return Selection(
+            st, token,
+            sampling::CollectLogprobs(HostLogits(st, logits), token,
+                                      sampler.config().logprobs));
+      }
     }
     // Greedy without logprobs: the device argmax, when the sampler (grammar,
     // penalties, a forced budget end) accepts it.
@@ -1186,6 +1296,19 @@ private:
       const auto need = NemoChonkSampledScreen(sampler);
       if (!need || st.session().logits_margin() > *need)
         e.FullLogits(st.session());
+    }
+    if (const auto f = MakeFilteredRows(sampler.config());
+        f && !sampler.config().logprobs) {
+      const hipk::NearRule rule{.window = f->window, .inv_t = f->inv_t};
+      const auto listed = MakeListedRow(*picker_->Near(
+          e.stream(), logits, static_cast<std::uint32_t>(tok_->VocabSize()),
+          {&rule, 1}));
+      if (const auto target =
+              FilteredDistribution(sampler.config(), *f, listed))
+        return Selection(st,
+                         static_cast<g::TextRunnerToken>(
+                             target->Sample(sampler.mutable_rng_state())),
+                         {});
     }
     const auto host = HostLogits(st, logits);
     const auto token = static_cast<g::TextRunnerToken>(sampler.Sample(host));
@@ -1216,13 +1339,9 @@ private:
   /// A device logits row to the host (the engine lock held).
   [[nodiscard]] std::span<const float> HostLogits(NemoChonkState& st,
                                                   const float* logits) const {
-    st.host_logits.resize(Config::kVocab);
-    auto& e = *access_->engine;
-    HipCheck(hipMemcpyAsync(st.host_logits.data(), logits,
-                            st.host_logits.size() * sizeof(float),
-                            hipMemcpyDeviceToHost, e.stream()),
-             "logits copy");
-    HipCheck(hipStreamSynchronize(e.stream()), "logits copy");
+    const auto row =
+        picker_->HostRow(access_->engine->stream(), logits, Config::kVocab);
+    st.host_logits.assign(row.begin(), row.end());
     // Ids past the tokenizer's vocabulary (padding rows) are never sampled.
     return std::span<const float>(st.host_logits)
         .first(std::min<std::size_t>(st.host_logits.size(), tok_->VocabSize()));
@@ -1268,30 +1387,70 @@ private:
     });
   }
 
-  /// The image's encoder rows: from the image cache, or encoded once (one
-  /// image at a time) into rows of their own.
-  void EnsureRows(ImageEntry& e) const {
-    const std::lock_guard entry_lock(e.mutex);
-    if (e.rows != nullptr)
-      return;
-    const v::ImageGrid& grid = e.image->grid;
-    if ((e.rows = image_cache_.FindRows(e.image->digest)) != nullptr) {
-      if (e.rows->count != grid.embeddings())
+  /// Gives each image its encoder rows: from the image cache, or encoded
+  /// here, several small images together. Between submissions, the host's
+  /// decode round runs for other requests, and a cancelled request stops.
+  void EnsureRows(NemoChonkState& st,
+                  std::span<ImageEntry* const> entries) const {
+    const auto find = [&](ImageEntry& e) {
+      const std::lock_guard lock(e.mutex);
+      if (e.rows == nullptr)
+        e.rows = image_cache_.FindRows(e.image->digest);
+      if (e.rows != nullptr && e.rows->count != e.image->grid.embeddings())
         throw std::logic_error("nemochonk: cached image rows do not match");
+      return e.rows != nullptr;
+    };
+    std::vector<ImageEntry*> missing;
+    for (auto* e : entries)
+      if (!find(*e))
+        missing.push_back(e);
+    if (missing.empty())
       return;
-    }
     const std::lock_guard lock(vision_mutex_);
-    const auto& img = e.image->image;
-    const std::vector<float> pixels =
-        v::Preprocess(img.rgb, img.width, img.height, grid);
-    auto rows = std::make_shared<v::ImageRows>();
-    rows->count = grid.embeddings();
-    HipCheck(gufo::hip::AllocateDevice(reinterpret_cast<void**>(&rows->device),
-                                       rows->bytes()),
-             "image rows");
-    vision_->Encode(pixels, grid, rows->device, vision_stream_);
-    image_cache_.PutRows(e.image->digest, rows);
-    e.rows = std::move(rows);
+    v::VisionEncoder::Hooks hooks;
+    hooks.check = [&] {
+      if (st.cancelled && st.cancelled())
+        throw PrefillCancelled();
+    };
+    if (st.prefill_yield_groups() >= 2)
+      hooks.yield = [&] { st.YieldPrefill(); };
+    for (std::size_t next = 0; next < missing.size();) {
+      std::vector<v::VisionEncoder::Input> inputs;
+      std::vector<ImageEntry*> encoded;
+      std::vector<std::shared_ptr<v::ImageRows>> rows;
+      std::size_t patches = 0;
+      for (; next < missing.size(); ++next) {
+        auto& e = *missing[next];
+        // Another request, or this one, may have encoded the same image.
+        if (find(e))
+          continue;
+        const auto& [digest, img, grid] = *e.image;
+        if (std::ranges::any_of(encoded, [&](const auto* other) {
+              return other->image->digest == digest;
+            }))
+          break;
+        patches += grid.patches();
+        if (!inputs.empty() && patches > v::VisionEncoder::kBatchPatches)
+          break;
+        auto out = std::make_shared<v::ImageRows>();
+        out->count = grid.embeddings();
+        HipCheck(gufo::hip::AllocateDevice(
+                     reinterpret_cast<void**>(&out->device), out->bytes()),
+                 "image rows");
+        inputs.push_back({grid, out->device, [&](std::span<float> pixels) {
+                            v::Preprocess(img.rgb, img.width, img.height, grid,
+                                          pixels);
+                          }});
+        rows.push_back(std::move(out));
+        encoded.push_back(&e);
+      }
+      vision_->Encode(inputs, vision_stream_, hooks);
+      for (std::size_t i = 0; i < encoded.size(); ++i) {
+        image_cache_.PutRows(encoded[i]->image->digest, rows[i]);
+        const std::lock_guard entry_lock(encoded[i]->mutex);
+        encoded[i]->rows = std::move(rows[i]);
+      }
+    }
   }
 
   /// The input rows of the images a pass of `n` tokens from `offset`
@@ -1302,10 +1461,12 @@ private:
     std::vector<Session::InputRows> out;
     if (!st.prompt)
       return out;
-    for (const auto& e : st.prompt->images) {
-      if (e->first >= offset + n || e->first + e->tokens() <= offset)
-        continue;
-      EnsureRows(*e);
+    std::vector<ImageEntry*> entries;
+    for (const auto& e : st.prompt->images)
+      if (e->first < offset + n && e->first + e->tokens() > offset)
+        entries.push_back(e.get());
+    EnsureRows(st, entries);
+    for (const auto* e : entries) {
       const auto cols = static_cast<std::size_t>(e->image->grid.cols);
       for (int r = 0; r < e->image->grid.rows; ++r) {
         const auto row = static_cast<std::size_t>(r);
@@ -1317,7 +1478,7 @@ private:
   }
 
   std::shared_ptr<EngineAccess> access_;
-  std::unique_ptr<nt::Tokenizer> tok_;
+  std::shared_ptr<const nt::Tokenizer> tok_;
   std::uint32_t max_context_;
   cache::Identity identity_;
   bool durable_;
@@ -1399,7 +1560,9 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
      << '\n'
      // Streamed blocks run unfolded experts: their states differ.
      << (engine.expert_store() ? "routed_experts=streamed\n" : "")
-     << "speculative=" << speculative << "\nadapters=none\n";
+     << "speculative=" << speculative << "\nadapters="
+     << (engine.lora_identity().empty() ? "none" : engine.lora_identity())
+     << '\n';
   const auto text = id.str();
   return {text.begin(), text.end()};
 }
@@ -1463,6 +1626,13 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
           *error = "nemochonk: --expert-cache-bytes must be positive";
         return nullptr;
       }
+      if (streaming.stream == false) {
+        if (error)
+          *error =
+              "nemochonk: --expert-cache-bytes sizes the streamed expert "
+              "cache, which --stream-experts=false turns off: drop one";
+        return nullptr;
+      }
       streaming.cache_bytes = static_cast<std::uint64_t>(*bytes);
     }
     if (!options.vision_model_path.empty()) {
@@ -1472,25 +1642,57 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
       if (!size_error)
         streaming.other_resident_bytes = bytes;
     }
+    // Serving refuses a RAM prompt cache without room above the host reserve.
+    if (options.ram_cache.enabled)
+      streaming.host_free_bytes =
+          ext::kHostSnapshotHeadroomBytes + kMinPromptCacheBytes;
+    const auto* lora_opt =
+        ext::FindOption<std::string>(options.provider_options, "--lora");
+    const std::string lora_spec = lora_opt != nullptr ? *lora_opt : "";
+    // The vision projector (--mmproj): validated here, uploaded after
+    // the trunk so its weights are resident from the start.
+    std::unique_ptr<v::VisionEncoder> vision;
+    if (!options.vision_model_path.empty()) {
+      vision = v::VisionEncoder::Open(options.vision_model_path, &why);
+      if (!vision) {
+        if (error)
+          *error = "nemochonk: mmproj: " + why;
+        return nullptr;
+      }
+    }
     auto access = std::make_shared<EngineAccess>();
-    access->engine = Engine::Load(options.model_path, max_context, &why,
-                                  mtp_path, options.reader, streaming);
+    access->engine =
+        Engine::Load(options.model_path, max_context, &why, mtp_path,
+                     options.reader, streaming, {}, lora_spec);
     if (!access->engine) {
       if (error)
         *error = "nemochonk: " + why;
       return nullptr;
     }
+    if (!lora_spec.empty()) {
+      server::Logger::Info(
+          "nemochonk",
+          "loaded direction adapter: " + lora_spec + " (" +
+              std::to_string(access->engine->lora_site_count()) +
+              " sites, scale=" + std::to_string(access->engine->lora_scale()) +
+              ", stream_scale=" +
+              std::to_string(access->engine->lora_stream_scale()) + ")");
+    }
+    server::Logger::Info(
+        "nemochonk",
+        access->engine->side_concurrent()
+            ? "event=side_stream concurrent=true"
+            : "event=side_stream concurrent=false: no separate hardware queue "
+              "found at load, decoding runs without weight prefetch");
     if (access->engine->expert_store()) {
-      const ExpertStreamingDecision& d = access->engine->streaming_decision();
+      const auto& d = access->engine->streaming_decision();
       const std::string resident =
           std::to_string(access->engine->weight_bytes() >> 20) +
           " MiB resident weights";
       server::Logger::Info(
           "nemochonk",
-          d.automatic
-              ? "the model needs " + std::to_string(d.needed_bytes >> 20) +
-                    " MiB and " + std::to_string(d.available_bytes >> 20) +
-                    " MiB is available: streaming routed experts, " + resident
+          d.needed_bytes != 0
+              ? expert_stream::DescribeResidency(d) + " (" + resident + ")"
               : "streaming routed experts: " + resident);
     }
     const core::GgufReader& reader = access->engine->reader();
@@ -1512,18 +1714,8 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
         *error = why;
       return nullptr;
     }
-    // The vision projector (--mmproj): validated, then uploaded with the
-    // trunk so its weights are resident from the start.
-    std::unique_ptr<v::VisionEncoder> vision;
-    if (!options.vision_model_path.empty()) {
-      vision = v::VisionEncoder::Open(options.vision_model_path, &why);
-      if (!vision) {
-        if (error)
-          *error = "nemochonk: mmproj: " + why;
-        return nullptr;
-      }
+    if (vision)
       vision->Upload();
-    }
     // The engine clamps the context to the GGUF's trained length: the
     // runner advertises that, so requests stop at the length limit.
     const auto context =

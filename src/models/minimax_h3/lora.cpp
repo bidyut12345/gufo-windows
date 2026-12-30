@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -30,6 +32,144 @@ constexpr std::string_view kGlobalModules[] = {
     "audio_patch_proj", "video_patch_proj", "final_layer.audio_out",
     "final_layer.video_out", "final_layer.adaln_proj.linear"};
 
+bool EqualsAsciiIgnoreCase(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(left[i])) !=
+        std::tolower(static_cast<unsigned char>(right[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+float ParseMetadataFloat(const std::filesystem::path& path,
+                         std::string_view key, const std::string& text) {
+  try {
+    std::size_t parsed = 0;
+    const float value = std::stof(text, &parsed);
+    if (parsed != text.size() || !std::isfinite(value)) {
+      throw std::invalid_argument("non-finite");
+    }
+    return value;
+  } catch (const std::exception&) {
+    throw std::runtime_error(path.string() + ": invalid HyperFlow metadata " +
+                             std::string(key) + "='" + text + "'");
+  }
+}
+
+int ParseMetadataPositiveInt(const std::filesystem::path& path,
+                             std::string_view key, const std::string& text) {
+  try {
+    std::size_t parsed = 0;
+    const long long value = std::stoll(text, &parsed);
+    if (parsed != text.size() || value <= 0 ||
+        value > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument("out of range");
+    }
+    return static_cast<int>(value);
+  } catch (const std::exception&) {
+    throw std::runtime_error(path.string() + ": invalid HyperFlow metadata " +
+                             std::string(key) + "='" + text + "'");
+  }
+}
+
+std::optional<HyperFlowConfig> ParseHyperFlowMetadata(
+    const std::filesystem::path& path, const json::Value& header) {
+  const auto* metadata = header.find("__metadata__");
+  if (metadata == nullptr || !metadata->is_object()) {
+    return std::nullopt;
+  }
+  const auto* flag = metadata->find("hyperflow");
+  if (flag == nullptr || !flag->is_string() ||
+      !EqualsAsciiIgnoreCase(flag->str(), "true")) {
+    return std::nullopt;
+  }
+  const auto require_string = [&](std::string_view name) -> std::string {
+    const auto* entry = metadata->find(std::string(name));
+    if (entry == nullptr || !entry->is_string() || entry->str().empty()) {
+      throw std::runtime_error(path.string() +
+                               ": missing required HyperFlow metadata '" +
+                               std::string(name) + "'");
+    }
+    return entry->str();
+  };
+
+  HyperFlowConfig config;
+  config.version = require_string("hyperflow_version");
+  (void)require_string("base_model");
+  config.gate = ParseMetadataFloat(path, "hyperflow_gate",
+                                   require_string("hyperflow_gate"));
+  config.lora_alpha =
+      ParseMetadataFloat(path, "lora_alpha", require_string("lora_alpha"));
+  if (config.lora_alpha <= 0.0F) {
+    throw std::runtime_error(path.string() +
+                             ": HyperFlow lora_alpha must be positive");
+  }
+  if (const auto* rank = metadata->find("lora_rank");
+      rank != nullptr && rank->is_string() && !rank->str().empty()) {
+    config.lora_rank =
+        ParseMetadataPositiveInt(path, "lora_rank", rank->str());
+  }
+  if (const auto* vshift = metadata->find("hyperflow_video_shift");
+      vshift != nullptr && vshift->is_string() && !vshift->str().empty()) {
+    config.video_shift =
+        ParseMetadataFloat(path, "hyperflow_video_shift", vshift->str());
+  }
+  if (const auto* ashift = metadata->find("hyperflow_audio_shift");
+      ashift != nullptr && ashift->is_string() && !ashift->str().empty()) {
+    config.audio_shift =
+        ParseMetadataFloat(path, "hyperflow_audio_shift", ashift->str());
+  }
+  if (config.video_shift <= 0.0F || config.audio_shift <= 0.0F) {
+    throw std::runtime_error(path.string() +
+                             ": HyperFlow shifts must be positive");
+  }
+  if (const auto* sigmas_val = metadata->find("hyperflow_sigmas");
+      sigmas_val != nullptr && sigmas_val->is_string() &&
+      !sigmas_val->str().empty()) {
+    json::Value parsed;
+    try {
+      parsed = json::parse(sigmas_val->str());
+    } catch (const std::exception&) {
+      throw std::runtime_error(path.string() +
+                               ": invalid HyperFlow hyperflow_sigmas JSON");
+    }
+    if (!parsed.is_array() || parsed.items().size() < 2U) {
+      throw std::runtime_error(
+          path.string() +
+          ": HyperFlow hyperflow_sigmas must be a list of at least 2 numbers");
+    }
+    config.sigmas.reserve(parsed.items().size());
+    for (const auto& item : parsed.items()) {
+      if (!item.is_number() || !std::isfinite(item.as_double())) {
+        throw std::runtime_error(
+            path.string() +
+            ": HyperFlow hyperflow_sigmas contains a non-finite entry");
+      }
+      config.sigmas.push_back(static_cast<float>(item.as_double()));
+    }
+  } else {
+    config.sigmas = DefaultHyperFlowSigmas();
+  }
+  if (config.sigmas.size() < 2U || config.sigmas.front() > 1.0F ||
+      config.sigmas.back() != 0.0F) {
+    throw std::runtime_error(
+        path.string() +
+        ": HyperFlow sigma grid must start <= 1.0 and end at 0.0");
+  }
+  for (std::size_t i = 1; i < config.sigmas.size(); ++i) {
+    if (!(config.sigmas[i] < config.sigmas[i - 1U])) {
+      throw std::runtime_error(
+          path.string() +
+          ": HyperFlow sigma grid must be strictly decreasing");
+    }
+  }
+  return config;
+}
+
 lora::Schema Schema(const LoraAdapter::BaseShape& base) {
   lora::Schema schema;
   schema.base = base;
@@ -45,6 +185,40 @@ lora::Schema Schema(const LoraAdapter::BaseShape& base) {
       schema.modules.emplace(alias, whole(alias));
     }
   };
+  const auto register_diffusers_block = [&](const std::string& diffusers_prefix,
+                                            const std::string& native_prefix) {
+    const std::string qkv_target = native_prefix + "attn.qkv_proj.weight";
+    const auto qkv_shape = base(qkv_target);
+    if (qkv_shape.size() == 2U && qkv_shape[0] > 0 && qkv_shape[0] % 3 == 0) {
+      const int slice_rows = qkv_shape[0] / 3;
+      schema.modules.emplace(
+          diffusers_prefix + "attn.to_q",
+          std::vector<lora::Slice>{{qkv_target, 0, slice_rows}});
+      schema.modules.emplace(
+          diffusers_prefix + "attn.to_k",
+          std::vector<lora::Slice>{{qkv_target, slice_rows, slice_rows}});
+      schema.modules.emplace(
+          diffusers_prefix + "attn.to_v",
+          std::vector<lora::Slice>{{qkv_target, 2 * slice_rows, slice_rows}});
+    }
+    register_alias(diffusers_prefix + "attn.to_out.0",
+                   native_prefix + "attn.out_proj");
+    const std::string fc1_target = native_prefix + "mlp.fc1.weight";
+    const auto fc1_shape = base(fc1_target);
+    if (fc1_shape.size() == 2U && fc1_shape[0] > 0 && fc1_shape[0] % 2 == 0) {
+      // Diffusers MiniMaxH3 FeedForward(activation_fn="swiglu") packs
+      // ff.net.0.proj as [value; gate], whereas Gufo's mlp.fc1 uses
+      // [gate; value]. Swap the two halves when mapping onto mlp.fc1.weight.
+      const int half_rows = fc1_shape[0] / 2;
+      schema.modules.emplace(
+          diffusers_prefix + "ff.net.0.proj",
+          std::vector<lora::Slice>{
+              {fc1_target, half_rows, half_rows},
+              {fc1_target, 0, half_rows},
+          });
+    }
+    register_alias(diffusers_prefix + "ff.net.2", native_prefix + "mlp.fc2");
+  };
   for (int b = 0; !base("blocks." + std::to_string(b) + ".attn.qkv_proj.weight")
                        .empty();
        ++b) {
@@ -54,6 +228,8 @@ lora::Schema Schema(const LoraAdapter::BaseShape& base) {
                              whole(block + std::string(module)));
     }
     register_alias(block + "adaln_proj", block + "adaln_proj.linear");
+    register_diffusers_block(
+        "transformer_blocks." + std::to_string(b) + ".", block);
   }
   for (int b = 0; !base("token_refiner.blocks." + std::to_string(b) +
                         ".attn.qkv_proj.weight")
@@ -64,6 +240,8 @@ lora::Schema Schema(const LoraAdapter::BaseShape& base) {
       schema.modules.emplace(block + std::string(module),
                              whole(block + std::string(module)));
     }
+    register_diffusers_block(
+        "token_refiner.refiner_blocks." + std::to_string(b) + ".", block);
   }
   for (auto module : kGlobalModules) {
     if (!base(std::string(module) + ".weight").empty()) {
@@ -71,6 +249,18 @@ lora::Schema Schema(const LoraAdapter::BaseShape& base) {
     }
   }
   register_alias("final_layer.adaln_proj", "final_layer.adaln_proj.linear");
+  register_alias("time_embedder.proj_in", "time_embedder.proj_in");
+  register_alias("time_embedder.linear_1", "time_embedder.proj_in");
+  register_alias("time_embedder.proj_out", "time_embedder.proj_out");
+  register_alias("time_embedder.linear_2", "time_embedder.proj_out");
+  register_alias("endpoint_time_embedder.proj_in",
+                 "endpoint_time_embedder.proj_in");
+  register_alias("endpoint_time_embedder.linear_1",
+                 "endpoint_time_embedder.proj_in");
+  register_alias("endpoint_time_embedder.proj_out",
+                 "endpoint_time_embedder.proj_out");
+  register_alias("endpoint_time_embedder.linear_2",
+                 "endpoint_time_embedder.proj_out");
   schema.unknown = [](std::string_view) -> std::string {
     return "not a MiniMax H3 DiT module";
   };
@@ -243,6 +433,11 @@ std::vector<LokrPatch> ParseLokrFile(const std::filesystem::path& path,
 
 }  // namespace
 
+std::vector<float> DefaultHyperFlowSigmas() {
+  return {1.0F, 0.931506F, 0.839236F, 0.703462F, 0.5F,
+          0.296538F, 0.160764F, 0.068494F, 0.0F};
+}
+
 LoraAdapter::LoraAdapter(const std::filesystem::path& path,
                          const BaseShape& base)
     : lora::Adapter(path, Schema(base)) {}
@@ -268,6 +463,8 @@ LoadedAdapter LoadMinimaxAdapter(const std::filesystem::path& path,
   }
   const json::Value header = json::parse(std::string_view(
       reinterpret_cast<const char*>(bytes + 8), header_len));
+  std::optional<HyperFlowConfig> hyperflow =
+      ParseHyperFlowMetadata(path, header);
   bool is_lokr = false;
   for (const auto& [key, val] : header.members()) {
     (void)val;
@@ -284,8 +481,47 @@ LoadedAdapter LoadMinimaxAdapter(const std::filesystem::path& path,
     return out;
   }
   mapped.Close();
+  const auto effective_base = [&](std::string_view name) -> std::vector<int> {
+    if (auto shape = base(name); !shape.empty()) {
+      return shape;
+    }
+    if (name == "time_embedder.proj_in.weight") {
+      return {5376, 256};
+    }
+    if (name == "time_embedder.proj_out.weight") {
+      return {2688, 5376};
+    }
+    if (hyperflow.has_value()) {
+      if (name == "endpoint_time_embedder.proj_in.weight") {
+        auto s = base("time_embedder.proj_in.weight");
+        return s.empty() ? std::vector<int>{5376, 256} : s;
+      }
+      if (name == "endpoint_time_embedder.proj_out.weight") {
+        auto s = base("time_embedder.proj_out.weight");
+        return s.empty() ? std::vector<int>{2688, 5376} : s;
+      }
+    }
+    return {};
+  };
   LoadedAdapter out;
-  out.lora = std::make_shared<LoraAdapter>(path, base);
+  out.lora = std::make_shared<LoraAdapter>(path, effective_base);
+  if (hyperflow.has_value()) {
+    const int min_r = out.lora->min_rank();
+    const int max_r = out.lora->max_rank();
+    if (min_r <= 0 || min_r != max_r) {
+      throw std::runtime_error(
+          path.string() +
+          ": HyperFlow LoRA targets must all share one positive rank");
+    }
+    if (hyperflow->lora_rank > 0 && hyperflow->lora_rank != min_r) {
+      throw std::runtime_error(path.string() + ": HyperFlow metadata lora_rank=" +
+                               std::to_string(hyperflow->lora_rank) +
+                               " disagrees with tensor rank " +
+                               std::to_string(min_r));
+    }
+    hyperflow->lora_rank = min_r;
+    out.hyperflow = std::move(hyperflow);
+  }
   return out;
 }
 

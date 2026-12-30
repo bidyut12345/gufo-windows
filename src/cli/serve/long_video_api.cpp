@@ -611,7 +611,17 @@ HttpResponse CreateLongVideo(const HttpRequest& request,
 
   int overlap_frames = 17;
   if (const json::Value* ov_val = body.find("overlap_frames")) {
-    const auto parsed = JsonInt(ov_val);
+    std::optional<int> parsed = JsonInt(ov_val);
+    if (!parsed.has_value() && ov_val->is_string()) {
+      const std::string& ov_str = ov_val->str();
+      if (ov_str == "0") {
+        parsed = 0;
+      } else if (ov_str == "17") {
+        parsed = 17;
+      } else if (ov_str == "34") {
+        parsed = 34;
+      }
+    }
     if (!parsed.has_value() ||
         (*parsed != 0 && *parsed != 17 && *parsed != 34)) {
       return Error(400, "Bad Request", "'overlap_frames' must be 0, 17, or 34",

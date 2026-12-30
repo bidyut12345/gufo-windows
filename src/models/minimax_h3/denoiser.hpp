@@ -45,6 +45,8 @@ struct DenoiserOptions {
   std::size_t max_rows_capacity{0};
   std::size_t max_condition_rows_capacity{0};
   std::size_t max_audio_condition_rows_capacity{0};
+  std::size_t max_video_elements_capacity{0};
+  std::size_t max_audio_elements_capacity{0};
   std::shared_ptr<const DitLoras> loras;
   std::filesystem::path s3_corrector_path;
 };
@@ -137,6 +139,15 @@ struct DrivenAudioConfig {
   bool pin_clean{false};
 };
 
+struct DrivenVideoConfig {
+  // Patchified [clamp_latent_frames * (H/2) * (W/2) * 96] F32 clean video
+  // prefix rows in PatchifyVideo order (time outermost).
+  std::span<const float> clean_rows;
+  // Number of leading video latent frames to clamp (1 .. video_latent_frames -
+  // 1).
+  int clamp_latent_frames{0};
+};
+
 using DenoiserStepCheckpoint = bool (*)(const DenoiserCheckpointState& state,
                                         void* opaque, std::string* error);
 
@@ -183,10 +194,17 @@ public:
       void* progress_opaque, DenoiserStepCheckpoint step_checkpoint,
       void* step_checkpoint_opaque, DenoiserTelemetry* telemetry,
       std::string* error = nullptr,
-      const DrivenAudioConfig* driven_audio = nullptr);
+      const DrivenAudioConfig* driven_audio = nullptr,
+      const DrivenVideoConfig* driven_video = nullptr);
 
   [[nodiscard]] bool UpdateConditioning(
       std::size_t text_rows, std::size_t condition_video_rows,
+      const DenoiserConditioning& conditioning,
+      const CancellationToken* cancellation, std::string* error = nullptr);
+
+  [[nodiscard]] bool UpdateGeometryAndConditioning(
+      const GenerationGeometry& geometry, std::size_t text_rows,
+      std::size_t condition_video_rows,
       const DenoiserConditioning& conditioning,
       const CancellationToken* cancellation, std::string* error = nullptr);
 

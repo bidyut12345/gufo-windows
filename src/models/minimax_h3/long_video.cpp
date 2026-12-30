@@ -12,6 +12,8 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -163,18 +165,55 @@ bool LoadDitLorasForLongRequest(const LongVideoRequest& request,
     }
     return shape;
   };
+  const auto dense_adaln_base_shape =
+      [&](std::string_view name) -> std::vector<int> {
+    std::vector<int> shape = base_shape(name);
+    if (name.ends_with("adaln_proj.linear.weight") && shape.size() == 2U &&
+        shape[1] != 2688) {
+      shape[1] = 2688;
+    }
+    return shape;
+  };
   for (const auto& req_lora : request.loras) {
     try {
-      auto loaded = LoadMinimaxAdapter(req_lora.path, base_shape);
-      if (loaded.lora) {
-        for (const auto& patch : loaded.lora->patches()) {
-          dit_loras->terms[patch.target].push_back({&patch, req_lora.scale});
+      std::optional<LoadedAdapter> loaded;
+      try {
+        loaded = LoadMinimaxAdapter(req_lora.path, base_shape);
+      } catch (const std::exception& exc) {
+        const std::string_view msg(exc.what());
+        if (inventory.has_adaln_curves() &&
+            msg.find("adaln_proj") != std::string_view::npos &&
+            msg.find("does not match base") != std::string_view::npos) {
+          loaded = LoadMinimaxAdapter(req_lora.path, dense_adaln_base_shape);
+        } else {
+          throw;
         }
-        dit_loras->adapters.push_back(std::move(loaded.lora));
       }
-      if (!loaded.lokr_patches.empty()) {
+      float effective_scale = req_lora.scale;
+      if (loaded->hyperflow.has_value()) {
+        if (dit_loras->hyperflow.has_value()) {
+          SetError(error,
+                   "failed to load MiniMax H3 LoRA '" + req_lora.name +
+                       "': at most one HyperFlow LoRA can be active per "
+                       "request");
+          return false;
+        }
+        if (loaded->hyperflow->lora_rank > 0 &&
+            loaded->hyperflow->lora_alpha > 0.0F) {
+          effective_scale *= loaded->hyperflow->lora_alpha /
+                             static_cast<float>(loaded->hyperflow->lora_rank);
+        }
+        dit_loras->hyperflow = loaded->hyperflow;
+      }
+      if (loaded->lora) {
+        for (const auto& patch : loaded->lora->patches()) {
+          dit_loras->terms[patch.target].push_back({&patch, effective_scale});
+        }
+        dit_loras->adapters.push_back(std::move(loaded->lora));
+      }
+      if (!loaded->lokr_patches.empty()) {
         const std::size_t base_idx = dit_loras->lokr_patches.size();
-        for (auto& lp : loaded.lokr_patches) {
+        for (auto& lp : loaded->lokr_patches) {
           dit_loras->lokr_patches.push_back(std::move(lp));
         }
         for (std::size_t idx = base_idx; idx < dit_loras->lokr_patches.size();
@@ -509,29 +548,59 @@ std::optional<std::vector<PlannedLongVideoSegment>> PlanLongVideoSegments(
     }
     const bool chain_prev =
         (i > 0U) && !seg.cut_transition && seg.first_frame_path.empty();
+    const bool explicit_first = (i > 0U) && !seg.first_frame_path.empty();
     int ov = 0;
-    if (i > 0U && !external_audio_drive && request.audio_continuation &&
-        request.overlap_frames > 0) {
-      ov = request.overlap_frames;
-      // Ensure overlap never exceeds the previous segment's generated frames.
-      const int prev_gen = plan.back().generate_frames;
-      while (ov > 0 && ov >= prev_gen) {
-        ov -= 17;
-      }
-      if (ov < 0) {
-        ov = 0;
-      }
-    }
+    int v_ov = 0;
+    int trim_frames = 0;
     int gen_frames = seg.frames;
     int out_frames = seg.frames;
-    int trim_frames = ov;
-    if (ov > 0) {
-      if (seg.frames + ov <= kH3MaximumFrames) {
-        gen_frames = seg.frames + ov;
-        out_frames = seg.frames;
-      } else {
-        gen_frames = kH3MaximumFrames;
-        out_frames = gen_frames - ov;
+    int a_ov = 0;
+    if (i > 0U && !explicit_first) {
+      const int prev_gen = plan.back().generate_frames;
+      if (chain_prev) {
+        ov = request.overlap_frames;
+        // Phase-aligned video latent prefix (5M + 2 latents = 17M + 5 frames)
+        // must be strictly shorter than the previous segment.
+        while (ov > 0 && ov + 5 >= prev_gen) {
+          ov -= 17;
+        }
+        if (ov < 0) {
+          ov = 0;
+        }
+        if (ov > 0) {
+          v_ov = (ov / 17) * 5 + 2;
+          trim_frames = ov + 5;
+          gen_frames = (seg.frames + ov <= kH3MaximumFrames) ? (seg.frames + ov)
+                                                             : kH3MaximumFrames;
+          out_frames = gen_frames - trim_frames;
+          if (!external_audio_drive && request.audio_continuation) {
+            a_ov = AudioLatentsForFrames(trim_frames);
+          }
+        } else {
+          // overlap_frames == 0 fallback: anchor exact last frame of seg k-1
+          // and trim the duplicate frame 0 from seg k.
+          trim_frames = 1;
+          gen_frames = seg.frames;
+          out_frames = seg.frames - 1;
+        }
+      } else if (!external_audio_drive && request.audio_continuation &&
+                 request.overlap_frames > 0) {
+        // cut_transition == true: no video latent clamp, keep audio-only
+        // continuation overlap.
+        ov = request.overlap_frames;
+        while (ov > 0 && ov >= prev_gen) {
+          ov -= 17;
+        }
+        if (ov < 0) {
+          ov = 0;
+        }
+        if (ov > 0) {
+          trim_frames = ov;
+          gen_frames = (seg.frames + ov <= kH3MaximumFrames) ? (seg.frames + ov)
+                                                             : kH3MaximumFrames;
+          out_frames = gen_frames - trim_frames;
+          a_ov = AudioLatentsForFrames(ov);
+        }
       }
     }
     if (out_frames < 5) {
@@ -551,10 +620,11 @@ std::optional<std::vector<PlannedLongVideoSegment>> PlanLongVideoSegments(
     entry.output_frames = out_frames;
     entry.generate_frames = gen_frames;
     entry.overlap_frames = ov;
+    entry.video_overlap_latents = v_ov;
     entry.trim_leading_frames = trim_frames;
     entry.output_start_frame = output_cursor;
     entry.audio_gen_latents = AudioLatentsForFrames(gen_frames);
-    entry.audio_overlap_latents = ov > 0 ? AudioLatentsForFrames(ov) : 0;
+    entry.audio_overlap_latents = a_ov;
     entry.audio_start_latent =
         gen_start_frame > 0 ? AudioLatentsForFrames(gen_start_frame) : 0;
     entry.chain_from_previous = chain_prev;
@@ -562,6 +632,42 @@ std::optional<std::vector<PlannedLongVideoSegment>> PlanLongVideoSegments(
     output_cursor += out_frames;
   }
   return plan;
+}
+
+std::uint64_t ResolveLongVideoSegmentSeed(const LongVideoRequest& request,
+                                          std::size_t segment_index) noexcept {
+  if (segment_index >= request.segments.size()) {
+    return request.seed + static_cast<std::uint64_t>(segment_index);
+  }
+  const LongVideoSegmentSpec& seg = request.segments[segment_index];
+  if (!seg.seed.has_value()) {
+    return request.seed + static_cast<std::uint64_t>(segment_index);
+  }
+  if (request.segments.size() > 1U) {
+    // Guard against clients repeating the same explicit seed on every segment
+    // (e.g. copying the shared base seed 42 into each segment). Identical
+    // seeds across same-length chained segments produce identical initial
+    // noise streams and can lock segments 3+ into a repeating starting frame.
+    const std::uint64_t repeated = *seg.seed;
+    bool all_same_or_base = true;
+    std::size_t explicit_count = 0;
+    for (const LongVideoSegmentSpec& other : request.segments) {
+      if (other.seed.has_value()) {
+        ++explicit_count;
+        if (*other.seed != repeated) {
+          all_same_or_base = false;
+          break;
+        }
+      } else if (repeated != request.seed) {
+        all_same_or_base = false;
+        break;
+      }
+    }
+    if (all_same_or_base && explicit_count > 1U) {
+      return repeated + static_cast<std::uint64_t>(segment_index);
+    }
+  }
+  return *seg.seed;
 }
 
 bool GenerateLongVideo(const LongVideoRequest& request,
@@ -753,6 +859,11 @@ bool GenerateLongVideo(const LongVideoRequest& request,
   std::shared_ptr<DitLoras> dit_loras;
   if (!LoadDitLorasForLongRequest(request, *inventory, &dit_loras, error)) {
     return false;
+  }
+  if (dit_loras != nullptr && dit_loras->hyperflow.has_value()) {
+    base_params.evaluations = dit_loras->hyperflow->evaluations();
+    base_params.reuse_interval = 1;
+    base_params.disable_teacache = true;
   }
 
   // Helper caches for decoded static images and audio references across
@@ -1124,15 +1235,17 @@ bool GenerateLongVideo(const LongVideoRequest& request,
     }
   }
 
-  // Compute maximum row capacities per `generate_frames` bucket so the 50-block
-  // DiT session can be reused across segments with the same geometry via
-  // `UpdateConditioning`.
+  // Compute global maximum row and latent capacities across all segments so
+  // one resident 50-block DiT session is reused across segments even when
+  // `generate_frames` differs (e.g. 124 -> 141).
   struct CapacityBucket {
     std::size_t max_rows{0};
     std::size_t max_cond_video_rows{0};
     std::size_t max_cond_audio_rows{0};
+    std::size_t max_video_elements{0};
+    std::size_t max_audio_elements{0};
   };
-  std::map<int, CapacityBucket> capacity_by_gen_frames;
+  CapacityBucket global_cap;
   for (std::size_t k = 0; k < num_segments; ++k) {
     const auto geom = ResolveGenerationGeometry(base_params.internal_width,
                                                 base_params.internal_height,
@@ -1149,9 +1262,12 @@ bool GenerateLongVideo(const LongVideoRequest& request,
           static_cast<std::size_t>(ref.height / kH3VaeSpatialRatio / 2) *
           static_cast<std::size_t>(ref.width / kH3VaeSpatialRatio / 2);
     }
-    if (seg_assets[k].static_first_frame.has_value() ||
-        plan[k].chain_from_previous) {
+    if (seg_assets[k].static_first_frame.has_value()) {
       cond_v_rows += frame_rows;
+    } else if (plan[k].chain_from_previous) {
+      cond_v_rows +=
+          static_cast<std::size_t>(std::max(1, plan[k].video_overlap_latents)) *
+          frame_rows;
     }
     if (seg_assets[k].static_last_frame.has_value()) {
       cond_v_rows += frame_rows;
@@ -1170,13 +1286,25 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         frame_rows *
             static_cast<std::size_t>(geom->temporal.video_latent_frames) +
         static_cast<std::size_t>(geom->temporal.audio_latent_frames) * 2U;
-    CapacityBucket& bucket = capacity_by_gen_frames[plan[k].generate_frames];
-    bucket.max_cond_video_rows =
-        std::max(bucket.max_cond_video_rows, cond_v_rows);
-    bucket.max_cond_audio_rows =
-        std::max(bucket.max_cond_audio_rows, cond_a_rows);
-    bucket.max_rows = std::max(
-        bucket.max_rows, max_text + cond_v_rows + cond_a_rows + target_rows);
+    const std::size_t v_elems =
+        kH3VideoLatentChannels *
+        static_cast<std::size_t>(geom->temporal.video_latent_frames) *
+        static_cast<std::size_t>(geom->latent_height) *
+        static_cast<std::size_t>(geom->latent_width);
+    const std::size_t a_elems =
+        kH3AudioLatentChannels * kH3AudioTracks *
+        static_cast<std::size_t>(geom->temporal.audio_latent_frames);
+    global_cap.max_cond_video_rows =
+        std::max(global_cap.max_cond_video_rows, cond_v_rows);
+    global_cap.max_cond_audio_rows =
+        std::max(global_cap.max_cond_audio_rows, cond_a_rows);
+    global_cap.max_rows =
+        std::max(global_cap.max_rows,
+                 max_text + cond_v_rows + cond_a_rows + target_rows);
+    global_cap.max_video_elements =
+        std::max(global_cap.max_video_elements, v_elems);
+    global_cap.max_audio_elements =
+        std::max(global_cap.max_audio_elements, a_elems);
   }
 
   // Staging directory for per-segment MP4s and resume handoff artifacts.
@@ -1197,7 +1325,7 @@ bool GenerateLongVideo(const LongVideoRequest& request,
 
   // Stage 3: Segment generation loop (streaming video to disk per segment).
   std::unique_ptr<DenoiserSession> denoiser_session;
-  int active_denoiser_gen_frames = -1;
+  std::unique_ptr<VideoVaeDecoder> video_decoder;
 
   std::vector<std::filesystem::path> segment_mp4_paths;
   segment_mp4_paths.reserve(num_segments);
@@ -1207,6 +1335,8 @@ bool GenerateLongVideo(const LongVideoRequest& request,
   std::optional<PreparedKeyframe> prev_handoff_keyframe;
   std::vector<float> prev_audio_tail_rows;
   int prev_audio_tail_latents = 0;
+  std::vector<float> prev_video_tail_rows;
+  int prev_video_tail_latents = 0;
 
   for (std::size_t k = 0; k < num_segments; ++k) {
     if (IsCancelled(cancellation)) {
@@ -1214,7 +1344,6 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       return false;
     }
     const PlannedLongVideoSegment& seg_plan = plan[k];
-    const LongVideoSegmentSpec& seg = request.segments[k];
     const ResolvedSegmentAssets& assets = seg_assets[k];
     const std::string seg_prefix = "seg " + std::to_string(k + 1U) + "/" +
                                    std::to_string(num_segments) + " ";
@@ -1230,14 +1359,24 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         work_dir / (seg_tag + "_audio.f32");
     const std::filesystem::path seg_tail_path =
         work_dir / (seg_tag + "_tail.f32");
+    const std::filesystem::path seg_vtail_path =
+        work_dir / (seg_tag + "_vtail.f32");
     const std::size_t handoff_rgb_bytes =
         static_cast<std::size_t>(base_params.internal_width) *
         base_params.internal_height * 3U;
+    const std::size_t frame_video_elems =
+        static_cast<std::size_t>(base_params.internal_height /
+                                 kH3VaeSpatialRatio / 2) *
+        static_cast<std::size_t>(base_params.internal_width /
+                                 kH3VaeSpatialRatio / 2) *
+        kH3VideoPatchWidth;
     const int expected_out_audio_samples = static_cast<int>(
         std::llround(static_cast<double>(seg_plan.output_frames) /
                      kH3FramesPerSecond * kH3AudioVaeSampleRate));
     const int next_overlap_latents =
         (k + 1U < num_segments) ? plan[k + 1U].audio_overlap_latents : 0;
+    const int next_video_overlap_latents =
+        (k + 1U < num_segments) ? plan[k + 1U].video_overlap_latents : 0;
 
     // Resume shortcut: skip segments already published cleanly to disk.
     if (request.resume_from_checkpoint &&
@@ -1245,14 +1384,29 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         std::filesystem::is_regular_file(seg_mp4, fs_err)) {
       bool resume_ok = true;
       if (k + 1U < num_segments && plan[k + 1U].chain_from_previous) {
-        PreparedKeyframe hf;
-        hf.width = base_params.internal_width;
-        hf.height = base_params.internal_height;
-        hf.rgb.resize(handoff_rgb_bytes);
-        if (!ReadBinaryBlob(seg_handoff_path, hf.rgb.data(), hf.rgb.size())) {
-          resume_ok = false;
+        if (next_video_overlap_latents > 0) {
+          prev_handoff_keyframe.reset();
+          prev_video_tail_rows.resize(
+              static_cast<std::size_t>(next_video_overlap_latents) *
+              frame_video_elems);
+          if (!ReadBinaryBlob(seg_vtail_path, prev_video_tail_rows.data(),
+                              prev_video_tail_rows.size() * sizeof(float))) {
+            resume_ok = false;
+          } else {
+            prev_video_tail_latents = next_video_overlap_latents;
+          }
         } else {
-          prev_handoff_keyframe = std::move(hf);
+          prev_video_tail_rows.clear();
+          prev_video_tail_latents = 0;
+          PreparedKeyframe hf;
+          hf.width = base_params.internal_width;
+          hf.height = base_params.internal_height;
+          hf.rgb.resize(handoff_rgb_bytes);
+          if (!ReadBinaryBlob(seg_handoff_path, hf.rgb.data(), hf.rgb.size())) {
+            resume_ok = false;
+          } else {
+            prev_handoff_keyframe = std::move(hf);
+          }
         }
       }
       if (resume_ok && !external_audio_drive) {
@@ -1302,11 +1456,41 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         static_cast<std::size_t>(geometry->latent_height) *
         static_cast<std::size_t>(geometry->latent_width);
 
-    // Prepare dynamic chained first_frame latent if chaining from previous seg.
+    // Prepare dynamic chained first_frame latent ONLY when overlap_frames == 0.
+    // When video_overlap_latents > 0, attach all v_ov clean overlap latents as
+    // a multi-frame ConditionBlock at target_temporal_origin alongside
+    // DrivenVideoConfig clamping so target[v_ov] sees clean adjacent seam
+    // latents and motion trajectory even at high-sigma steps (sigma ~ 1.0).
+    const bool seg_has_overlap_cond =
+        k > 0U && seg_plan.chain_from_previous &&
+        seg_plan.video_overlap_latents > 0 &&
+        prev_video_tail_latents == seg_plan.video_overlap_latents &&
+        prev_video_tail_rows.size() ==
+            static_cast<std::size_t>(seg_plan.video_overlap_latents) *
+                frame_video_elems;
+    std::optional<PreparedKeyframe> overlap_cond_kf;
+    if (seg_has_overlap_cond) {
+      PreparedKeyframe kf;
+      kf.width = base_params.internal_width;
+      kf.height = base_params.internal_height;
+      kf.latent.resize(
+          kH3VideoLatentChannels *
+          static_cast<std::size_t>(seg_plan.video_overlap_latents) *
+          static_cast<std::size_t>(geometry->latent_height) *
+          static_cast<std::size_t>(geometry->latent_width));
+      if (!UnpatchifyVideo(prev_video_tail_rows, kH3VideoLatentChannels,
+                           seg_plan.video_overlap_latents,
+                           geometry->latent_height, geometry->latent_width,
+                           kf.latent, error)) {
+        return false;
+      }
+      overlap_cond_kf = std::move(kf);
+    }
     std::optional<PreparedKeyframe> seg_first_kf;
     if (assets.static_first_frame.has_value()) {
       seg_first_kf = *assets.static_first_frame;
     } else if (seg_plan.chain_from_previous &&
+               seg_plan.video_overlap_latents == 0 &&
                prev_handoff_keyframe.has_value()) {
       seg_first_kf = *prev_handoff_keyframe;
       if (seg_first_kf->latent.empty()) {
@@ -1320,29 +1504,38 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       }
     }
 
-    const std::uint64_t seg_seed =
-        seg.seed.value_or(request.seed + static_cast<std::uint64_t>(k));
+    const std::uint64_t seg_seed = ResolveLongVideoSegmentSeed(request, k);
 
-    // Build condition noise sizes in packed order: ref_images, first_kf,
-    // last_kf.
-    std::vector<const PreparedKeyframe*> all_visual_conds;
+    // Build condition noise sizes in packed order: ref_images, first_kf or
+    // multi-frame overlap_cond_kf, last_kf.
+    struct VisualCondEntry {
+      const PreparedKeyframe* keyframe{nullptr};
+      int latent_frames{1};
+    };
+    std::vector<VisualCondEntry> all_visual_conds;
     for (const PreparedKeyframe& ref : assets.ref_images) {
-      all_visual_conds.push_back(&ref);
+      all_visual_conds.push_back({&ref, 1});
     }
     if (seg_first_kf.has_value()) {
-      all_visual_conds.push_back(&*seg_first_kf);
+      all_visual_conds.push_back({&*seg_first_kf, 1});
+    }
+    if (overlap_cond_kf.has_value()) {
+      all_visual_conds.push_back(
+          {&*overlap_cond_kf, seg_plan.video_overlap_latents});
     }
     if (assets.static_last_frame.has_value()) {
-      all_visual_conds.push_back(&*assets.static_last_frame);
+      all_visual_conds.push_back({&*assets.static_last_frame, 1});
     }
     std::vector<std::size_t> cond_latent_sizes;
     cond_latent_sizes.reserve(all_visual_conds.size());
-    for (const PreparedKeyframe* kf : all_visual_conds) {
+    for (const VisualCondEntry& entry : all_visual_conds) {
       const std::size_t lh =
-          static_cast<std::size_t>(kf->height / kH3VaeSpatialRatio);
+          static_cast<std::size_t>(entry.keyframe->height / kH3VaeSpatialRatio);
       const std::size_t lw =
-          static_cast<std::size_t>(kf->width / kH3VaeSpatialRatio);
-      cond_latent_sizes.push_back(kH3VideoVaeLatentChannels * lh * lw);
+          static_cast<std::size_t>(entry.keyframe->width / kH3VaeSpatialRatio);
+      cond_latent_sizes.push_back(
+          kH3VideoVaeLatentChannels *
+          static_cast<std::size_t>(entry.latent_frames) * lh * lw);
     }
     auto noise =
         cond_latent_sizes.empty()
@@ -1373,7 +1566,7 @@ bool GenerateLongVideo(const LongVideoRequest& request,
     const bool seg_has_ref2va = assets.has_ref2va;
     std::size_t noise_idx = 0;
 
-    if (seg_has_ref2va) {
+    if (seg_has_ref2va || seg_has_overlap_cond) {
       double rotary_time = static_cast<double>(pos_emb.tokens);
       for (std::size_t i = 0; i < ref_img_count; ++i, ++noise_idx) {
         std::vector<float> mixed;
@@ -1406,20 +1599,22 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       target_temporal_origin = rotary_time;
       for (std::size_t i = ref_img_count; i < all_visual_conds.size();
            ++i, ++noise_idx) {
+        const VisualCondEntry& entry = all_visual_conds[i];
         std::vector<float> mixed;
-        if (!MixKeyframeNoise(*all_visual_conds[i],
-                              noise->conditions[noise_idx], &mixed, error)) {
+        if (!MixKeyframeNoise(*entry.keyframe, noise->conditions[noise_idx],
+                              &mixed, error)) {
           return false;
         }
-        const int lh = all_visual_conds[i]->height / kH3VaeSpatialRatio;
-        const int lw = all_visual_conds[i]->width / kH3VaeSpatialRatio;
+        const int lh = entry.keyframe->height / kH3VaeSpatialRatio;
+        const int lw = entry.keyframe->width / kH3VaeSpatialRatio;
         const std::size_t rows_for_cond =
+            static_cast<std::size_t>(entry.latent_frames) *
             static_cast<std::size_t>(lh / 2) * static_cast<std::size_t>(lw / 2);
         const std::size_t offset = condition_rows.size();
         condition_rows.resize(offset + rows_for_cond * kH3VideoPatchWidth);
-        if (!PatchifyVideo(mixed, kH3VideoLatentChannels, 1, lh, lw,
-                           std::span<float>(condition_rows).subspan(offset),
-                           error)) {
+        if (!PatchifyVideo(
+                mixed, kH3VideoLatentChannels, entry.latent_frames, lh, lw,
+                std::span<float>(condition_rows).subspan(offset), error)) {
           return false;
         }
       }
@@ -1427,6 +1622,11 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         condition_blocks.push_back({geometry->latent_height,
                                     geometry->latent_width,
                                     target_temporal_origin, 1});
+      }
+      if (seg_has_overlap_cond) {
+        condition_blocks.push_back(
+            {geometry->latent_height, geometry->latent_width,
+             target_temporal_origin, seg_plan.video_overlap_latents});
       }
       if (seg_has_last) {
         auto anchors = KeyframeAnchorTimes(
@@ -1440,13 +1640,14 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       }
     } else if (seg_has_first || seg_has_last) {
       for (std::size_t i = 0; i < all_visual_conds.size(); ++i, ++noise_idx) {
+        const VisualCondEntry& entry = all_visual_conds[i];
         std::vector<float> mixed;
-        if (!MixKeyframeNoise(*all_visual_conds[i],
-                              noise->conditions[noise_idx], &mixed, error)) {
+        if (!MixKeyframeNoise(*entry.keyframe, noise->conditions[noise_idx],
+                              &mixed, error)) {
           return false;
         }
-        const int lh = all_visual_conds[i]->height / kH3VaeSpatialRatio;
-        const int lw = all_visual_conds[i]->width / kH3VaeSpatialRatio;
+        const int lh = entry.keyframe->height / kH3VaeSpatialRatio;
+        const int lw = entry.keyframe->width / kH3VaeSpatialRatio;
         const std::size_t rows_for_cond =
             static_cast<std::size_t>(lh / 2) * static_cast<std::size_t>(lw / 2);
         const std::size_t offset = condition_rows.size();
@@ -1526,21 +1727,24 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         .uncond_target_temporal_origin = uncond_target_temporal_origin,
     };
 
-    // Reuse resident 50-block DiT session whenever generate_frames matches!
-    const CapacityBucket& cap =
-        capacity_by_gen_frames[seg_plan.generate_frames];
+    // Reuse resident 50-block DiT session across ALL segments (even when
+    // generate_frames changes, e.g. 124 -> 141) via global capacity sizing.
     bool reused_session = false;
-    if (denoiser_session != nullptr &&
-        active_denoiser_gen_frames == seg_plan.generate_frames) {
-      if (!denoiser_session->UpdateConditioning(
-              pos_emb.tokens, condition_rows.size() / kH3VideoPatchWidth,
-              conditioning, cancellation, error)) {
+    if (denoiser_session != nullptr) {
+      std::string update_err;
+      if (denoiser_session->UpdateGeometryAndConditioning(
+              *geometry, pos_emb.tokens,
+              condition_rows.size() / kH3VideoPatchWidth, conditioning,
+              cancellation, &update_err)) {
+        reused_session = true;
+      } else if (update_err.find("timestep row count") == std::string::npos) {
+        SetError(error, std::move(update_err));
         return false;
+      } else {
+        denoiser_session.reset();
       }
-      reused_session = true;
-    } else {
-      denoiser_session.reset();
-      active_denoiser_gen_frames = -1;
+    }
+    if (!reused_session) {
       DenoiserTelemetry setup_tel{};
       denoiser_session = DenoiserSession::Create(
           *inventory,
@@ -1560,16 +1764,17 @@ bool GenerateLongVideo(const LongVideoRequest& request,
            .dense_attention = base_params.dense_attention,
            .hf_detail_boost = base_params.hf_detail_boost,
            .hf_detail_start_ratio = base_params.hf_detail_start_ratio,
-           .max_rows_capacity = cap.max_rows,
-           .max_condition_rows_capacity = cap.max_cond_video_rows,
-           .max_audio_condition_rows_capacity = cap.max_cond_audio_rows,
+           .max_rows_capacity = global_cap.max_rows,
+           .max_condition_rows_capacity = global_cap.max_cond_video_rows,
+           .max_audio_condition_rows_capacity = global_cap.max_cond_audio_rows,
+           .max_video_elements_capacity = global_cap.max_video_elements,
+           .max_audio_elements_capacity = global_cap.max_audio_elements,
            .loras = dit_loras,
            .s3_corrector_path = {}},
           conditioning, cancellation, &setup_tel, error);
       if (denoiser_session == nullptr) {
         return false;
       }
-      active_denoiser_gen_frames = seg_plan.generate_frames;
     }
     local.segments[k].reused_dit_session = reused_session;
 
@@ -1608,6 +1813,20 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       }
     }
 
+    // Configure latent-space video prefix clamping for seamless overlap.
+    std::optional<DrivenVideoConfig> driven_video_cfg;
+    if (k > 0U && seg_plan.chain_from_previous &&
+        seg_plan.video_overlap_latents > 0 &&
+        prev_video_tail_latents == seg_plan.video_overlap_latents &&
+        prev_video_tail_rows.size() ==
+            static_cast<std::size_t>(seg_plan.video_overlap_latents) *
+                frame_video_elems) {
+      driven_video_cfg = DrivenVideoConfig{
+          .clean_rows = prev_video_tail_rows,
+          .clamp_latent_frames = seg_plan.video_overlap_latents,
+      };
+    }
+
     ProgressBridge denoise_progress{progress, progress_opaque,
                                     seg_prefix + "denoiser"};
     DenoiserTelemetry denoise_tel{};
@@ -1616,29 +1835,75 @@ bool GenerateLongVideo(const LongVideoRequest& request,
             noise->video, noise->audio, 0, nullptr, cancellation,
             ForwardSubProgress, &denoise_progress, nullptr, nullptr,
             &denoise_tel, error,
-            driven_cfg.has_value() ? &*driven_cfg : nullptr)) {
+            driven_cfg.has_value() ? &*driven_cfg : nullptr,
+            driven_video_cfg.has_value() ? &*driven_video_cfg : nullptr)) {
       return false;
     }
     const double seg_denoise_ms = Milliseconds(begin, Clock::now());
     local.segments[k].denoiser_ms = seg_denoise_ms;
     local.denoiser_ms += seg_denoise_ms;
 
-    // Decode video frames for this segment and stream trimmed frames to disk.
+    // Save denoised video latent tail for the next chained segment's phase-
+    // aligned latent prefix clamp (exact 5M+2 latents, start index % 5 == 0).
+    if (next_video_overlap_latents > 0 &&
+        geometry->temporal.video_latent_frames > next_video_overlap_latents) {
+      std::vector<float> packed_video_all(video_elements);
+      if (!PatchifyVideo(noise->video, kH3VideoLatentChannels,
+                         geometry->temporal.video_latent_frames,
+                         geometry->latent_height, geometry->latent_width,
+                         packed_video_all, error)) {
+        return false;
+      }
+      const std::size_t tail_elems =
+          static_cast<std::size_t>(next_video_overlap_latents) *
+          frame_video_elems;
+      const std::size_t tail_offset = video_elements - tail_elems;
+      prev_video_tail_rows.assign(packed_video_all.data() + tail_offset,
+                                  packed_video_all.data() + video_elements);
+      prev_video_tail_latents = next_video_overlap_latents;
+      if (keep_checkpoint &&
+          !WriteBinaryBlob(seg_vtail_path, prev_video_tail_rows.data(),
+                           prev_video_tail_rows.size() * sizeof(float),
+                           error)) {
+        return false;
+      }
+    } else {
+      prev_video_tail_rows.clear();
+      prev_video_tail_latents = 0;
+    }
+
+    // Reuse loaded VisualVAE decoder weights across segments (tile buffers are
+    // independent of frame count).
     begin = Clock::now();
-    auto video_decoder = VideoVaeDecoder::Create(
-        *inventory, {.geometry = *geometry, .fp32 = base_params.vae_fp32},
-        cancellation, nullptr, error);
     if (video_decoder == nullptr) {
-      return false;
+      video_decoder = VideoVaeDecoder::Create(
+          *inventory, {.geometry = *geometry, .fp32 = base_params.vae_fp32},
+          cancellation, nullptr, error);
+      if (video_decoder == nullptr) {
+        return false;
+      }
+    } else if (!video_decoder->Reconfigure(*geometry, error)) {
+      video_decoder.reset();
+      video_decoder = VideoVaeDecoder::Create(
+          *inventory, {.geometry = *geometry, .fp32 = base_params.vae_fp32},
+          cancellation, nullptr, error);
+      if (video_decoder == nullptr) {
+        return false;
+      }
     }
     VideoFrames frames;
     ProgressBridge vvae_progress{progress, progress_opaque,
                                  seg_prefix + "video_vae"};
-    if (!video_decoder->Decode(noise->video, cancellation, ForwardSubProgress,
-                               &vvae_progress, &frames, nullptr, error)) {
+    std::vector<int> decode_frame_indices(
+        static_cast<std::size_t>(seg_plan.output_frames));
+    std::iota(decode_frame_indices.begin(), decode_frame_indices.end(),
+              seg_plan.trim_leading_frames);
+    if (!video_decoder->DecodeSelected(noise->video, decode_frame_indices,
+                                       cancellation, ForwardSubProgress,
+                                       &vvae_progress, &frames, nullptr,
+                                       error)) {
       return false;
     }
-    video_decoder.reset();
     const double seg_vvae_ms = Milliseconds(begin, Clock::now());
     local.segments[k].video_vae_ms = seg_vvae_ms;
     local.video_vae_ms += seg_vvae_ms;
@@ -1650,11 +1915,13 @@ bool GenerateLongVideo(const LongVideoRequest& request,
         static_cast<std::size_t>(base_params.internal_width) *
         base_params.internal_height * 3U;
 
-    // Extract handoff frame for next segment (aligned to next overlap start).
-    if (k + 1U < num_segments && plan[k + 1U].chain_from_previous) {
-      const int next_ov = plan[k + 1U].overlap_frames;
-      const int handoff_idx = std::clamp(seg_plan.generate_frames - 1 - next_ov,
-                                         0, seg_plan.generate_frames - 1);
+    // Extract handoff frame ONLY when overlap_frames == 0 (latent clamping
+    // supersedes RGB keyframe handoff when video_overlap_latents > 0).
+    // `rgb24` holds the kept slice [trim_leading_frames .. generate_frames - 1],
+    // so the final frame of the segment is at index `output_frames - 1`.
+    if (k + 1U < num_segments && plan[k + 1U].chain_from_previous &&
+        next_video_overlap_latents == 0) {
+      const int handoff_idx = seg_plan.output_frames - 1;
       PreparedKeyframe hf;
       hf.width = base_params.internal_width;
       hf.height = base_params.internal_height;
@@ -1671,16 +1938,12 @@ bool GenerateLongVideo(const LongVideoRequest& request,
       prev_handoff_keyframe.reset();
     }
 
-    // Write trimmed segment video frames to disk and immediately free rgb24.
-    const std::size_t trim_byte_offset =
-        static_cast<std::size_t>(seg_plan.trim_leading_frames) *
-        frame_stride_bytes;
+    // Write segment video frames to disk and immediately free rgb24.
     const std::size_t out_byte_count =
         static_cast<std::size_t>(seg_plan.output_frames) * frame_stride_bytes;
     if (!WriteVideoOnlySegmentMp4(
             seg_mp4,
-            std::span<const std::uint8_t>(rgb24.data() + trim_byte_offset,
-                                          out_byte_count),
+            std::span<const std::uint8_t>(rgb24.data(), out_byte_count),
             seg_plan.output_frames,
             {.input_width = base_params.internal_width,
              .input_height = base_params.internal_height,
@@ -1780,7 +2043,8 @@ bool GenerateLongVideo(const LongVideoRequest& request,
     }
   }
 
-  // Release DiT weights before final FFmpeg muxing.
+  // Release DiT & VisualVAE weights before final FFmpeg muxing.
+  video_decoder.reset();
   denoiser_session.reset();
 
   // Stage 4: Concatenate streamed video segments & mux single continuous audio.
