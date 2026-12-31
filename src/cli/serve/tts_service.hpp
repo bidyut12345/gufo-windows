@@ -2,6 +2,7 @@
 #define GUFO_SERVER_TTS_SERVICE_HPP_
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gufo/ext/tts.hpp"
@@ -62,6 +64,22 @@ struct TtsServiceOptions {
   bool concurrent{false};
 };
 
+struct TtsJobSnapshot {
+  std::string id;
+  std::string status;  // "queued", "running", "completed", "failed", "cancelled"
+  std::string stage;
+  std::string detail;
+  double progress{0.0};
+  double stage_progress{0.0};
+  std::int64_t elapsed_ms{0};
+  std::string error;
+  std::string session_id;
+  std::string metadata_json;
+  std::size_t audio_bytes{0};
+  std::uint32_t sample_rate{0};
+  std::size_t codec_steps{0};
+};
+
 /// Synchronous, bounded native HIP Qwen3-TTS service.
 class TtsService {
 public:
@@ -93,6 +111,17 @@ public:
                                 const ext::CancellationCheck& is_cancelled,
                                 ext::SynthesisResult* result,
                                 std::string* error = nullptr);
+
+  /// Starts an asynchronous synthesis job that encodes its WAV output in the
+  /// background and exposes live progress without holding an HTTP connection.
+  [[nodiscard]] std::string SubmitAsyncJob(
+      ext::SynthesisRequest request,
+      std::function<std::string(const ext::SynthesisResult&)> encode_wav);
+  [[nodiscard]] std::optional<TtsJobSnapshot> GetAsyncJob(
+      std::string_view job_id) const;
+  [[nodiscard]] std::optional<std::pair<TtsJobSnapshot, std::string>>
+  GetAsyncJobAudio(std::string_view job_id) const;
+  bool CancelAsyncJob(std::string_view job_id, bool remove = false);
 
 private:
   struct Impl;

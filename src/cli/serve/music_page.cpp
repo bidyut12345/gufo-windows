@@ -36,7 +36,22 @@ std::string_view MusicPage() {
   button.primary { background: var(--accent); color: #fff; border: none; border-radius: 8px;
     padding: 12px 20px; font-size: 0.95rem; font-weight: 600; cursor: pointer; width: 100%; }
   button.primary:hover { background: var(--hover); }
+  button.danger { background: #3b1d24; color: #fca5a5; border: 1px solid #7f1d1d; border-radius: 8px;
+    padding: 12px 16px; font-size: 0.92rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  button.danger:hover { background: #4c1d24; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .gen-row { display: flex; gap: 10px; align-items: stretch; }
+  .gen-row button.primary { flex: 1; }
+  .prog-wrap { display: none; margin-top: 12px; padding: 12px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border); }
+  .prog-head { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 0.85rem; margin-bottom: 8px; flex-wrap: wrap; }
+  .prog-stage { font-weight: 600; color: #c7d2fe; }
+  .prog-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .prog-track { width: 100%; height: 8px; border-radius: 999px; background: #232736; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #22c55e);
+    transition: width 0.25s ease; border-radius: 999px; }
+  .prog-detail { margin-top: 6px; font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
   .actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
   .dl { display: none; padding: 8px 14px; border-radius: 8px; background: #222638; color: var(--text);
     text-decoration: none; border: 1px solid var(--border); font-size: 0.88rem; cursor: pointer; }
@@ -111,7 +126,18 @@ std::string_view MusicPage() {
         <input id="seed" type="number" value="-1" />
       </div>
     </div>
-    <button id="gen" class="primary" type="button" onclick="generateMusic()">Generate Music</button>
+    <div class="gen-row">
+      <button id="gen" class="primary" type="button" onclick="generateMusic()">Generate Music</button>
+      <button id="cancel-btn" class="danger" type="button" style="display:none;" onclick="cancelActiveJob()">Cancel</button>
+    </div>
+    <div id="prog-wrap" class="prog-wrap">
+      <div class="prog-head">
+        <span id="prog-stage" class="prog-stage">Starting...</span>
+        <span id="prog-meta" class="prog-meta">0% · 0.0s</span>
+      </div>
+      <div class="prog-track"><div id="prog-fill" class="prog-fill"></div></div>
+      <div id="prog-detail" class="prog-detail"></div>
+    </div>
     <div class="actions">
       <audio id="player" controls style="display:none; flex:1; min-width:260px;"></audio>
       <button id="player-extend" class="dl" type="button" onclick="extendCurrent()">Continue (+30s)</button>
@@ -131,7 +157,45 @@ let activeModel = "ace-music-v1-flash";
 let activeCont = null;
 let currentTrack = null;
 let activeAudioEl = null;
+let activeJobId = null;
 const TRACKS = new Map();
+
+const STAGE_LABELS = {
+  queued: "Queued",
+  starting: "Starting",
+  loading: "Loading Model",
+  plan: "Planning Song",
+  abc: "Composing Score",
+  music: "Generating Music Tokens",
+  dit: "Synthesizing Audio (DiT)",
+  decoder: "Decoding Audio (VAE)",
+  encoding: "Encoding WAV",
+  done: "Complete",
+  cancelled: "Cancelled",
+  failed: "Failed"
+};
+
+function setProgressUi(visible, stage, detail, progress, elapsedSec) {
+  const wrap = document.getElementById("prog-wrap");
+  wrap.style.display = visible ? "block" : "none";
+  if (!visible) return;
+  const pct = Math.max(0, Math.min(100, Math.round((Number(progress) || 0) * 100)));
+  document.getElementById("prog-stage").textContent = STAGE_LABELS[stage] || stage || "Working";
+  document.getElementById("prog-meta").textContent = pct + "% · " + elapsedSec.toFixed(1) + "s";
+  document.getElementById("prog-fill").style.width = pct + "%";
+  document.getElementById("prog-detail").textContent = detail || "";
+}
+
+async function cancelActiveJob() {
+  if (!activeJobId) return;
+  const cbtn = document.getElementById("cancel-btn");
+  cbtn.disabled = true;
+  try {
+    await fetch(API_BASE + "/v1/audio/music/jobs/" + encodeURIComponent(activeJobId) + "/cancel", {
+      method: "POST"
+    });
+  } catch (_) {}
+}
 
 const PRESETS = {
   bengali: {
@@ -276,18 +340,25 @@ async function checkStatus() {
 
 async function generateMusic() {
   const btn = document.getElementById("gen");
+  const cbtn = document.getElementById("cancel-btn");
   const st = document.getElementById("status");
   const dl = document.getElementById("download");
   const player = document.getElementById("player");
   const btnExt = document.getElementById("player-extend");
   const btnCut = document.getElementById("player-cut");
   btn.disabled = true;
+  cbtn.style.display = "inline-block";
+  cbtn.disabled = false;
   const started = performance.now();
   const isCont = Boolean(activeCont && activeCont.sessionId);
+  let lastStage = "queued";
+  let lastDetail = isCont ? "Submitting continuation job..." : "Submitting generation job...";
+  let lastProgress = 0;
+  setProgressUi(true, lastStage, lastDetail, 0, 0);
+  st.textContent = "";
   const timer = setInterval(() => {
-    st.textContent = (isCont ? "Continuing track via gufo.exe on GPU... " : "Generating via gufo.exe on GPU... ") +
-      ((performance.now() - started) / 1000).toFixed(1) + "s";
-  }, 200);
+    setProgressUi(true, lastStage, lastDetail, lastProgress, (performance.now() - started) / 1000);
+  }, 250);
   try {
     const rawPrompt = document.getElementById("prompt").value.trim();
     const bpm = (!isCont) ? document.getElementById("bpm").value.trim() : "";
@@ -307,7 +378,8 @@ async function generateMusic() {
       seed: seed
     };
     if (Number.isFinite(rawDur) && rawDur >= 5 && rawDur <= 600) {
-      payload.max_new_tokens = Math.round(rawDur * 25);
+      const tok = Math.round(rawDur * 25);
+      payload.max_new_tokens = (tok === 3000) ? 3002 : tok;
     }
     let cutUsed = -1;
     if (isCont) {
@@ -319,18 +391,81 @@ async function generateMusic() {
       }
     }
 
-    const res = await fetch(API_BASE + "/v1/audio/speech", {
+    const createRes = await fetch(API_BASE + "/v1/audio/music/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
+    if (!createRes.ok) {
+      st.textContent = "Error " + createRes.status + ": " + (await createRes.text());
+      return;
+    }
+    const created = await createRes.json();
+    const jobId = created.job_id;
+    activeJobId = jobId;
+
+    let snap = null;
+    let pollErrors = 0;
+    while (true) {
+      await new Promise(r => setTimeout(r, 500));
+      try {
+        const pollRes = await fetch(API_BASE + "/v1/audio/music/jobs/" + encodeURIComponent(jobId), {
+          cache: "no-store"
+        });
+        if (!pollRes.ok) {
+          if (pollRes.status === 404) {
+            st.textContent = "Error: job disappeared on server.";
+            return;
+          }
+          pollErrors++;
+          if (pollErrors >= 10) {
+            st.textContent = "Polling error " + pollRes.status + ": " + (await pollRes.text());
+            return;
+          }
+          continue;
+        }
+        pollErrors = 0;
+        snap = await pollRes.json();
+      } catch (e) {
+        pollErrors++;
+        if (pollErrors >= 12) {
+          st.textContent = "Lost connection to server while polling job: " + e;
+          return;
+        }
+        continue;
+      }
+
+      lastStage = snap.stage || snap.status || "running";
+      lastDetail = snap.detail || "";
+      lastProgress = Number(snap.progress) || 0;
+      setProgressUi(true, lastStage, lastDetail, lastProgress, (performance.now() - started) / 1000);
+
+      if (snap.status === "completed") break;
+      if (snap.status === "cancelled") {
+        st.textContent = "Generation cancelled.";
+        return;
+      }
+      if (snap.status === "failed") {
+        st.textContent = "Error: " + (snap.error || "generation failed");
+        return;
+      }
+    }
+
+    lastStage = "done";
+    lastDetail = "Downloading WAV...";
+    lastProgress = 1;
+    setProgressUi(true, lastStage, lastDetail, 1, (performance.now() - started) / 1000);
+
+    const res = await fetch(API_BASE + "/v1/audio/music/jobs/" + encodeURIComponent(jobId) + "/audio", {
+      cache: "no-store"
+    });
     if (!res.ok) {
-      st.textContent = "Error " + res.status + ": " + (await res.text());
+      st.textContent = "Audio download error " + res.status + ": " + (await res.text());
       return;
     }
 
-    const sessionId = res.headers.get("X-Gufo-Session-Id") || "";
-    let meta = {};
+    const sessionId = res.headers.get("X-Gufo-Session-Id") || (snap && snap.session_id) || "";
+    let meta = (snap && snap.metadata) || {};
     try {
       const mh = res.headers.get("X-Gufo-Music-Meta");
       if (mh) meta = JSON.parse(mh);
@@ -373,6 +508,7 @@ async function generateMusic() {
     if (track.bpm > 0) details.push(track.bpm + " BPM");
     if (track.keyscale) details.push(track.keyscale);
     if (track.sessionId) details.push("session " + track.sessionId);
+    setProgressUi(true, "done", "Complete", 1, Number(elapsed));
     st.textContent = "Generated " + (blob.size / 1048576).toFixed(2) + " MB WAV in " + elapsed +
       "s (" + details.join(" | ") + " | seed " + seed + ")";
 
@@ -443,6 +579,9 @@ async function generateMusic() {
     st.textContent = "Request failed: " + e;
   } finally {
     clearInterval(timer);
+    activeJobId = null;
+    cbtn.style.display = "none";
+    cbtn.disabled = false;
     btn.disabled = false;
   }
 }

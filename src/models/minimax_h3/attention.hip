@@ -610,38 +610,55 @@ __global__ __launch_bounds__(128) void BuildSparseTileListKernel(
   }
 }
 
-// Sparse variant of Attention: identical register-ring WMMA tile loop, but
-// streams only the screened 32-row key/value tiles listed in active_tiles.
+// Sparse variant of Attention: identical wave-paired, register-bank-pinned
+// WMMA tile loop with cache-preserving LocalBarrier() mailbox exchange,
+// streaming only the screened 32-row key/value tiles listed in active_tiles.
 __global__ __launch_bounds__(256) void AttentionSparse(
     const std::uint16_t* query, const std::uint16_t* key,
     const std::uint16_t* value, std::uint16_t* output,
     const std::uint16_t* active_tiles, const std::uint32_t* active_counts,
     int rows, std::uint32_t q_blocks, std::uint32_t k_blocks) {
-  constexpr int kTile = 32, kAhead = 8, kKeys = kTile / 16, kPart = 8 * kKeys;
+  constexpr int kTile = 32, kAhead = 8, kKeys = kTile / 16;
+  constexpr int kChannels = 4;  // Fragments of a wave's half of the values.
+  constexpr int kScoreLoads = 2 * kChannels * kKeys;
+  constexpr int kLoads = kScoreLoads + kChannels * kKeys;
+  constexpr int kHalfBytes = kChannels * kFragmentBytes;
+  constexpr int kRing = 0, kQueries = kRing + kAhead * 8 + 1;
+  constexpr int kResults = kQueries + 2 * kChannels * 8 + 1;
+  constexpr int kBase = kResults + 2 * kChannels * 8;
+  constexpr int kScores = kBase + 8;
+  constexpr int kTheirWeights = kScores + 3;
+  constexpr int kOwnWeights = kTheirWeights + kKeys * 8;
+  __shared__ Mailbox mailboxes[2][8];
   int lane = threadIdx.x % 32;
   const int slot = lane % 16, half = lane / 16;
-  const int first =
-      blockIdx.x * 128 + __builtin_amdgcn_readfirstlane(threadIdx.x / 32) * 16;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+  const int side = wave % 2;
+  const int pair = blockIdx.x * 128 + wave / 2 * 32;
   const std::size_t head = blockIdx.y, padded = PaddedRows(rows);
   const std::size_t qb_slot = head * q_blocks + blockIdx.x;
   const std::uint32_t tile_count =
       __builtin_amdgcn_readfirstlane(active_counts[qb_slot]);
-  if (first >= rows || tile_count == 0U)
+  if (pair >= rows || tile_count == 0U)
     return;
+  const int first[2] = {pair + side * 16, pair + (1 - side) * 16};
   const std::uint16_t* tile_list = active_tiles + qb_slot * k_blocks;
-  Bytes queries = (Bytes)(query + (head * padded + first) * 128);
+  Bytes queries = (Bytes)(query + (head * padded + first[0]) * 128);
   const Bytes keys_base = (Bytes)(key + head * padded * 128);
-  const Bytes values_base = (Bytes)(value + head * padded * 128);
+  const Bytes values_base =
+      (Bytes)(value + head * padded * 128) + side * kHalfBytes;
   unsigned offset = slot * 16;
   unsigned swizzled = (((slot & 1) << 3) | (slot >> 1)) * 16;
-  Accumulator result[8]{};
-  float sum = NAN, minus_base = 0;
-  Fragment ring[kAhead], q[8];
+  Accumulator result[2][kChannels]{};
+  float sum = NAN;
+  Accumulator minus_base{};
+  OpaqueVector(minus_base);
+  Fragment ring[kAhead], q[2 * kChannels];
   Bytes next = keys_base;
   std::uint32_t k_idx = 0U, v_idx = 0U;
   const auto load = [&](int i) {
     Barrier();
-    i %= 2 * kPart;
+    i %= kLoads;
     if (i == 0) {
       const std::uint32_t tile_id = __builtin_amdgcn_readfirstlane(
           static_cast<std::uint32_t>(tile_list[k_idx]));
@@ -649,23 +666,24 @@ __global__ __launch_bounds__(256) void AttentionSparse(
       if (k_idx + 1U < tile_count)
         ++k_idx;
     }
-    if (i == kPart) {
+    if (i == kScoreLoads) {
       const std::uint32_t tile_id = __builtin_amdgcn_readfirstlane(
           static_cast<std::uint32_t>(tile_list[v_idx]));
       next = values_base + std::size_t(tile_id) * (kTile * 256);
       if (v_idx + 1U < tile_count)
         ++v_idx;
     }
-    if (i % 4 == 0)
+    if (i % kChannels == 0)
       OpaqueScalar(next);
     OpaqueVector(swizzled);
-    ring[i % kAhead] = LoadFragment(next + i % 4 * kFragmentBytes, swizzled);
-    if (i % 4 == 3)
-      next += 4 * kFragmentBytes;
+    ring[i % kAhead] =
+        LoadFragment(next + i % kChannels * kFragmentBytes, swizzled);
+    if (i % kChannels == kChannels - 1)
+      next += i < kScoreLoads ? kHalfBytes : 2 * kHalfBytes;
     Barrier();
   };
 #pragma unroll
-  for (int d = 0; d < 8; ++d) {
+  for (int d = 0; d < 2 * kChannels; ++d) {
     Barrier();
     OpaqueVector(offset);
     q[d] = LoadFragment(queries + d * kFragmentBytes, offset);
@@ -674,24 +692,22 @@ __global__ __launch_bounds__(256) void AttentionSparse(
 #pragma unroll
   for (int i = 0; i < kAhead; ++i)
     load(i);
+  const auto power = [](float score) { return __builtin_amdgcn_exp2f(score); };
   for (std::uint32_t tile_pos = 0U; tile_pos < tile_count; ++tile_pos) {
-    __builtin_amdgcn_s_barrier();
     const int tile = __builtin_amdgcn_readfirstlane(
         static_cast<int>(tile_list[tile_pos]));
     Accumulator scores[kKeys];
-#pragma unroll
-    for (int h = 0; h < kKeys; ++h)
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-        scores[h][i] = minus_base;
-#pragma unroll
-    for (int h = 0; h < kKeys; ++h)
-#pragma unroll
-      for (int d = 0; d < 8; ++d) {
-        const int i = h * 8 + d;
-        scores[h] = Product(ring[i % kAhead], q[d], scores[h]);
-        load(i + kAhead);
-      }
+    Repeat<kScoreLoads>([&](auto product) {
+      constexpr int i = product, h = i / 8, d = i % 8, r = i % kAhead;
+      if constexpr (d == 0)
+        PinnedProduct<kRing + r * 8, kQueries, kBase, kScores + h * 8>(
+            ring[r], q[0], minus_base, scores[h]);
+      else
+        PinnedProduct<kRing + r * 8, kQueries + d * 8, kScores + h * 8>(
+            ring[r], q[d], scores[h]);
+      load(i + kAhead);
+    });
+    SetPriority<3>();
     if ((tile + 1) * kTile > rows) {
 #pragma unroll
       for (int h = 0; h < kKeys; ++h)
@@ -700,21 +716,36 @@ __global__ __launch_bounds__(256) void AttentionSparse(
           if (tile * kTile + h * 16 + half * 8 + i >= rows)
             scores[h][i] = -INFINITY;
     }
-    Fragment weights[kKeys];
-    float next_sum;
+    Fragment weights[2][kKeys];
+    float next_sum, change = 0;
     const auto weigh = [&](auto weight) {
       next_sum = sum;
 #pragma unroll
       for (int h = 0; h < kKeys; ++h)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          weights[h][i] = PackWeights(weight(scores[h][2 * i]),
-                                      weight(scores[h][2 * i + 1]));
-          next_sum = AddWeights(next_sum, weights[h][i]);
+          weights[0][h][i] = PackWeights(weight(scores[h][2 * i]),
+                                         weight(scores[h][2 * i + 1]));
+          next_sum = AddWeights(next_sum, weights[0][h][i]);
         }
     };
     const auto too_large = [](float x) { return !(x < 0x1p64F); };
-    weigh([](float score) { return __builtin_amdgcn_exp2f(score); });
+    const auto correction = [&](float moved) {
+      return power(fminf(moved, 0.0F));
+    };
+    const auto rescale = [&](Accumulator* sums, float moved) {
+      if (__builtin_amdgcn_ballot_w32(moved != 0) == 0)
+        return;
+      const float scale = correction(moved);
+#pragma unroll
+      for (int d = 0; d < kChannels; ++d) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          sums[d][i] *= scale;
+        OpaqueVector(sums[d]);
+      }
+    };
+    weigh(power);
     if (__builtin_amdgcn_ballot_w32(too_large(next_sum)) != 0) {
       const bool other = too_large(Exchange(next_sum));
       if (too_large(next_sum) || other) {
@@ -724,51 +755,74 @@ __global__ __launch_bounds__(256) void AttentionSparse(
 #pragma unroll
           for (int i = 0; i < 8; ++i)
             maximum = fmaxf(maximum, scores[h][i]);
-        const float change = -fmaxf(maximum, Exchange(maximum));
-        const float correction = __builtin_amdgcn_exp2f(fminf(change, 0.0F));
-        sum = fmaxf(sum * correction, 0.0F);
-#pragma unroll
-        for (int d = 0; d < 8; ++d)
-#pragma unroll
-          for (int i = 0; i < 8; ++i)
-            result[d][i] *= correction;
-#pragma unroll
-        for (int d = 0; d < 8; ++d)
-          OpaqueVector(result[d]);
+        change = -fmaxf(maximum, Exchange(maximum));
+        sum = fmaxf(sum * correction(change), 0.0F);
         minus_base += change;
-        weigh([&](float score) {
-          return __builtin_amdgcn_exp2f(score + change);
-        });
+        OpaqueVector(minus_base);
+        weigh([&](float score) { return power(score + change); });
       }
     }
     sum = next_sum;
+    Mailbox* const mine = &mailboxes[tile_pos % 2U][wave];
+    const Mailbox* const theirs = &mailboxes[tile_pos % 2U][wave ^ 1];
 #pragma unroll
     for (int h = 0; h < kKeys; ++h)
+      mine->weights[h][lane] = {weights[0][h][0], weights[0][h][1],
+                                weights[0][h][2], weights[0][h][3]};
+    mine->change[lane].value = change;
+    SetPriority<0>();
+    LaneBarrier();
 #pragma unroll
-      for (int i = 0; i < 4; ++i)
-        weights[h][4 + i] = Exchange(weights[h][i]);
+    for (int h = 0; h < kKeys; ++h) {
+      const uint4 own = mine->weights[h][lane ^ 16];
+      weights[0][h].s4567 = Half{own.x, own.y, own.z, own.w};
+    }
+    rescale(result[0], change);
+    Repeat<kLoads - kScoreLoads>([&](auto product) {
+      constexpr int i = product, h = i / kChannels, d = i % kChannels;
+      PinnedProduct<kRing + i * 8, kOwnWeights + h * 8, kResults + d * 8>(
+          ring[i], weights[0][h], result[0][d]);
+    });
+    SetPriority<3>();
+    LocalBarrier();
 #pragma unroll
-    for (int h = 0; h < kKeys; ++h)
-#pragma unroll
-      for (int d = 0; d < 8; ++d) {
-        const int i = kPart + h * 8 + d;
-        result[d] = Product(ring[i % kAhead], weights[h], result[d]);
-        load(i + kAhead);
-      }
+    for (int h = 0; h < kKeys; ++h) {
+      const uint4 low = theirs->weights[h][lane];
+      const uint4 high = theirs->weights[h][lane ^ 16];
+      weights[1][h] = {low.x,  low.y,  low.z,  low.w,
+                       high.x, high.y, high.z, high.w};
+    }
+    rescale(result[1], theirs->change[lane].value);
+    SetPriority<0>();
+    Repeat<kLoads - kScoreLoads>([&](auto product) {
+      constexpr int i = product, h = i / kChannels, d = i % kChannels;
+      PinnedProduct<kRing + i * 8, kTheirWeights + h * 8,
+                    kResults + (kChannels + d) * 8>(ring[i], weights[1][h],
+                                                    result[1][d]);
+      load(kScoreLoads + i + kAhead);
+    });
   }
   OpaqueVector(lane);
-  const float reciprocal = 1.0F / (sum + Exchange(sum));
+  float reciprocal[2] = {1.0F / (sum + Exchange(sum)), 0};
+  LocalBarrier();
+  mailboxes[0][wave].change[lane].value = reciprocal[0];
+  LocalBarrier();
+  reciprocal[1] = mailboxes[0][wave ^ 1].change[lane].value;
 #pragma unroll
-  for (int d = 0; d < 8; ++d) {
-    const auto pair = [&](int i) {
-      return PackBf16(result[d][i] * reciprocal, result[d][i + 1] * reciprocal);
-    };
-    const uint4 run{pair(0), pair(2), pair(4), pair(6)};
-    if (first + lane % 16 < rows)
-      *reinterpret_cast<uint4*>(output +
-                                ((head * 8 + d) * padded + first) * 16 +
-                                lane / 16 * 128 + lane % 16 * 8) = run;
-  }
+  for (int u = 0; u < 2; ++u)
+#pragma unroll
+    for (int d = 0; d < kChannels; ++d) {
+      const auto packed = [&](int i) {
+        return PackBf16(result[u][d][i] * reciprocal[u],
+                        result[u][d][i + 1] * reciprocal[u]);
+      };
+      const uint4 run{packed(0), packed(2), packed(4), packed(6)};
+      if (first[u] + lane % 16 < rows)
+        *reinterpret_cast<uint4*>(
+            output +
+            ((head * 8 + side * kChannels + d) * padded + first[u]) * 16 +
+            lane / 16 * 128 + lane % 16 * 8) = run;
+    }
 }
 }  // namespace
 

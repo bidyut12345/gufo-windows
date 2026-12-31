@@ -112,6 +112,18 @@ struct TtsAudioBuffer {
   std::vector<float> samples;
 };
 
+struct TtsProgress {
+  /// Short machine-readable stage name (e.g. "loading", "plan", "abc", "lm",
+  /// "dit", "decoder", "done").
+  std::string stage;
+  /// Human-readable short detail for the current stage.
+  std::string detail;
+  /// Overall estimated completion fraction in [0.0, 1.0].
+  double progress{0.0};
+  /// Completion fraction within the current stage in [0.0, 1.0].
+  double stage_progress{0.0};
+};
+
 struct SynthesisRequest {
   std::string text;
   std::string speaker{"vivian"};
@@ -126,6 +138,9 @@ struct SynthesisRequest {
   /// `SampleRate()`. Returning false cancels generation. Streaming results
   /// retain codes but do not buffer the waveform.
   std::function<bool(std::span<const float>)> on_audio{};
+  /// Optional progress callback invoked periodically during model load and
+  /// synthesis stages. Must be thread-safe if invoked by concurrent runners.
+  std::function<void(const TtsProgress&)> on_progress{};
   /// Optional ID of a prior generated session to extend or cut-and-regenerate.
   std::string continuation_source_id;
   /// Cut point in seconds when `continuation_source_id` is set; `< 0`

@@ -2,7 +2,10 @@
 
 #include <rocblas/rocblas.h>
 
+#include <cstdint>
 #include <mutex>
+
+#include "qwen35_ops.hpp"
 
 namespace gufo::models::ace_music_v1_flash {
 namespace {
@@ -56,6 +59,23 @@ bool DeviceBuffer<T>::Upload(const T* host_data, std::size_t count,
 }
 
 template<typename T>
+bool DeviceBuffer<T>::UploadAsync(const T* host_data, std::size_t count,
+                                  hipStream_t stream, std::string* error) {
+  if (!EnsureCapacity(count, error))
+    return false;
+  if (count == 0)
+    return true;
+  const hipError_t err = hipMemcpyAsync(ptr_, host_data, count * sizeof(T),
+                                        hipMemcpyHostToDevice, stream);
+  if (err != hipSuccess) {
+    if (error != nullptr)
+      *error = HipErrStr(err, "hipMemcpyAsync H2D failed");
+    return false;
+  }
+  return true;
+}
+
+template<typename T>
 bool DeviceBuffer<T>::Download(T* host_data, std::size_t count,
                                std::string* error) const {
   if (count == 0)
@@ -78,6 +98,19 @@ bool DeviceBuffer<T>::Zero(std::string* error) {
   if (err != hipSuccess) {
     if (error != nullptr)
       *error = HipErrStr(err, "hipMemset failed");
+    return false;
+  }
+  return true;
+}
+
+template<typename T>
+bool DeviceBuffer<T>::ZeroAsync(hipStream_t stream, std::string* error) {
+  if (ptr_ == nullptr || count_ == 0)
+    return true;
+  const hipError_t err = hipMemsetAsync(ptr_, 0, count_ * sizeof(T), stream);
+  if (err != hipSuccess) {
+    if (error != nullptr)
+      *error = HipErrStr(err, "hipMemsetAsync failed");
     return false;
   }
   return true;
@@ -170,6 +203,13 @@ bool HipContext::LinearBf16(const std::uint16_t* d_a, const std::uint16_t* d_w,
     return false;
   if (seq <= 0 || in_d <= 0 || out_d <= 0)
     return true;
+  if (seq == 1 && beta == 0.0f && (in_d & 7) == 0 &&
+      ((reinterpret_cast<std::uintptr_t>(d_a) |
+        reinterpret_cast<std::uintptr_t>(d_w)) &
+       15U) == 0) {
+    LaunchGemvBf16(d_a, d_w, d_c, in_d, out_d, stream_);
+    return true;
+  }
   const float alpha = 1.0f;
   const rocblas_status st = rocblas_gemm_ex(
       static_cast<rocblas_handle>(rocblas_), rocblas_operation_transpose,
@@ -193,6 +233,13 @@ bool HipContext::LinearBf16ToF32(const std::uint16_t* d_a,
     return false;
   if (seq <= 0 || in_d <= 0 || out_d <= 0)
     return true;
+  if (seq == 1 && beta == 0.0f && (in_d & 7) == 0 &&
+      ((reinterpret_cast<std::uintptr_t>(d_a) |
+        reinterpret_cast<std::uintptr_t>(d_w)) &
+       15U) == 0) {
+    LaunchGemvBf16ToF32(d_a, d_w, d_c, in_d, out_d, stream_);
+    return true;
+  }
   const float alpha = 1.0f;
   const rocblas_status st = rocblas_gemm_ex(
       static_cast<rocblas_handle>(rocblas_), rocblas_operation_transpose,

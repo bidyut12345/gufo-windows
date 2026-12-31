@@ -61,6 +61,9 @@ struct LmResult {
   std::vector<std::int32_t> music_tokens;  // raw 0..32767 semantic codes
 };
 
+using LmProgressCallback = std::function<void(const char* stage, int done,
+                                              int total, double tok_per_sec)>;
+
 /// Looped Qwen3.5 LM (24 physical layers, depth-2 core loop, orthogonal
 /// injection).
 class Qwen35LoopLm {
@@ -72,7 +75,8 @@ public:
   /// last-token logits.
   bool PrefillAndLogits(const std::vector<std::int32_t>& ids,
                         std::vector<float>* logits_out,
-                        std::string* error = nullptr);
+                        std::string* error = nullptr,
+                        const std::function<bool()>& is_cancelled = {});
 
   /// Appends one token to cached sequence and outputs next-token logits.
   bool StepLogits(std::int32_t token_id, std::vector<float>* logits_out,
@@ -82,7 +86,8 @@ public:
   /// tokens).
   bool Generate(const LmRequest& req, LmResult* result,
                 std::string* error = nullptr,
-                const std::function<bool()>& is_cancelled = {});
+                const std::function<bool()>& is_cancelled = {},
+                const LmProgressCallback& on_progress = {});
 
   bool IsLoaded() const noexcept { return loaded_; }
   const FlashTokenizer& tokenizer() const noexcept { return tokenizer_; }
@@ -90,18 +95,35 @@ public:
 private:
   enum class Stage : std::uint8_t { kPlan, kAbc, kMusic };
 
-  std::int32_t SampleToken(std::vector<float>& logits, Stage stage,
-                           const StageSamplingConfig& cfg,
-                           const std::vector<std::int32_t>& stage_history,
-                           int min_music_tokens,
-                           std::uint64_t* rng_state) const;
+  struct StageLogitsSlice {
+    int row_begin = 0;
+    int row_count = 0;
+    std::vector<std::int32_t> extra_ids;
+    std::vector<float> slice_logits;
+    std::vector<float> extra_logits;
+  };
+
+  StageLogitsSlice MakeStageSlice(Stage stage) const;
+
+  bool PrefillAndStageLogits(const std::vector<std::int32_t>& ids, Stage stage,
+                             StageLogitsSlice* out, std::string* error,
+                             const std::function<bool()>& is_cancelled);
+
+  bool StepStageLogits(std::int32_t token_id, Stage stage,
+                       StageLogitsSlice* out, std::string* error);
+
+  std::int32_t SampleTokenFromSlice(
+      StageLogitsSlice& sl, Stage stage, const StageSamplingConfig& cfg,
+      const std::vector<std::int32_t>& stage_history, int min_music_tokens,
+      std::uint64_t* rng_state) const;
 
   bool RunStage(Stage stage, const std::vector<std::int32_t>& prefix_ids,
                 std::vector<std::int32_t>* gen_ids, int limit,
                 const StageSamplingConfig& sampling, std::uint64_t seed,
                 int min_music_tokens, std::string* stop_reason,
                 std::int32_t* stop_token,
-                const std::function<bool()>& is_cancelled, std::string* error);
+                const std::function<bool()>& is_cancelled,
+                const LmProgressCallback& on_progress, std::string* error);
 
   Qwen35TowerConfig cfg_;
   LoopConfig loop_cfg_;

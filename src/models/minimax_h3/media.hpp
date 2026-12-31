@@ -72,7 +72,8 @@ struct DecodedReferenceVideo {
                                         DecodedReferenceVideo* out,
                                         std::string* error = nullptr,
                                         int max_short_edge = 0,
-                                        std::int64_t max_pixels = 0);
+                                        std::int64_t max_pixels = 0,
+                                        bool allow_upscale = false);
 
 struct DecodedReferenceAudio {
   int sample_rate{0};

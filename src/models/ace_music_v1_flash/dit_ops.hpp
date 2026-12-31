@@ -55,4 +55,9 @@ void LaunchOdeStepUpdateF32(const float* d_state, const float* d_vel,
                             float t_val, float* d_x0_out, float* d_eps_out,
                             std::size_t n, hipStream_t stream);
 
+/// Computes 256-element sinusoidal timestep embedding [cos(128), sin(128)]
+/// directly on device in BF16 (max_period=10000), avoiding host sync stalls.
+void LaunchTimestepSinCosBf16(float t_val, std::uint16_t* d_out_256,
+                              hipStream_t stream);
+
 }  // namespace gufo::models::ace_music_v1_flash

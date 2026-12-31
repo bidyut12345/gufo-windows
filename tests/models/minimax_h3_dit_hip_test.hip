@@ -1104,6 +1104,69 @@ void CheckApplyBf16WeightLoras() {
   CHECK(std::abs(ToFloat(weight[2]) - 1.0F) < 0.02F);
 }
 
+void CheckSparseAttentionMatchesDense() {
+  constexpr std::uint32_t kRows = 8209U;
+  constexpr std::uint32_t kHeads = 2U;
+  constexpr std::uint32_t kDim = 128U;
+  const std::size_t packed_count =
+      static_cast<std::size_t>(ops::PaddedRows(kRows)) * kHeads * kDim;
+  std::vector<std::uint16_t> q(packed_count, 0U);
+  std::vector<std::uint16_t> k(packed_count, 0U);
+  std::vector<std::uint16_t> v(packed_count, 0U);
+  for (std::uint32_t h = 0; h < kHeads; ++h) {
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+      for (std::uint32_t d = 0; d < kDim; ++d) {
+        const float qv =
+            0.35F * std::sin(static_cast<float>(r * 13U + d * 7U + h * 31U) *
+                             0.017F);
+        const float kv =
+            0.35F * std::cos(static_cast<float>(r * 11U + d * 5U + h * 19U) *
+                             0.019F) *
+            ops::kKeyScale;
+        const float vv =
+            std::sin(static_cast<float>(r * 3U + d * 17U + h * 23U) * 0.013F);
+        q[QueryIndex(kRows, h, r, d)] = ToBf16(qv);
+        k[QueryIndex(kRows, h, r, d)] = ToBf16(kv);
+        v[ValueIndex(kRows, h, r, d)] = ToBf16(vv);
+      }
+    }
+  }
+  DeviceArray<std::uint16_t> d_q(packed_count), d_k(packed_count),
+      d_pv(packed_count), d_dense(packed_count), d_sparse(packed_count);
+  CHECK(d_q.CopyFrom(q));
+  CHECK(d_k.CopyFrom(k));
+  CHECK(d_pv.CopyFrom(v));
+  ops::LaunchWmmaAttention(d_q.get(), d_k.get(), d_pv.get(), d_dense.get(),
+                           kRows, kHeads, nullptr);
+  const ops::SparseAttentionHints full_hints{
+      .protected_prefix_rows = kRows,
+      .force_dense = false,
+  };
+  ops::LaunchWmmaAttention(d_q.get(), d_k.get(), d_pv.get(), d_sparse.get(),
+                           kRows, kHeads, nullptr, full_hints);
+  CHECK(hipGetLastError() == hipSuccess);
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<std::uint16_t> dense_out(packed_count), sparse_out(packed_count);
+  CHECK(d_dense.CopyTo(dense_out));
+  CHECK(d_sparse.CopyTo(sparse_out));
+  bool exact = true;
+  for (std::uint32_t h = 0; h < kHeads && exact; ++h) {
+    for (std::uint32_t r = 0; r < kRows && exact; ++r) {
+      for (std::uint32_t d = 0; d < kDim; ++d) {
+        const std::size_t idx = PackedIndex(kRows, r, h * kDim + d);
+        if (dense_out[idx] != sparse_out[idx]) {
+          std::cerr << "Sparse/dense mismatch head=" << h << " row=" << r
+                    << " d=" << d << " dense=" << ToFloat(dense_out[idx])
+                    << " sparse=" << ToFloat(sparse_out[idx]) << '\n';
+          exact = false;
+          break;
+        }
+      }
+    }
+  }
+  CHECK(exact);
+}
+
 void CheckSparseAttentionHints28k() {
   constexpr std::uint32_t kRows = 28000U;
   constexpr std::uint32_t kHeads = 1U;
@@ -1608,6 +1671,7 @@ int CheckAnalytic() {
   CheckNativeAttention(33, 0.0F);
   CheckNativeAttention(65, 6.0F);
   CheckSparseAttentionOver65536Rows();
+  CheckSparseAttentionMatchesDense();
   CheckSparseAttentionHints28k();
   CheckRef2vaWmmaAttention();
   CheckVideoVaeConv();

@@ -165,6 +165,22 @@ __global__ void OdeStepUpdateF32Kernel(const float* __restrict__ state,
   }
 }
 
+__global__ void TimestepSinCosBf16Kernel(float t_val,
+                                         std::uint16_t* __restrict__ out_256) {
+  const int i = threadIdx.x;
+  if (i >= 128)
+    return;
+  constexpr float kNegLogMaxPeriod = -9.210340371976184f;  // -log(10000.0f)
+  const float freq =
+      expf(kNegLogMaxPeriod * static_cast<float>(i) / 128.0f);
+  const float arg = t_val * freq;
+  float s = 0.0f;
+  float c = 0.0f;
+  __sincosf(arg, &s, &c);
+  out_256[i] = F32ToBf(c);
+  out_256[128 + i] = F32ToBf(s);
+}
+
 }  // namespace
 
 void LaunchAddBiasBf16(std::uint16_t* d_y, const std::uint16_t* d_bias,
@@ -248,6 +264,12 @@ void LaunchOdeStepUpdateF32(const float* d_state, const float* d_vel,
     return;
   hipLaunchKernelGGL(OdeStepUpdateF32Kernel, dim3(GridFor(n)), dim3(kBlockSize),
                      0, stream, d_state, d_vel, t_val, d_x0_out, d_eps_out, n);
+}
+
+void LaunchTimestepSinCosBf16(float t_val, std::uint16_t* d_out_256,
+                              hipStream_t stream) {
+  hipLaunchKernelGGL(TimestepSinCosBf16Kernel, dim3(1), dim3(128), 0, stream,
+                     t_val, d_out_256);
 }
 
 }  // namespace gufo::models::ace_music_v1_flash

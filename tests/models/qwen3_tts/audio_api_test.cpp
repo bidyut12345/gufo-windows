@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <ranges>
 #include <semaphore>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "src/cli/serve/text_stream.hpp"
@@ -770,6 +772,119 @@ void TestConditioningCapabilities() {
         "unsupported instructions field fails closed");
 }
 
+void TestMusicJobs() {
+  std::binary_semaphore entered(0);
+  std::binary_semaphore release(0);
+  TtsService service(TtsServiceOptions{
+      .model_root = {},
+      .validate_model = false,
+      .sample_rate = 48000,
+      .conditioning =
+          gufo::ext::TtsConditioningCapabilities{
+              .unconditioned = true,
+              .require_voice = false,
+              .default_voice = "default",
+              .reference_audio = gufo::ext::TtsConditioningMode::kUnsupported,
+              .reference_presets = false,
+              .instructions = gufo::ext::TtsConditioningMode::kOptional,
+              .continuation = true,
+          },
+      .model_id = "ace-music-v1-flash",
+      .voices = {"default"},
+      .runner =
+          [&](const qwen3_tts::SynthesisRequest& request,
+              const qwen3_tts::CancellationCheck& cancelled,
+              qwen3_tts::SynthesisResult* result, std::string* error) {
+            if (request.on_progress) {
+              request.on_progress(
+                  {.stage = "music",
+                   .detail = "50/100 tokens",
+                   .progress = 0.5,
+                   .stage_progress = 0.5});
+            }
+            if (request.text == "wait") {
+              entered.release();
+              while (!cancelled()) {
+                if (release.try_acquire_for(std::chrono::milliseconds(5)))
+                  break;
+              }
+              if (cancelled()) {
+                if (error)
+                  *error = "cancelled";
+                return false;
+              }
+            }
+            result->sample_rate = 48000;
+            result->code_groups = 1;
+            result->codes = {1, 2, 3, 4};
+            result->sample_count = 4;
+            result->samples = {0.0F, 0.25F, -0.25F, 0.0F};
+            result->stereo_samples = {0.0F,  0.0F,  0.25F, -0.25F,
+                                      -0.25F, 0.25F, 0.0F,  0.0F};
+            result->session_id = "m1_deadbeef";
+            result->metadata_json = R"({"session_id":"m1_deadbeef","frames":4})";
+            return true;
+          },
+  });
+
+  const auto created = Send(
+      service, "POST", "/v1/audio/music/jobs",
+      R"({"model":"ace-music-v1-flash","input":"hello","instructions":"calm"})");
+  Check(created.status == 202, "music job creation returns 202");
+  const auto created_json = gufo::json::parse(created.body);
+  const std::string job_id = created_json.member_str("job_id");
+  Check(!job_id.empty(), "music job returns non-empty job_id");
+
+  gufo::json::Value status_json;
+  for (int i = 0; i < 200; ++i) {
+    const auto poll = Send(service, "GET", "/v1/audio/music/jobs/" + job_id);
+    Check(poll.status == 200, "music job poll returns 200");
+    status_json = gufo::json::parse(poll.body);
+    if (status_json.member_str("status") == "completed")
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  Check(status_json.member_str("status") == "completed" &&
+            status_json.member_str("session_id") == "m1_deadbeef",
+        "music job completes with session metadata");
+
+  const auto audio =
+      Send(service, "GET", "/v1/audio/music/jobs/" + job_id + "/audio");
+  Check(audio.status == 200 && audio.body.size() == 44 + 4 * 2 * 2 &&
+            audio.body.substr(0, 4) == "RIFF" &&
+            static_cast<unsigned char>(audio.body[22]) == 2,
+        "music job audio endpoint returns valid 2-channel stereo WAV");
+  Check(HasHeader(audio, "X-Gufo-Session-Id", "m1_deadbeef"),
+        "music job audio exposes session id header");
+
+  // Cancellation of an in-flight job.
+  const auto slow = Send(
+      service, "POST", "/v1/audio/music/jobs",
+      R"({"model":"ace-music-v1-flash","input":"wait","instructions":"calm"})");
+  Check(slow.status == 202, "slow music job returns 202");
+  const std::string slow_id = gufo::json::parse(slow.body).member_str("job_id");
+  entered.acquire();
+  const auto mid = Send(service, "GET", "/v1/audio/music/jobs/" + slow_id);
+  Check(mid.status == 200 &&
+            gufo::json::parse(mid.body).member_str("stage") == "music",
+        "in-flight job reports live progress stage");
+  Check(Send(service, "POST", "/v1/audio/music/jobs/" + slow_id + "/cancel")
+                .status == 200,
+        "cancel endpoint accepts active job");
+  std::string final_status;
+  for (int i = 0; i < 200; ++i) {
+    const auto poll = Send(service, "GET", "/v1/audio/music/jobs/" + slow_id);
+    final_status = gufo::json::parse(poll.body).member_str("status");
+    if (final_status == "cancelled")
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  Check(final_status == "cancelled", "cancelled job transitions to cancelled");
+  Check(Send(service, "GET", "/v1/audio/music/jobs/does-not-exist").status ==
+            404,
+        "unknown music job returns 404");
+}
+
 }  // namespace
 
 int main() {
@@ -783,6 +898,7 @@ int main() {
   TestInvalidWaveform();
   TestSampleRateAndDuration();
   TestConditioningCapabilities();
+  TestMusicJobs();
   std::cout << "PASS qwen3_tts_audio_api_test\n";
   return 0;
 }

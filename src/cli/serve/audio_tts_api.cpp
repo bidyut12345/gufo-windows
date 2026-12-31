@@ -23,6 +23,8 @@ namespace {
 
 constexpr std::string_view kSpeechPath = "/v1/audio/speech";
 constexpr std::string_view kVoicesPath = "/v1/audio/voices";
+constexpr std::string_view kMusicJobsPath = "/v1/audio/music/jobs";
+constexpr std::string_view kMusicJobsPrefix = "/v1/audio/music/jobs/";
 constexpr std::size_t kMaximumInputBytes = 16U << 10U;
 constexpr std::size_t kMaximumNewTokens = 32768;
 
@@ -113,19 +115,22 @@ void AppendU32(std::string* output, std::uint32_t value) {
   }
 }
 
-std::string EncodeWav(std::span<const float> samples,
-                      std::uint32_t sample_rate) {
-  constexpr std::uint16_t channels = 1;
+std::string EncodeWavWithChannels(std::span<const float> samples,
+                                  std::uint32_t sample_rate,
+                                  std::uint16_t channels, bool round_nearest) {
   constexpr std::uint16_t bits_per_sample = 16;
-  constexpr std::uint16_t block_align =
-      channels * (bits_per_sample / static_cast<std::uint16_t>(8));
-  const std::size_t maximum_samples =
-      std::numeric_limits<std::uint32_t>::max() / block_align;
-  if (sample_rate == 0 || samples.size() > maximum_samples) {
+  const std::uint16_t bytes_per_sample =
+      bits_per_sample / static_cast<std::uint16_t>(8);
+  const std::uint16_t block_align =
+      static_cast<std::uint16_t>(channels * bytes_per_sample);
+  const std::size_t maximum_values =
+      std::numeric_limits<std::uint32_t>::max() / bytes_per_sample;
+  if (sample_rate == 0 || channels == 0 || samples.size() > maximum_values ||
+      (samples.size() % channels) != 0) {
     return {};
   }
   const auto data_bytes =
-      static_cast<std::uint32_t>(samples.size() * block_align);
+      static_cast<std::uint32_t>(samples.size() * bytes_per_sample);
   std::string output;
   output.reserve(44U + data_bytes);
   output.append("RIFF", 4);
@@ -144,11 +149,29 @@ std::string EncodeWav(std::span<const float> samples,
     if (!std::isfinite(sample))
       return {};
     const float bounded = std::clamp(sample, -1.0F, 1.0F);
-    const auto pcm =
-        static_cast<std::int16_t>(bounded * static_cast<float>(32767));
+    const float scaled = bounded * static_cast<float>(32767);
+    const auto pcm = static_cast<std::int16_t>(
+        round_nearest ? std::lrintf(scaled) : static_cast<long>(scaled));
     AppendU16(&output, static_cast<std::uint16_t>(pcm));
   }
   return output;
+}
+
+std::string EncodeWav(std::span<const float> samples,
+                      std::uint32_t sample_rate) {
+  return EncodeWavWithChannels(samples, sample_rate, 1,
+                               /*round_nearest=*/false);
+}
+
+std::string EncodeResultWav(const ext::SynthesisResult& result) {
+  if (!result.stereo_samples.empty() &&
+      (result.stereo_samples.size() % 2U) == 0 &&
+      (result.sample_count == 0 ||
+       result.stereo_samples.size() == result.sample_count * 2U)) {
+    return EncodeWavWithChannels(result.stereo_samples, result.sample_rate, 2,
+                                 /*round_nearest=*/true);
+  }
+  return EncodeWav(result.samples, result.sample_rate);
 }
 
 HttpResponse Voices(TtsService& service) {
@@ -181,8 +204,15 @@ HttpResponse Voices(TtsService& service) {
   };
 }
 
-HttpResponse Speech(const HttpRequest& request, TtsService& service,
-                    bool validate_only = false) {
+struct ParsedSpeechRequest {
+  ext::SynthesisRequest synthesis;
+  bool pcm{false};
+  bool sse{false};
+};
+
+std::optional<HttpResponse> ParseSpeechRequest(const HttpRequest& request,
+                                               TtsService& service,
+                                               ParsedSpeechRequest* out) {
   json::Value body;
   try {
     body = json::parse(request.body);
@@ -448,7 +478,7 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                    : std::string("english");
   }
 
-  ext::SynthesisRequest synthesis{
+  out->synthesis = ext::SynthesisRequest{
       .text = input->str(),
       .speaker = selected_voice,
       .language = std::move(language),
@@ -466,8 +496,178 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
       .continuation_source_id = std::move(continuation_id),
       .cut_seconds = cut_seconds,
   };
+  out->pcm = pcm;
+  out->sse = sse;
+  return std::nullopt;
+}
+
+json::Value JobSnapshotJson(const TtsJobSnapshot& snap) {
+  json::Value root = json::Value::object();
+  root["job_id"] = snap.id;
+  root["status"] = snap.status;
+  root["stage"] = snap.stage;
+  root["detail"] = snap.detail;
+  root["progress"] = snap.progress;
+  root["stage_progress"] = snap.stage_progress;
+  root["elapsed_ms"] = snap.elapsed_ms;
+  if (!snap.error.empty())
+    root["error"] = snap.error;
+  if (!snap.session_id.empty())
+    root["session_id"] = snap.session_id;
+  if (snap.audio_bytes > 0)
+    root["audio_bytes"] = static_cast<std::int64_t>(snap.audio_bytes);
+  if (!snap.metadata_json.empty()) {
+    try {
+      root["metadata"] = json::parse(snap.metadata_json);
+    } catch (const std::exception&) {
+      root["metadata_json"] = snap.metadata_json;
+    }
+  }
+  return root;
+}
+
+HttpResponse HandleMusicJobs(const HttpRequest& request, TtsService& service) {
+  if (request.path == kMusicJobsPath) {
+    if (request.method != "POST") {
+      return Error(405, "Method Not Allowed", "use POST to create a music job",
+                   "method_not_allowed");
+    }
+    ParsedSpeechRequest parsed;
+    if (auto err = ParseSpeechRequest(request, service, &parsed))
+      return *err;
+    const std::string job_id = service.SubmitAsyncJob(
+        std::move(parsed.synthesis),
+        [](const ext::SynthesisResult& res) { return EncodeResultWav(res); });
+    json::Value body = json::Value::object();
+    body["job_id"] = job_id;
+    body["status"] = "queued";
+    return {
+        .status = 202,
+        .reason = "Accepted",
+        .body = body.dump(),
+        .headers = {{"Cache-Control", "no-store"}},
+        .streaming_body = {},
+    };
+  }
+
+  const std::string_view tail =
+      std::string_view(request.path).substr(kMusicJobsPrefix.size());
+  const std::size_t slash = tail.find('/');
+  const std::string_view job_id =
+      (slash == std::string_view::npos) ? tail : tail.substr(0, slash);
+  const std::string_view sub =
+      (slash == std::string_view::npos) ? std::string_view{}
+                                        : tail.substr(slash + 1);
+  if (job_id.empty()) {
+    return Error(404, "Not Found", "missing music job id", "not_found");
+  }
+
+  if (sub.empty()) {
+    if (request.method == "GET") {
+      const auto snap = service.GetAsyncJob(job_id);
+      if (!snap.has_value()) {
+        return Error(404, "Not Found", "music job not found", "not_found");
+      }
+      return {
+          .status = 200,
+          .reason = "OK",
+          .body = JobSnapshotJson(*snap).dump(),
+          .headers = {{"Cache-Control", "no-store"}},
+          .streaming_body = {},
+      };
+    }
+    if (request.method == "DELETE") {
+      if (!service.CancelAsyncJob(job_id, /*remove=*/true)) {
+        return Error(404, "Not Found", "music job not found", "not_found");
+      }
+      json::Value body = json::Value::object();
+      body["job_id"] = std::string(job_id);
+      body["status"] = "cancelled";
+      return {
+          .status = 200,
+          .reason = "OK",
+          .body = body.dump(),
+          .headers = {{"Cache-Control", "no-store"}},
+          .streaming_body = {},
+      };
+    }
+    return Error(405, "Method Not Allowed", "unsupported method on music job",
+                 "method_not_allowed");
+  }
+
+  if (sub == "cancel") {
+    if (request.method != "POST") {
+      return Error(405, "Method Not Allowed", "use POST to cancel a music job",
+                   "method_not_allowed");
+    }
+    if (!service.CancelAsyncJob(job_id, /*remove=*/false)) {
+      return Error(404, "Not Found", "music job not found", "not_found");
+    }
+    json::Value body = json::Value::object();
+    body["job_id"] = std::string(job_id);
+    body["status"] = "cancelling";
+    return {
+        .status = 200,
+        .reason = "OK",
+        .body = body.dump(),
+        .headers = {{"Cache-Control", "no-store"}},
+        .streaming_body = {},
+    };
+  }
+
+  if (sub == "audio") {
+    if (request.method != "GET") {
+      return Error(405, "Method Not Allowed", "use GET to download job audio",
+                   "method_not_allowed");
+    }
+    auto hit = service.GetAsyncJobAudio(job_id);
+    if (!hit.has_value()) {
+      const auto snap = service.GetAsyncJob(job_id);
+      if (!snap.has_value()) {
+        return Error(404, "Not Found", "music job not found", "not_found");
+      }
+      return Error(409, "Conflict",
+                   "music job audio is not ready (status=" + snap->status + ")",
+                   "job_not_ready");
+    }
+    const auto& snap = hit->first;
+    std::vector<std::pair<std::string, std::string>> headers{
+        {"Content-Type", "audio/wav"},
+        {"Cache-Control", "no-store"},
+        {"X-Gufo-Schema", std::string(kAudioTtsApiSchema)},
+        {"X-Gufo-TTS-Backend", service.backend_name()},
+        {"X-Gufo-Codec-Steps", std::to_string(snap.codec_steps)},
+    };
+    if (!snap.session_id.empty()) {
+      headers.emplace_back("X-Gufo-Session-Id",
+                           SanitizeHeaderValue(snap.session_id));
+    }
+    if (!snap.metadata_json.empty()) {
+      headers.emplace_back("X-Gufo-Music-Meta",
+                           SanitizeHeaderValue(snap.metadata_json));
+    }
+    return {
+        .status = 200,
+        .reason = "OK",
+        .body = std::move(hit->second),
+        .headers = std::move(headers),
+        .streaming_body = {},
+    };
+  }
+
+  return Error(404, "Not Found", "unknown music job sub-route", "not_found");
+}
+
+HttpResponse Speech(const HttpRequest& request, TtsService& service,
+                    bool validate_only = false) {
+  ParsedSpeechRequest parsed;
+  if (auto err = ParseSpeechRequest(request, service, &parsed))
+    return *err;
   if (validate_only)
     return {};
+  auto& synthesis = parsed.synthesis;
+  const bool pcm = parsed.pcm;
+  const bool sse = parsed.sse;
   if (pcm) {
     auto log = std::make_shared<HttpResponse::StreamLog>();
     HttpResponse response;
@@ -557,7 +757,7 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                                  : "generation_failed";
     return Error(500, "Internal Server Error", std::move(error), code);
   }
-  std::string wav = EncodeWav(result.samples, result.sample_rate);
+  std::string wav = EncodeResultWav(result);
   if (wav.empty()) {
     return Error(500, "Internal Server Error",
                  "Qwen3-TTS produced invalid audio", "invalid_audio");
@@ -606,7 +806,8 @@ HttpResponse ValidateAudioTtsRequest(const HttpRequest& request,
 }
 
 bool IsAudioTtsApiPath(std::string_view path) noexcept {
-  return path == kSpeechPath || path == kVoicesPath;
+  return path == kSpeechPath || path == kVoicesPath ||
+         path == kMusicJobsPath || path.starts_with(kMusicJobsPrefix);
 }
 
 HttpResponse HandleAudioTtsApiRequest(const HttpRequest& request,
@@ -616,6 +817,10 @@ HttpResponse HandleAudioTtsApiRequest(const HttpRequest& request,
   }
   if (request.path == kSpeechPath && request.method == "POST") {
     return Speech(request, service);
+  }
+  if (request.path == kMusicJobsPath ||
+      request.path.starts_with(kMusicJobsPrefix)) {
+    return HandleMusicJobs(request, service);
   }
   return Error(405, "Method Not Allowed",
                "HTTP method is not supported for this audio endpoint",

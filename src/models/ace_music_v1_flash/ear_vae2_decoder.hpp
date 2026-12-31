@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,9 @@ public:
   /// reference.
   bool Decode(const float* latent_frames_by_128, int total_frames,
               std::vector<float>* stereo_interleaved_out,
-              std::string* error = nullptr);
+              std::string* error = nullptr,
+              const std::function<bool()>& is_cancelled = {},
+              const std::function<void(int done, int total)>& on_progress = {});
 
   bool IsLoaded() const noexcept { return loaded_; }
 

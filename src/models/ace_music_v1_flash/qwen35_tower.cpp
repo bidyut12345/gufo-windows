@@ -67,6 +67,23 @@ void Qwen35Cache::Reset() {
 bool Qwen35Tower::UploadBf16(const SafetensorsFile& sf, const std::string& name,
                              DeviceBuffer<std::uint16_t>* dst,
                              std::string* error) {
+  const TensorInfo* info = sf.GetInfo(name);
+  if (info == nullptr) {
+    if (error != nullptr)
+      *error = "missing tensor '" + name + "'";
+    return false;
+  }
+  const std::size_t n = info->NumElements();
+  if (info->dtype == "BF16") {
+    const std::uint8_t* src = sf.TensorData(*info);
+    if (src == nullptr || info->data_size != n * sizeof(std::uint16_t)) {
+      if (error != nullptr)
+        *error = "invalid BF16 tensor payload for " + name;
+      return false;
+    }
+    return dst->UploadAsync(reinterpret_cast<const std::uint16_t*>(src), n,
+                            HipContext::Instance().stream(), error);
+  }
   std::vector<std::uint16_t> buf;
   if (!sf.ReadBf16(name, &buf, error))
     return false;
@@ -218,7 +235,11 @@ bool Qwen35Tower::EnsureWorkspaces(int seq, std::string* error) {
                                    error) &&
          ws_mlp_act_.EnsureCapacity(static_cast<std::size_t>(seq) * inter,
                                     error) &&
-         ws_mlp_out_.EnsureCapacity(static_cast<std::size_t>(seq) * h, error);
+         ws_mlp_out_.EnsureCapacity(static_cast<std::size_t>(seq) * h, error) &&
+         ws_attn_split_.EnsureCapacity(
+             static_cast<std::size_t>(cfg_.num_attention_heads) * 32U *
+                 static_cast<std::size_t>(cfg_.head_dim + 2),
+             error);
 }
 
 bool Qwen35Tower::EmbedTokens(const std::int32_t* host_ids, int seq,
@@ -227,6 +248,12 @@ bool Qwen35Tower::EmbedTokens(const std::int32_t* host_ids, int seq,
     if (error != nullptr)
       *error = "EmbedTokens called on tower without embeddings";
     return false;
+  }
+  if (seq == 1) {
+    LaunchEmbedLookupSingleBf16(embed_tokens_.data(), host_ids[0], d_hidden_out,
+                                cfg_.hidden_size,
+                                HipContext::Instance().stream());
+    return true;
   }
   if (!ws_ids_.Upload(host_ids, static_cast<std::size_t>(seq), error))
     return false;
@@ -332,11 +359,11 @@ bool Qwen35Tower::Forward(std::uint16_t* d_hidden, int seq, int pos_offset,
         total_kv = cache->past_len + seq;
         q_offset = cache->past_len;
       }
-      LaunchFullAttentionGatedBf16(ws_q_.data(), k_src, v_src, ws_gate_.data(),
-                                   ws_attn_out_.data(), seq, total_kv, q_offset,
-                                   cfg_.num_attention_heads,
-                                   cfg_.num_key_value_heads, cfg_.head_dim,
-                                   opts_.is_causal, hip.stream());
+      LaunchFullAttentionGatedBf16(
+          ws_q_.data(), k_src, v_src, ws_gate_.data(), ws_attn_out_.data(), seq,
+          total_kv, q_offset, cfg_.num_attention_heads,
+          cfg_.num_key_value_heads, cfg_.head_dim, opts_.is_causal,
+          hip.stream(), ws_attn_split_.data());
       if (!hip.LinearBf16(ws_attn_out_.data(), layer.o_proj_w.data(),
                           ws_mixed_.data(), seq, q_dim, h, 0.0f, error)) {
         return false;
@@ -460,29 +487,72 @@ bool Qwen35Tower::Forward(std::uint16_t* d_hidden, int seq, int pos_offset,
 bool Qwen35Tower::ComputeLastLogits(const std::uint16_t* d_last_normed_hidden,
                                     std::vector<float>* logits_out,
                                     std::string* error) {
+  std::vector<float> unused_extra;
+  return ComputeLastLogitsSlice(d_last_normed_hidden, 0, cfg_.vocab_size, {},
+                                logits_out, &unused_extra, error);
+}
+
+bool Qwen35Tower::ComputeLastLogitsSlice(
+    const std::uint16_t* d_last_normed_hidden, int row_begin, int row_count,
+    const std::vector<std::int32_t>& extra_rows,
+    std::vector<float>* slice_logits_out, std::vector<float>* extra_logits_out,
+    std::string* error) {
   if (!has_embed_) {
     if (error != nullptr)
       *error = "no tied embedding table for ComputeLastLogits";
     return false;
   }
-  if (!ws_logits_f32_.EnsureCapacity(static_cast<std::size_t>(cfg_.vocab_size),
-                                     error)) {
+  if (row_begin < 0 || row_count < 0 || row_begin + row_count > cfg_.vocab_size) {
+    if (error != nullptr)
+      *error = "invalid vocabulary slice for ComputeLastLogitsSlice";
+    return false;
+  }
+  const std::size_t n_extra = extra_rows.size();
+  const std::size_t total = static_cast<std::size_t>(row_count) + n_extra;
+  if (!ws_logits_f32_.EnsureCapacity(total, error)) {
     return false;
   }
   auto& hip = HipContext::Instance();
-  if (!hip.LinearBf16ToF32(d_last_normed_hidden, embed_tokens_.data(),
-                           ws_logits_f32_.data(), 1, cfg_.hidden_size,
-                           cfg_.vocab_size, 0.0f, error)) {
-    return false;
+  const int h = cfg_.hidden_size;
+  if (row_count > 0) {
+    const std::uint16_t* slice_w =
+        embed_tokens_.data() + static_cast<std::size_t>(row_begin) * h;
+    if (!hip.LinearBf16ToF32(d_last_normed_hidden, slice_w,
+                             ws_logits_f32_.data(), 1, h, row_count, 0.0f,
+                             error)) {
+      return false;
+    }
   }
-  logits_out->resize(static_cast<std::size_t>(cfg_.vocab_size));
+  for (std::size_t k = 0; k < n_extra; ++k) {
+    const std::int32_t rid = extra_rows[k];
+    if (rid < 0 || rid >= cfg_.vocab_size) {
+      if (error != nullptr)
+        *error = "extra row ID out of vocab range";
+      return false;
+    }
+    const std::uint16_t* row_w =
+        embed_tokens_.data() + static_cast<std::size_t>(rid) * h;
+    if (!hip.LinearBf16ToF32(
+            d_last_normed_hidden, row_w,
+            ws_logits_f32_.data() + static_cast<std::size_t>(row_count) + k, 1,
+            h, 1, 0.0f, error)) {
+      return false;
+    }
+  }
   const hipError_t sync_err = hipStreamSynchronize(hip.stream());
   if (sync_err != hipSuccess) {
     if (error != nullptr)
       *error = "ComputeLastLogits hipStreamSynchronize failed";
     return false;
   }
-  return ws_logits_f32_.Download(logits_out->data(), logits_out->size(), error);
+  std::vector<float> tmp(total);
+  if (!ws_logits_f32_.Download(tmp.data(), total, error))
+    return false;
+  slice_logits_out->assign(tmp.begin(),
+                           tmp.begin() + static_cast<std::ptrdiff_t>(row_count));
+  extra_logits_out->assign(tmp.begin() + static_cast<std::ptrdiff_t>(row_count),
+                           tmp.end());
+  return true;
 }
 
 }  // namespace gufo::models::ace_music_v1_flash

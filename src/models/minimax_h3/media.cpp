@@ -215,7 +215,8 @@ bool WriteSynchronizedMp4(const std::filesystem::path& path,
 
 bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
                           DecodedReferenceVideo* out, std::string* error,
-                          int max_short_edge, std::int64_t max_pixels) {
+                          int max_short_edge, std::int64_t max_pixels,
+                          bool allow_upscale) {
   if (path.empty() || max_frames < 5 || out == nullptr) {
     return SetError(error,
                     "invalid MiniMax H3 reference video decode arguments");
@@ -250,13 +251,20 @@ bool DecodeReferenceVideo(const std::filesystem::path& path, int max_frames,
                     "FFprobe could not determine reference video dimensions");
   }
   constexpr std::int64_t kMinVisionPixels = 65536;
-  const int effective_short_edge =
+  int effective_short_edge =
       max_short_edge > 0 ? std::clamp(max_short_edge, 256, kH3CanvasShortEdge)
                          : kH3CanvasShortEdge;
-  const std::int64_t effective_pixel_budget =
+  std::int64_t effective_pixel_budget =
       max_pixels > 0
           ? std::clamp(max_pixels, kMinVisionPixels, kH3CanvasPixelBudget)
           : kH3CanvasPixelBudget;
+  if (!allow_upscale) {
+    const int src_short = std::max(256, std::min(src_w, src_h));
+    const std::int64_t src_pixels = std::max<std::int64_t>(
+        kMinVisionPixels, static_cast<std::int64_t>(src_w) * src_h);
+    effective_short_edge = std::min(effective_short_edge, src_short);
+    effective_pixel_budget = std::min(effective_pixel_budget, src_pixels);
+  }
   const auto canvas = ResolveCanvasSize(src_w, src_h, effective_short_edge,
                                         effective_pixel_budget, error);
   if (!canvas.has_value()) {

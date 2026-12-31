@@ -82,6 +82,16 @@ public:
                          std::vector<float>* logits_out,
                          std::string* error = nullptr);
 
+  /// Computes tied LM logits only for contiguous vocabulary slice
+  /// [row_begin .. row_begin + row_count) plus optional extra row IDs (e.g.
+  /// EOS/im_end), avoiding wasted bandwidth on masked-out tokens.
+  bool ComputeLastLogitsSlice(const std::uint16_t* d_last_normed_hidden,
+                              int row_begin, int row_count,
+                              const std::vector<std::int32_t>& extra_rows,
+                              std::vector<float>* slice_logits_out,
+                              std::vector<float>* extra_logits_out,
+                              std::string* error = nullptr);
+
   const Qwen35TowerConfig& config() const noexcept { return cfg_; }
   const std::vector<int>& layout() const noexcept { return layout_; }
   int HiddenSize() const noexcept { return cfg_.hidden_size; }
@@ -163,6 +173,7 @@ private:
   DeviceBuffer<std::uint16_t> ws_mlp_act_;
   DeviceBuffer<std::uint16_t> ws_mlp_out_;
   DeviceBuffer<float> ws_logits_f32_;
+  DeviceBuffer<float> ws_attn_split_;
   DeviceBuffer<std::uint16_t> ws_loop_proj_;
   DeviceBuffer<std::uint16_t> ws_loop_write_;
 };

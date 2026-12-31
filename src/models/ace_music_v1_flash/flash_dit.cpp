@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 
 #include "dit_ops.hpp"
 #include "qwen35_loop_lm.hpp"
@@ -146,6 +147,23 @@ std::vector<float> GenerateThreefryNoise(int frames, std::uint64_t seed) {
 bool FlashDit::UploadBf16(const SafetensorsFile& sf, const std::string& name,
                           DeviceBuffer<std::uint16_t>* dst,
                           std::string* error) {
+  const TensorInfo* info = sf.GetInfo(name);
+  if (info == nullptr) {
+    if (error != nullptr)
+      *error = "missing tensor '" + name + "'";
+    return false;
+  }
+  const std::size_t n = info->NumElements();
+  if (info->dtype == "BF16") {
+    const std::uint8_t* src = sf.TensorData(*info);
+    if (src == nullptr || info->data_size != n * sizeof(std::uint16_t)) {
+      if (error != nullptr)
+        *error = "invalid BF16 tensor payload for " + name;
+      return false;
+    }
+    return dst->UploadAsync(reinterpret_cast<const std::uint16_t*>(src), n,
+                            HipContext::Instance().stream(), error);
+  }
   std::vector<std::uint16_t> buf;
   if (!sf.ReadBf16(name, &buf, error))
     return false;
@@ -157,14 +175,20 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
   loaded_ = false;
   cfg_ = cfg;
 
-  if (!tokenizer_.Load(dit_dir + "/tokenizer/tokenizer.json",
-                       {.letter_allows_marks = false}, error)) {
-    return false;
-  }
+  // Overlap 12.8 MB DiT tokenizer JSON parsing with mmap prefaulting and GPU
+  // weight uploads.
+  std::string tok_err;
+  auto tok_future = std::async(std::launch::async, [&]() {
+    return tokenizer_.Load(dit_dir + "/tokenizer/tokenizer.json",
+                           {.letter_allows_marks = false}, &tok_err);
+  });
 
   SafetensorsFile sf;
-  if (!sf.Open(dit_dir + "/weights.safetensors", error))
+  if (!sf.Open(dit_dir + "/weights.safetensors", error)) {
+    (void)tok_future.get();
     return false;
+  }
+  sf.Prefault();
 
   Qwen35Tower::LoadOptions popts;
   popts.prefix = "prompt_encoder.transformer.";
@@ -172,8 +196,10 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
   popts.embed_key = "prompt_encoder.embed_tokens.weight";
   popts.is_causal = true;
   popts.bidirectional_gdn = false;
-  if (!prompt_enc_.Load(sf, cfg_.text_tower, popts, error))
+  if (!prompt_enc_.Load(sf, cfg_.text_tower, popts, error)) {
+    (void)tok_future.get();
     return false;
+  }
 
   Qwen35Tower::LoadOptions lopts;
   lopts.prefix = "lyrics_encoder.transformer.";
@@ -181,8 +207,10 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
   lopts.embed_key = "lyrics_encoder.embed_tokens.weight";
   lopts.is_causal = true;
   lopts.bidirectional_gdn = false;
-  if (!lyrics_enc_.Load(sf, cfg_.text_tower, lopts, error))
+  if (!lyrics_enc_.Load(sf, cfg_.text_tower, lopts, error)) {
+    (void)tok_future.get();
     return false;
+  }
 
   Qwen35Tower::LoadOptions bopts;
   bopts.prefix = "model.transformer.";
@@ -190,37 +218,53 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
   bopts.embed_key = "";
   bopts.is_causal = false;
   bopts.bidirectional_gdn = true;
-  if (!backbone_.Load(sf, cfg_.tower, bopts, error))
+  if (!backbone_.Load(sf, cfg_.tower, bopts, error)) {
+    (void)tok_future.get();
     return false;
+  }
 
-  if (!sf.ReadFloat32("silence_latents", &silence_host_f32_, error))
+  if (!sf.ReadFloat32("silence_latents", &silence_host_f32_, error)) {
+    (void)tok_future.get();
     return false;
+  }
   silence_len_ = static_cast<int>(silence_host_f32_.size() / kLatentDim);
   if (silence_len_ <= 0) {
+    (void)tok_future.get();
     if (error != nullptr)
       *error = "invalid silence_latents in dit/weights.safetensors";
     return false;
   }
 
   // Split model.proj_in.weight [2048, 8192, 1] into target [2048, 2048] +
-  // static [2048, 6144].
+  // static [2048, 6144] directly from mapped weights.
   const int h = cfg_.tower.hidden_size;
   {
-    std::vector<std::uint16_t> pin;
-    if (!sf.ReadBf16("model.proj_in.weight", &pin, error))
-      return false;
+    const TensorInfo* pin_info = sf.GetInfo("model.proj_in.weight");
+    const std::uint16_t* pin_ptr = nullptr;
+    std::vector<std::uint16_t> pin_fallback;
+    if (pin_info != nullptr && pin_info->dtype == "BF16" &&
+        sf.TensorData(*pin_info) != nullptr) {
+      pin_ptr = reinterpret_cast<const std::uint16_t*>(sf.TensorData(*pin_info));
+    } else {
+      if (!sf.ReadBf16("model.proj_in.weight", &pin_fallback, error)) {
+        (void)tok_future.get();
+        return false;
+      }
+      pin_ptr = pin_fallback.data();
+    }
     std::vector<std::uint16_t> pin_tgt(static_cast<std::size_t>(h) * h);
     std::vector<std::uint16_t> pin_stat(static_cast<std::size_t>(h) * (3 * h));
     for (int r = 0; r < h; ++r) {
       std::memcpy(pin_tgt.data() + static_cast<std::size_t>(r) * h,
-                  pin.data() + static_cast<std::size_t>(r) * (4 * h),
+                  pin_ptr + static_cast<std::size_t>(r) * (4 * h),
                   static_cast<std::size_t>(h) * sizeof(std::uint16_t));
       std::memcpy(pin_stat.data() + static_cast<std::size_t>(r) * (3 * h),
-                  pin.data() + static_cast<std::size_t>(r) * (4 * h) + h,
+                  pin_ptr + static_cast<std::size_t>(r) * (4 * h) + h,
                   static_cast<std::size_t>(3 * h) * sizeof(std::uint16_t));
     }
     if (!proj_in_target_w_.Upload(pin_tgt.data(), pin_tgt.size(), error) ||
         !proj_in_static_w_.Upload(pin_stat.data(), pin_stat.size(), error)) {
+      (void)tok_future.get();
       return false;
     }
   }
@@ -228,18 +272,31 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
   // Transpose model.proj_out.weight [2048, 2048, 1] because FlowText2Music uses
   // weight[:,:,0].T.
   {
-    std::vector<std::uint16_t> pout;
-    if (!sf.ReadBf16("model.proj_out.weight", &pout, error))
-      return false;
+    const TensorInfo* pout_info = sf.GetInfo("model.proj_out.weight");
+    const std::uint16_t* pout_ptr = nullptr;
+    std::vector<std::uint16_t> pout_fallback;
+    if (pout_info != nullptr && pout_info->dtype == "BF16" &&
+        sf.TensorData(*pout_info) != nullptr) {
+      pout_ptr =
+          reinterpret_cast<const std::uint16_t*>(sf.TensorData(*pout_info));
+    } else {
+      if (!sf.ReadBf16("model.proj_out.weight", &pout_fallback, error)) {
+        (void)tok_future.get();
+        return false;
+      }
+      pout_ptr = pout_fallback.data();
+    }
     std::vector<std::uint16_t> pout_t(static_cast<std::size_t>(h) * h);
     for (int r = 0; r < h; ++r) {
       for (int c = 0; c < h; ++c) {
         pout_t[static_cast<std::size_t>(c) * h + r] =
-            pout[static_cast<std::size_t>(r) * h + c];
+            pout_ptr[static_cast<std::size_t>(r) * h + c];
       }
     }
-    if (!proj_out_w_t_.Upload(pout_t.data(), pout_t.size(), error))
+    if (!proj_out_w_t_.Upload(pout_t.data(), pout_t.size(), error)) {
+      (void)tok_future.get();
       return false;
+    }
   }
 
   if (!UploadBf16(sf, "model.proj_in.bias", &proj_in_b_, error) ||
@@ -268,11 +325,27 @@ bool FlashDit::Load(const std::string& dit_dir, const DitConfig& cfg,
                   &music_token_proj_w_, error) ||
       !UploadBf16(sf, "model.vocal_ref_encoder.null_token", &null_token_,
                   error)) {
+    (void)tok_future.get();
     return false;
   }
 
   if (const TensorInfo* ti = sf.GetInfo("model.embeddings.time_embed.weight")) {
     time_embed_rows_ = static_cast<int>(ti->shape[0]);
+  }
+
+  const hipError_t sync_err =
+      hipStreamSynchronize(HipContext::Instance().stream());
+  sf.ReleasePages();
+  if (!tok_future.get()) {
+    if (error != nullptr)
+      *error = tok_err;
+    return false;
+  }
+  if (sync_err != hipSuccess) {
+    if (error != nullptr)
+      *error = std::string("DiT load hipStreamSynchronize failed: ") +
+               hipGetErrorString(sync_err);
+    return false;
   }
 
   // Precompute timestep sinusoidal frequencies (dim=256, half=128,
@@ -520,16 +593,10 @@ bool FlashDit::RunPreparedStep(const PreparedWindow& win,
     return false;
   }
 
-  // 1. Timestep embedding [1, 2048]
-  std::vector<std::uint16_t> t_freq_bf16(256);
-  for (int i = 0; i < 128; ++i) {
-    const float arg = t_val * t_freqs_[static_cast<std::size_t>(i)];
-    t_freq_bf16[static_cast<std::size_t>(i)] = Float32ToBf16(std::cos(arg));
-    t_freq_bf16[static_cast<std::size_t>(128 + i)] =
-        Float32ToBf16(std::sin(arg));
-  }
-  if (!ws_t_freq_.Upload(t_freq_bf16.data(), 256, error) ||
-      !hip.LinearBf16(ws_t_freq_.data(), t_mlp0_w_.data(), ws_t_mid_.data(), 1,
+  // 1. Timestep embedding [1, 2048] computed directly on device to keep the
+  // entire ODE window fully asynchronous without host-GPU sync stalls.
+  LaunchTimestepSinCosBf16(t_val, ws_t_freq_.data(), hip.stream());
+  if (!hip.LinearBf16(ws_t_freq_.data(), t_mlp0_w_.data(), ws_t_mid_.data(), 1,
                       256, h, 0.0f, error)) {
     return false;
   }
@@ -646,7 +713,8 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
                                std::string* error,
                                const std::function<bool()>& is_cancelled,
                                const float* prefix_latents, int prefix_frames,
-                               bool redo_boundary) {
+                               bool redo_boundary,
+                               const DitProgressCallback& on_progress) {
   if (!loaded_ || music_tokens.empty()) {
     if (error != nullptr)
       *error = "FlashDit invalid state or empty music_tokens";
@@ -703,6 +771,13 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
       1 + (rem_span > kWindowFrames
                ? (rem_span - kWindowFrames + kHopFrames - 1) / kHopFrames
                : 0);
+  const auto t_dit0 = std::chrono::steady_clock::now();
+  if (on_progress)
+    on_progress(0, total_wins, 0, intervals);
+  std::fprintf(stderr,
+               "[ace-music-v1-flash] dit start frames=%d windows=%d steps=%d\n",
+               total_frames, total_wins, intervals);
+  std::fflush(stderr);
   int win_idx = 0;
   while (start < total_frames) {
     if (is_cancelled && is_cancelled()) {
@@ -720,11 +795,6 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
     const std::size_t n_lat = static_cast<std::size_t>(w_frames) * kLatentDim;
 
     const auto tw0 = std::chrono::steady_clock::now();
-    std::fprintf(stderr,
-                 "[ace-music-v1-flash] dit window %d/%d frames=[%d..%d) "
-                 "locked=%d redo=%d steps=%d\n",
-                 win_idx + 1, total_wins, start, end, locked, redo, intervals);
-    std::fflush(stderr);
 
     PreparedWindow win;
     if (!PrepareWindow(music_tokens.data() + start, w_frames, w_frames,
@@ -737,7 +807,8 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
     const std::uint64_t win_seed = seed + static_cast<std::uint64_t>(win_idx);
     const auto noise_full = GenerateThreefryNoise(kWindowFrames, win_seed);
 
-    if (!ws_x0_.EnsureCapacity(n_lat, error) || !ws_x0_.Zero(error) ||
+    if (!ws_x0_.EnsureCapacity(n_lat, error) ||
+        !ws_x0_.ZeroAsync(hip.stream(), error) ||
         !ws_eps_.Upload(noise_full.data(), n_lat, error) ||
         !ws_noise_.Upload(noise_full.data(), n_lat, error) ||
         !ws_state_.EnsureCapacity(n_lat, error) ||
@@ -755,14 +826,12 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
     }
 
     // Midpoint integration over [grid[i], grid[i+1]].
-    const int log_stride = (intervals <= 24) ? 1 : std::max(1, intervals / 16);
     for (int step_i = 0; step_i < intervals; ++step_i) {
       if (is_cancelled && is_cancelled()) {
         if (error != nullptr)
           *error = "cancelled";
         return false;
       }
-      const auto ts0 = std::chrono::steady_clock::now();
       const float t_start = grid[static_cast<std::size_t>(step_i)];
       const float t_end = grid[static_cast<std::size_t>(step_i + 1)];
       const float t_mid = 0.5f * (t_start + t_end);
@@ -790,17 +859,8 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
       LaunchOdeStepUpdateF32(ws_state_.data(), ws_v2_.data(), t_start,
                              ws_x0_.data(), ws_eps_.data(), n_lat,
                              hip.stream());
-      if (((step_i + 1) % log_stride == 0) || step_i + 1 == intervals) {
-        const auto ts1 = std::chrono::steady_clock::now();
-        std::fprintf(
-            stderr,
-            "[ace-music-v1-flash] dit window %d/%d step %d/%d "
-            "(t=%.3f->%.3f) step_ms=%lld elapsed=%.1fs\n",
-            win_idx + 1, total_wins, step_i + 1, intervals, t_start, t_end,
-            std::chrono::duration_cast<std::chrono::milliseconds>(ts1 - ts0)
-                .count(),
-            std::chrono::duration<double>(ts1 - tw0).count());
-        std::fflush(stderr);
+      if (on_progress && ((step_i + 1) % 4 == 0 || step_i + 1 == intervals)) {
+        on_progress(win_idx, total_wins, step_i + 1, intervals);
       }
     }
 
@@ -809,23 +869,36 @@ bool FlashDit::GenerateLatents(const std::vector<std::int32_t>& music_tokens,
         *error = "GenerateLatents hipStreamSynchronize failed";
       return false;
     }
+    const auto tw1 = std::chrono::steady_clock::now();
+    const double win_ms =
+        std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    const double elapsed =
+        std::max(1e-3, std::chrono::duration<double>(tw1 - t_dit0).count());
+    const int done_wins = win_idx + 1;
+    const double pct = 100.0 * static_cast<double>(done_wins) / total_wins;
+    const double eta =
+        (done_wins < total_wins)
+            ? elapsed * static_cast<double>(total_wins - done_wins) / done_wins
+            : 0.0;
     std::fprintf(stderr,
-                 "[ace-music-v1-flash] dit window %d/%d done (%lld ms)\n",
-                 win_idx + 1, total_wins,
-                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - tw0)
-                     .count());
+                 "[ace-music-v1-flash] dit window %d/%d (%.0f%%) "
+                 "frames=[%d..%d) %.0f ms eta=%.0fs\n",
+                 done_wins, total_wins, pct, start, end, win_ms, eta);
     std::fflush(stderr);
+    if (on_progress)
+      on_progress(done_wins, total_wins, intervals, intervals);
     std::vector<float> win_result(n_lat);
     if (!ws_x0_.Download(win_result.data(), n_lat, error))
       return false;
 
-    // Cross-fade editable overlap [locked .. overlap) and copy new frames
-    // [overlap .. w_frames).
+    // Smooth raised-cosine cross-fade editable overlap [locked .. overlap) and
+    // copy new frames [overlap .. w_frames).
     for (int f = locked; f < overlap; ++f) {
-      const float alpha = (redo > 1) ? static_cast<float>(f - locked) /
-                                           static_cast<float>(redo - 1)
-                                     : 1.0f;
+      const double u =
+          (redo > 1)
+              ? static_cast<double>(f - locked) / static_cast<double>(redo - 1)
+              : 1.0;
+      const float alpha = static_cast<float>(0.5 * (1.0 - std::cos(kPi * u)));
       const std::size_t g_off =
           static_cast<std::size_t>(start + f) * kLatentDim;
       const std::size_t l_off = static_cast<std::size_t>(f) * kLatentDim;

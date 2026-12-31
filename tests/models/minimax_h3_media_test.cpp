@@ -237,23 +237,44 @@ int main() {
                             &error)) {
     Fail(error);
   }
+  gufo::minimax_h3::DecodedReferenceVideo decoded_native;
+  if (!gufo::minimax_h3::DecodeReferenceVideo(ref_mp4, 5, &decoded_native,
+                                              &error, 768, 768LL * 1344LL)) {
+    Fail(error);
+  }
+  if (decoded_native.width != 640 || decoded_native.height != 352 ||
+      decoded_native.frame_count != 5) {
+    Fail("DecodeReferenceVideo upscaled 640x360 source instead of keeping "
+         "native 640x352 budget");
+  }
+  gufo::minimax_h3::DecodedReferenceVideo decoded_downscaled;
+  if (!gufo::minimax_h3::DecodeReferenceVideo(ref_mp4, 5, &decoded_downscaled,
+                                              &error, 256, 256LL * 448LL)) {
+    Fail(error);
+  }
+  if (decoded_downscaled.width != 448 || decoded_downscaled.height != 256 ||
+      decoded_downscaled.frame_count != 5) {
+    Fail("DecodeReferenceVideo did not downscale to 448x256 target cap");
+  }
   gufo::minimax_h3::DecodedReferenceVideo decoded_480;
   if (!gufo::minimax_h3::DecodeReferenceVideo(ref_mp4, 5, &decoded_480, &error,
-                                              480, 480LL * 832LL)) {
+                                              480, 480LL * 832LL, true)) {
     Fail(error);
   }
   if (decoded_480.width != 832 || decoded_480.height != 480 ||
       decoded_480.frame_count != 5) {
-    Fail("DecodeReferenceVideo did not honor 480x832 target cap");
+    Fail("DecodeReferenceVideo did not honor 480x832 target cap with "
+         "allow_upscale");
   }
   gufo::minimax_h3::DecodedReferenceVideo decoded_default;
   if (!gufo::minimax_h3::DecodeReferenceVideo(ref_mp4, 5, &decoded_default,
-                                              &error)) {
+                                              &error, 0, 0, true)) {
     Fail(error);
   }
   if (decoded_default.width != 1344 || decoded_default.height != 768 ||
       decoded_default.frame_count != 5) {
-    Fail("DecodeReferenceVideo did not use default 768p canvas");
+    Fail("DecodeReferenceVideo did not use default 768p canvas with "
+         "allow_upscale");
   }
   gufo::minimax_h3::DecodedInputVideo refine_vid;
   if (!gufo::minimax_h3::DecodeVideoForRefinement(ref_mp4, &refine_vid,

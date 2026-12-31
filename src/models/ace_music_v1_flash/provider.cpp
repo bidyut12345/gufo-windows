@@ -30,7 +30,9 @@ namespace {
 constexpr int kSampleRateFramesPerSec = 25;
 constexpr int kRedoFrames = 16;
 constexpr int kDecodeMarginFrames = 48;
-constexpr int kCutFadeFrames = 5;  // 0.2s linear blend before exact cut point
+constexpr int kCutFadeFrames = 5;  // 0.2s cosine blend before exact cut point
+constexpr float kPeakCeiling = 0.966f;  // -0.3 dBFS headroom against ISP clip
+constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr std::size_t kMaxStoredSessions = 16;
 constexpr std::size_t kMaxSessionStoreBytes = 512ULL << 20U;
 
@@ -45,14 +47,16 @@ struct MusicSessionRecord {
   std::string abc_score;
   std::uint64_t seed = 42;
   std::vector<std::int32_t> music_tokens;
-  std::vector<float> latents;   // [frames, 128]
-  std::vector<float> raw_mono;  // [frames * samples_per_latent], un-normalized
+  std::vector<float> latents;     // [frames, 128]
+  std::vector<float> raw_mono;    // [frames * samples_per_latent], un-normalized
+  std::vector<float> raw_stereo;  // [frames * samples_per_latent * 2], stereo
 
   std::size_t ApproxBytes() const noexcept {
     return music_tokens.size() * sizeof(std::int32_t) +
            latents.size() * sizeof(float) + raw_mono.size() * sizeof(float) +
-           resolved_plan.size() + abc_score.size() + user_instruct.size() +
-           caption.size() + lyrics.size();
+           raw_stereo.size() * sizeof(float) + resolved_plan.size() +
+           abc_score.size() + user_instruct.size() + caption.size() +
+           lyrics.size();
   }
 };
 
@@ -185,15 +189,41 @@ public:
       }
     }
 
+    const auto emit_progress = [&](const char* stage, std::string detail,
+                                   double overall, double stage_pct) {
+      if (!request.on_progress)
+        return;
+      gufo::ext::TtsProgress p;
+      p.stage = stage;
+      p.detail = std::move(detail);
+      p.progress = std::clamp(overall, 0.0, 1.0);
+      p.stage_progress = std::clamp(stage_pct, 0.0, 1.0);
+      request.on_progress(p);
+    };
+
     const auto t0 = std::chrono::steady_clock::now();
-    if (!EnsureLoaded(error))
+    const bool cold_load = !loaded_;
+    if (!EnsureLoaded(error,
+                      cold_load
+                          ? [&](const char* part, double frac) {
+                              emit_progress("loading",
+                                            std::string("loading ") + part,
+                                            0.08 * frac, frac);
+                            }
+                          : std::function<void(const char*, double)>{})) {
       return false;
+    }
     const auto t1 = std::chrono::steady_clock::now();
     if (is_cancelled && is_cancelled()) {
       if (error != nullptr)
         *error = "cancelled";
       return false;
     }
+    const double base_off = cold_load ? 0.08 : 0.0;
+    const double span = 1.0 - base_off;
+    const auto map_overall = [&](double rel) {
+      return base_off + span * std::clamp(rel, 0.0, 1.0);
+    };
 
     LmRequest lm_req;
     if (has_continuation) {
@@ -285,7 +315,33 @@ public:
     std::fflush(stderr);
 
     LmResult lm_res;
-    if (!lm_.Generate(lm_req, &lm_res, error, is_cancelled))
+    auto lm_progress = [&](const char* stage, int done, int total,
+                           double tok_per_sec) {
+      const double frac =
+          (total > 0) ? std::clamp(static_cast<double>(done) / total, 0.0, 1.0)
+                      : 0.0;
+      char detail[128];
+      double rel = 0.0;
+      if (std::strcmp(stage, "plan") == 0) {
+        std::snprintf(detail, sizeof(detail), "planning (%d tok, %.1f tok/s)",
+                      done, tok_per_sec);
+        rel = 0.05 * frac;
+      } else if (std::strcmp(stage, "abc") == 0) {
+        std::snprintf(detail, sizeof(detail),
+                      "composing score (%d tok, %.1f tok/s)", done,
+                      tok_per_sec);
+        rel = 0.05 + 0.10 * frac;
+      } else {
+        std::snprintf(detail, sizeof(detail),
+                      "%d/%d tokens (%.1fs/%.1fs, %.1f tok/s)", done, total,
+                      static_cast<double>(done) / kSampleRateFramesPerSec,
+                      static_cast<double>(total) / kSampleRateFramesPerSec,
+                      tok_per_sec);
+        rel = has_continuation ? (0.55 * frac) : (0.15 + 0.53 * frac);
+      }
+      emit_progress(stage, detail, map_overall(rel), frac);
+    };
+    if (!lm_.Generate(lm_req, &lm_res, error, is_cancelled, lm_progress))
       return false;
     const auto t2 = std::chrono::steady_clock::now();
 
@@ -317,12 +373,37 @@ public:
     cond.timesignature = lm_res.metadata.timesignature;
     cond.vocal_language = lm_res.metadata.language;
 
+    auto dit_progress = [&](int win_done, int total_wins, int step_done,
+                            int total_steps) {
+      const double win_frac =
+          (total_steps > 0) ? (static_cast<double>(step_done) / total_steps)
+                            : 0.0;
+      const double frac =
+          (total_wins > 0)
+              ? std::clamp(
+                    (static_cast<double>(std::min(win_done, total_wins - 1)) +
+                     (win_done >= total_wins ? 1.0 : win_frac)) /
+                        total_wins,
+                    0.0, 1.0)
+              : 1.0;
+      char detail[96];
+      const int cur_win = std::min(win_done + 1, std::max(1, total_wins));
+      std::snprintf(detail, sizeof(detail), "window %d/%d (step %d/%d)",
+                    cur_win, total_wins, step_done, total_steps);
+      const double start_rel = has_continuation ? 0.55 : 0.68;
+      const double end_rel = has_continuation ? 0.85 : 0.90;
+      emit_progress("dit", detail,
+                    map_overall(start_rel + (end_rel - start_rel) * frac),
+                    frac);
+    };
+
     std::vector<float> latents;
     if (!dit_.GenerateLatents(
             lm_res.music_tokens, cond, lm_req.seed, cfg_.dit.default_steps,
             &latents, error, is_cancelled,
             (has_continuation && cut_frame > 0) ? src->latents.data() : nullptr,
-            has_continuation ? cut_frame : 0, has_continuation && is_extend)) {
+            has_continuation ? cut_frame : 0, has_continuation && is_extend,
+            dit_progress)) {
       return false;
     }
     const auto t3 = std::chrono::steady_clock::now();
@@ -332,6 +413,17 @@ public:
         *error = "cancelled";
       return false;
     }
+
+    auto dec_progress = [&](int done, int total) {
+      const double frac =
+          (total > 0) ? std::clamp(static_cast<double>(done) / total, 0.0, 1.0)
+                      : 1.0;
+      char detail[64];
+      std::snprintf(detail, sizeof(detail), "chunk %d/%d", done, total);
+      const double start_rel = has_continuation ? 0.85 : 0.90;
+      emit_progress("decoder", detail,
+                    map_overall(start_rel + (1.0 - start_rel) * frac), frac);
+    };
 
     const int spl = cfg_.decoder.samples_per_latent;
     const std::size_t out_samples = static_cast<std::size_t>(frames) * spl;
@@ -351,7 +443,8 @@ public:
       if (!decoder_.Decode(
               latents.data() + static_cast<std::size_t>(decode_start) *
                                    cfg_.decoder.latent_channels,
-              frames - decode_start, &tail_stereo, error)) {
+              frames - decode_start, &tail_stereo, error, is_cancelled,
+              dec_progress)) {
         return false;
       }
       const std::size_t tail_samples = tail_stereo.size() / 2;
@@ -377,26 +470,51 @@ public:
       raw_mono.resize(out_samples);
       std::memcpy(raw_mono.data(), src->raw_mono.data(),
                   fade_beg * sizeof(float));
+      const bool have_src_stereo =
+          src->raw_stereo.size() >= fade_end * 2 &&
+          tail_stereo.size() >= (out_samples -
+                                 static_cast<std::size_t>(decode_start) * spl) *
+                                    2;
+      if (have_src_stereo) {
+        raw_stereo.resize(out_samples * 2);
+        std::memcpy(raw_stereo.data(), src->raw_stereo.data(),
+                    fade_beg * 2 * sizeof(float));
+      }
       const std::size_t decode_sample_off =
           static_cast<std::size_t>(decode_start) * spl;
       const std::size_t fade_span = fade_end - fade_beg;
       for (std::size_t s = fade_beg; s < fade_end; ++s) {
-        const float alpha = (fade_span > 1)
-                                ? static_cast<float>(s - fade_beg) /
-                                      static_cast<float>(fade_span - 1)
-                                : 1.0f;
+        const double u =
+            (fade_span > 1)
+                ? static_cast<double>(s - fade_beg) /
+                      static_cast<double>(fade_span - 1)
+                : 1.0;
+        const float alpha = static_cast<float>(0.5 * (1.0 - std::cos(kPi * u)));
         const float old_s = src->raw_mono[s];
         const float new_s = tail_raw[s - decode_sample_off];
         raw_mono[s] = old_s + alpha * (new_s - old_s);
+        if (have_src_stereo) {
+          const std::size_t ds = (s - decode_sample_off) * 2;
+          const float old_l = src->raw_stereo[s * 2];
+          const float old_r = src->raw_stereo[s * 2 + 1];
+          raw_stereo[s * 2] = old_l + alpha * (tail_stereo[ds] - old_l);
+          raw_stereo[s * 2 + 1] = old_r + alpha * (tail_stereo[ds + 1] - old_r);
+        }
       }
       if (out_samples > fade_end) {
         std::memcpy(raw_mono.data() + fade_end,
                     tail_raw.data() + (fade_end - decode_sample_off),
                     (out_samples - fade_end) * sizeof(float));
+        if (have_src_stereo) {
+          std::memcpy(raw_stereo.data() + fade_end * 2,
+                      tail_stereo.data() + (fade_end - decode_sample_off) * 2,
+                      (out_samples - fade_end) * 2 * sizeof(float));
+        }
       }
     } else {
       std::vector<float> stereo;
-      if (!decoder_.Decode(latents.data(), frames, &stereo, error))
+      if (!decoder_.Decode(latents.data(), frames, &stereo, error, is_cancelled,
+                           dec_progress))
         return false;
       raw_mono.resize(out_samples);
       for (std::size_t i = 0; i < out_samples; ++i) {
@@ -405,6 +523,7 @@ public:
       raw_stereo = std::move(stereo);
     }
     const auto t4 = std::chrono::steady_clock::now();
+    emit_progress("done", "complete", 1.0, 1.0);
 
     auto ms = [](auto a, auto b) {
       return std::chrono::duration_cast<std::chrono::milliseconds>(b - a)
@@ -436,6 +555,7 @@ public:
     rec->music_tokens = std::move(lm_res.music_tokens);
     rec->latents = std::move(latents);
     rec->raw_mono = raw_mono;
+    rec->raw_stereo = raw_stereo;
 
     result->sample_rate = SampleRate();
     result->code_groups = 1;
@@ -453,8 +573,8 @@ public:
       peak = std::max(peak, std::abs(s));
     for (float s : result->stereo_samples)
       peak = std::max(peak, std::abs(s));
-    if (peak > 1.0f) {
-      const float inv = 1.0f / peak;
+    if (peak > kPeakCeiling) {
+      const float inv = kPeakCeiling / peak;
       for (float& s : result->samples)
         s *= inv;
       for (float& s : result->stereo_samples)
@@ -466,43 +586,39 @@ public:
   }
 
 private:
-  bool EnsureLoaded(std::string* error) {
+  bool EnsureLoaded(std::string* error,
+                    const std::function<void(const char*, double)>& on_load =
+                        {}) {
     std::lock_guard<std::mutex> lock(mu_);
     if (loaded_)
       return true;
-    auto log_load = [](const char* what, const std::string& path,
-                       long long ms) {
-      if (ms < 0) {
-        std::fprintf(stderr, "[ace-music-v1-flash] loading %s (%s)...\n", what,
-                     path.c_str());
-      } else {
-        std::fprintf(stderr, "[ace-music-v1-flash] loaded %s in %lld ms\n",
-                     what, ms);
-      }
-      std::fflush(stderr);
-    };
     const auto t0 = std::chrono::steady_clock::now();
-    log_load("decoder", cfg_.decoder_dir, -1);
+    if (on_load)
+      on_load("decoder (1/3)", 0.05);
     if (!decoder_.Load(cfg_.decoder_dir, cfg_.decoder, error))
       return false;
     const auto t1 = std::chrono::steady_clock::now();
-    log_load(
-        "decoder", cfg_.decoder_dir,
-        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    log_load("lm", cfg_.lm_dir, -1);
+    if (on_load)
+      on_load("LM (2/3)", 0.25);
     if (!lm_.Load(cfg_.lm_dir, cfg_.lm, cfg_.loop, error))
       return false;
     const auto t2 = std::chrono::steady_clock::now();
-    log_load(
-        "lm", cfg_.lm_dir,
-        std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count());
-    log_load("dit", cfg_.dit_dir, -1);
+    if (on_load)
+      on_load("DiT (3/3)", 0.65);
     if (!dit_.Load(cfg_.dit_dir, cfg_.dit, error))
       return false;
     const auto t3 = std::chrono::steady_clock::now();
-    log_load(
-        "dit", cfg_.dit_dir,
-        std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count());
+    if (on_load)
+      on_load("ready", 1.0);
+    auto ms = [](auto a, auto b) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(b - a)
+          .count();
+    };
+    std::fprintf(stderr,
+                 "[ace-music-v1-flash] loaded model in %lld ms "
+                 "(decoder=%lld lm=%lld dit=%lld)\n",
+                 ms(t0, t3), ms(t0, t1), ms(t1, t2), ms(t2, t3));
+    std::fflush(stderr);
     loaded_ = true;
     return true;
   }

@@ -22,34 +22,63 @@ void TConvKernelAndPad(int stride, int* k, int* pad) {
   *pad = (*k - stride) / 2;
 }
 
+bool UploadF32FromSafetensors(const SafetensorsFile& sf,
+                              const std::string& name,
+                              DeviceBuffer<float>* dst, hipStream_t stream,
+                              std::string* error) {
+  const TensorInfo* info = sf.GetInfo(name);
+  if (info == nullptr) {
+    if (error != nullptr)
+      *error = "missing tensor '" + name + "'";
+    return false;
+  }
+  const std::size_t n = info->NumElements();
+  if (info->dtype == "F32") {
+    const std::uint8_t* src = sf.TensorData(*info);
+    if (src == nullptr || info->data_size != n * sizeof(float)) {
+      if (error != nullptr)
+        *error = "invalid F32 tensor payload for " + name;
+      return false;
+    }
+    return dst->UploadAsync(reinterpret_cast<const float*>(src), n, stream,
+                            error);
+  }
+  std::vector<float> tmp;
+  if (!sf.ReadFloat32(name, &tmp, error))
+    return false;
+  return dst->Upload(tmp.data(), tmp.size(), error);
+}
+
 }  // namespace
 
 bool EarVae2Decoder::LoadSnake(const SafetensorsFile& sf,
                                const std::string& prefix, SnakeParams* out,
                                std::string* error) {
-  std::vector<float> a;
-  std::vector<float> ib;
-  if (!sf.ReadFloat32(prefix + ".alpha", &a, error) ||
-      !sf.ReadFloat32(prefix + ".inverse_beta", &ib, error)) {
-    return false;
-  }
-  if (a.size() != ib.size() || a.empty()) {
+  const TensorInfo* a_info = sf.GetInfo(prefix + ".alpha");
+  const TensorInfo* ib_info = sf.GetInfo(prefix + ".inverse_beta");
+  if (a_info == nullptr || ib_info == nullptr ||
+      a_info->NumElements() != ib_info->NumElements() ||
+      a_info->NumElements() == 0) {
     if (error != nullptr)
       *error = "invalid SnakeBeta shape at " + prefix;
     return false;
   }
-  out->size = static_cast<int>(a.size());
-  return out->alpha.Upload(a.data(), a.size(), error) &&
-         out->inv_beta.Upload(ib.data(), ib.size(), error);
+  out->size = static_cast<int>(a_info->NumElements());
+  const hipStream_t stream = HipContext::Instance().stream();
+  return UploadF32FromSafetensors(sf, prefix + ".alpha", &out->alpha, stream,
+                                  error) &&
+         UploadF32FromSafetensors(sf, prefix + ".inverse_beta", &out->inv_beta,
+                                  stream, error);
 }
 
 bool EarVae2Decoder::LoadConv(const SafetensorsFile& sf,
                               const std::string& prefix, int pad_h, int pad_w,
                               Conv2dWeights* out, std::string* error) {
   const TensorInfo* w_info = sf.GetInfo(prefix + ".weight");
-  if (w_info == nullptr) {
+  const TensorInfo* b_info = sf.GetInfo(prefix + ".bias");
+  if (w_info == nullptr || b_info == nullptr) {
     if (error != nullptr)
-      *error = "missing weight tensor " + prefix + ".weight";
+      *error = "missing weight/bias tensor at " + prefix;
     return false;
   }
   if (w_info->shape.size() == 2) {
@@ -71,19 +100,16 @@ bool EarVae2Decoder::LoadConv(const SafetensorsFile& sf,
   out->pad_h = pad_h;
   out->pad_w = pad_w;
 
-  std::vector<float> w;
-  std::vector<float> b;
-  if (!sf.ReadFloat32(prefix + ".weight", &w, error) ||
-      !sf.ReadFloat32(prefix + ".bias", &b, error)) {
-    return false;
-  }
-  if (static_cast<int>(b.size()) != out->c_out) {
+  if (static_cast<int>(b_info->NumElements()) != out->c_out) {
     if (error != nullptr)
       *error = "bias size mismatch at " + prefix + ".bias";
     return false;
   }
-  return out->weight.Upload(w.data(), w.size(), error) &&
-         out->bias.Upload(b.data(), b.size(), error);
+  const hipStream_t stream = HipContext::Instance().stream();
+  return UploadF32FromSafetensors(sf, prefix + ".weight", &out->weight, stream,
+                                  error) &&
+         UploadF32FromSafetensors(sf, prefix + ".bias", &out->bias, stream,
+                                  error);
 }
 
 bool EarVae2Decoder::LoadTConv(const SafetensorsFile& sf,
@@ -106,14 +132,28 @@ bool EarVae2Decoder::LoadTConv(const SafetensorsFile& sf,
   out->pad_h = pad_h;
   out->pad_w = pad_w;
 
-  std::vector<float> w;
-  std::vector<float> b;
-  if (!sf.ReadFloat32(prefix + ".weight", &w, error) ||
-      !sf.ReadFloat32(prefix + ".bias", &b, error)) {
+  const hipStream_t stream = HipContext::Instance().stream();
+  if (!UploadF32FromSafetensors(sf, prefix + ".bias", &out->bias, stream,
+                                error)) {
     return false;
   }
-  if (!out->bias.Upload(b.data(), b.size(), error))
-    return false;
+
+  const float* w_ptr = nullptr;
+  std::vector<float> w_fallback;
+  if (w_info->dtype == "F32") {
+    const std::uint8_t* raw = sf.TensorData(*w_info);
+    if (raw == nullptr ||
+        w_info->data_size != w_info->NumElements() * sizeof(float)) {
+      if (error != nullptr)
+        *error = "invalid F32 payload for " + prefix + ".weight";
+      return false;
+    }
+    w_ptr = reinterpret_cast<const float*>(raw);
+  } else {
+    if (!sf.ReadFloat32(prefix + ".weight", &w_fallback, error))
+      return false;
+    w_ptr = w_fallback.data();
+  }
 
   out->cosets.clear();
   out->cosets.reserve(static_cast<std::size_t>(s_h) * s_w);
@@ -149,7 +189,7 @@ bool EarVae2Decoder::LoadTConv(const SafetensorsFile& sf,
             const std::size_t dst_off =
                 (static_cast<std::size_t>(co) * n_th * n_tw + th * n_tw + tw) *
                 out->c_in;
-            std::memcpy(packed.data() + dst_off, w.data() + src_off,
+            std::memcpy(packed.data() + dst_off, w_ptr + src_off,
                         static_cast<std::size_t>(out->c_in) * sizeof(float));
           }
         }
@@ -199,6 +239,7 @@ bool EarVae2Decoder::Load(const std::string& decoder_dir,
   SafetensorsFile sf;
   if (!sf.Open(decoder_dir + "/weights.safetensors", error))
     return false;
+  sf.Prefault();
 
   if (!LoadSnake(sf, "bottleneck_block.act", &bn_act1_, error) ||
       !LoadConv(sf, "bottleneck_block.conv1", 0, 0, &bn_conv1_, error) ||
@@ -238,6 +279,16 @@ bool EarVae2Decoder::Load(const std::string& decoder_dir,
   }
   if (!hann_window_.Upload(win.data(), win.size(), error))
     return false;
+
+  const hipError_t sync_err =
+      hipStreamSynchronize(HipContext::Instance().stream());
+  sf.ReleasePages();
+  if (sync_err != hipSuccess) {
+    if (error != nullptr)
+      *error = std::string("decoder load hipStreamSynchronize failed: ") +
+               hipGetErrorString(sync_err);
+    return false;
+  }
 
   loaded_ = true;
   return true;
@@ -538,9 +589,11 @@ bool EarVae2Decoder::DecodeChunk(const float* latent_frames_by_128, int frames,
                         stereo_interleaved_out->size(), error);
 }
 
-bool EarVae2Decoder::Decode(const float* latent_frames_by_128, int total_frames,
-                            std::vector<float>* stereo_interleaved_out,
-                            std::string* error) {
+bool EarVae2Decoder::Decode(
+    const float* latent_frames_by_128, int total_frames,
+    std::vector<float>* stereo_interleaved_out, std::string* error,
+    const std::function<bool()>& is_cancelled,
+    const std::function<void(int done, int total)>& on_progress) {
   stereo_interleaved_out->clear();
   if (total_frames <= 0)
     return true;
@@ -557,37 +610,82 @@ bool EarVae2Decoder::Decode(const float* latent_frames_by_128, int total_frames,
 
   stereo_interleaved_out->reserve(static_cast<std::size_t>(total_frames) * spl *
                                   2);
+  const int total_chunks = static_cast<int>(starts.size());
+  const auto t_start = std::chrono::steady_clock::now();
+  auto last_log = t_start;
+  auto last_cb = t_start;
+  if (on_progress)
+    on_progress(0, total_chunks);
   std::fprintf(stderr,
-               "[ace-music-v1-flash] decoder start frames=%d (%.2fs) "
-               "chunks=%zu\n",
+               "[ace-music-v1-flash] decoder start frames=%d (%.1fs) "
+               "chunks=%d\n",
                total_frames, static_cast<double>(total_frames) / 25.0,
-               starts.size());
+               total_chunks);
   std::fflush(stderr);
   int position = 0;
   std::vector<float> chunk_pcm;
   for (std::size_t ci = 0; ci < starts.size(); ++ci) {
+    if (is_cancelled && is_cancelled()) {
+      if (error != nullptr)
+        *error = "cancelled";
+      return false;
+    }
     const int start = starts[ci];
     const int end = std::min(total_frames, start + chunk);
     const int stable_end = (start == last) ? end : (end - overlap / 2);
     if (stable_end * spl <= position)
       continue;
-    const auto tc0 = std::chrono::steady_clock::now();
     if (!DecodeChunk(latent_frames_by_128 +
                          static_cast<std::size_t>(start) * cfg_.latent_channels,
                      end - start, &chunk_pcm, error)) {
       return false;
     }
-    const auto tc1 = std::chrono::steady_clock::now();
-    std::fprintf(
-        stderr,
-        "[ace-music-v1-flash] decoder chunk %zu/%zu frames=[%d..%d) "
-        "chunk_ms=%lld\n",
-        ci + 1, starts.size(), start, end,
-        std::chrono::duration_cast<std::chrono::milliseconds>(tc1 - tc0)
-            .count());
-    std::fflush(stderr);
+    const int done = static_cast<int>(ci) + 1;
+    const auto now = std::chrono::steady_clock::now();
+    if (on_progress &&
+        (done == total_chunks ||
+         std::chrono::duration<double>(now - last_cb).count() >= 0.4)) {
+      on_progress(done, total_chunks);
+      last_cb = now;
+    }
+    if (done == total_chunks ||
+        std::chrono::duration<double>(now - last_log).count() >= 4.0) {
+      const double elapsed =
+          std::max(1e-3, std::chrono::duration<double>(now - t_start).count());
+      const double pct = 100.0 * static_cast<double>(done) / total_chunks;
+      const double eta =
+          (done < total_chunks)
+              ? elapsed * static_cast<double>(total_chunks - done) / done
+              : 0.0;
+      std::fprintf(stderr,
+                   "[ace-music-v1-flash] decoder %d/%d (%.0f%%) elapsed=%.1fs"
+                   " eta=%.1fs\n",
+                   done, total_chunks, pct, elapsed, eta);
+      std::fflush(stderr);
+      last_log = now;
+    }
     const int local_beg = position - start * spl;
     const int local_end = (stable_end - start) * spl;
+    // Smooth raised-cosine crossfade across the chunk boundary inside the
+    // overlap margin to eliminate phase/amplitude micro-clicks every ~3.8s.
+    const int xfade = std::min({4 * spl, local_beg, position});
+    if (xfade > 0 && static_cast<std::size_t>(position) * 2 <=
+                         stereo_interleaved_out->size()) {
+      const std::size_t out_base = static_cast<std::size_t>(position - xfade) * 2;
+      const std::size_t src_base =
+          static_cast<std::size_t>(local_beg - xfade) * 2;
+      const double denom = static_cast<double>(xfade + 1);
+      for (int k = 0; k < xfade; ++k) {
+        const float alpha = static_cast<float>(
+            0.5 * (1.0 - std::cos(kPi * static_cast<double>(k + 1) / denom)));
+        const std::size_t o = out_base + static_cast<std::size_t>(k) * 2;
+        const std::size_t s = src_base + static_cast<std::size_t>(k) * 2;
+        (*stereo_interleaved_out)[o] +=
+            alpha * (chunk_pcm[s] - (*stereo_interleaved_out)[o]);
+        (*stereo_interleaved_out)[o + 1] +=
+            alpha * (chunk_pcm[s + 1] - (*stereo_interleaved_out)[o + 1]);
+      }
+    }
     if (local_end > local_beg) {
       stereo_interleaved_out->insert(
           stereo_interleaved_out->end(),

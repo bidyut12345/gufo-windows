@@ -1,8 +1,14 @@
 #include "src/cli/serve/tts_service.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -12,6 +18,29 @@ namespace gufo::server {
 namespace {
 
 constexpr std::uint32_t kMaximumSampleRate = 192000;
+constexpr std::size_t kMaxRetainedJobs = 8;
+constexpr std::size_t kMaxRetainedAudioBytes = 256ULL << 20U;
+
+struct AsyncJobRecord {
+  std::string id;
+  std::chrono::steady_clock::time_point created_at{
+      std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point finished_at{};
+  bool finished{false};
+  std::atomic<bool> cancel_requested{false};
+  std::string status{"queued"};
+  std::string stage{"queued"};
+  std::string detail{"waiting for GPU"};
+  double progress{0.0};
+  double stage_progress{0.0};
+  std::string error;
+  std::string session_id;
+  std::string metadata_json;
+  std::string wav_bytes;
+  std::uint32_t sample_rate{0};
+  std::size_t codec_steps{0};
+  std::thread worker;
+};
 
 std::string ModelId(ext::TtsVariant variant) {
   switch (variant) {
@@ -143,11 +172,70 @@ struct TtsService::Impl {
     ready = true;
   }
 
+  ~Impl() {
+    std::vector<std::shared_ptr<AsyncJobRecord>> to_join;
+    {
+      std::lock_guard<std::mutex> lock(jobs_mu);
+      for (auto& j : jobs) {
+        j->cancel_requested.store(true, std::memory_order_release);
+        to_join.push_back(j);
+      }
+    }
+    for (auto& j : to_join) {
+      if (j->worker.joinable())
+        j->worker.join();
+    }
+  }
+
+  TtsJobSnapshot MakeSnapshot(const AsyncJobRecord& j) const {
+    const auto end =
+        j.finished ? j.finished_at : std::chrono::steady_clock::now();
+    TtsJobSnapshot snap;
+    snap.id = j.id;
+    snap.status = j.status;
+    snap.stage = j.stage;
+    snap.detail = j.detail;
+    snap.progress = j.progress;
+    snap.stage_progress = j.stage_progress;
+    snap.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - j.created_at)
+                          .count();
+    snap.error = j.error;
+    snap.session_id = j.session_id;
+    snap.metadata_json = j.metadata_json;
+    snap.audio_bytes = j.wav_bytes.size();
+    snap.sample_rate = j.sample_rate;
+    snap.codec_steps = j.codec_steps;
+    return snap;
+  }
+
+  void PruneJobsLocked() {
+    std::size_t total_audio = 0;
+    for (const auto& j : jobs)
+      total_audio += j->wav_bytes.size();
+    for (auto it = jobs.begin();
+         it != jobs.end() &&
+         (jobs.size() > kMaxRetainedJobs || total_audio > kMaxRetainedAudioBytes);) {
+      if ((*it)->finished) {
+        total_audio -= (*it)->wav_bytes.size();
+        if ((*it)->worker.joinable())
+          (*it)->worker.join();
+        it = jobs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   TtsServiceOptions options;
   std::unique_ptr<ext::TtsRunner> native_runtime;
   std::string initialization_error;
   core::CancellableGate generation_gate;
   bool ready{false};
+
+  mutable std::mutex jobs_mu;
+  std::deque<std::shared_ptr<AsyncJobRecord>> jobs;
+  std::atomic<std::uint64_t> next_job_seq{1};
 };
 
 TtsService::TtsService(TtsServiceOptions options)
@@ -248,6 +336,144 @@ bool TtsService::Synthesize(const ext::SynthesisRequest& request,
     return false;
   }
   return run();
+}
+
+std::string TtsService::SubmitAsyncJob(
+    ext::SynthesisRequest request,
+    std::function<std::string(const ext::SynthesisResult&)> encode_wav) {
+  auto job = std::make_shared<AsyncJobRecord>();
+  const std::uint64_t seq =
+      impl_->next_job_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::uint64_t now_tick = static_cast<std::uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "mj%llu_%08llx",
+                static_cast<unsigned long long>(seq),
+                static_cast<unsigned long long>(now_tick & 0xFFFFFFFFULL));
+  job->id = buf;
+  job->created_at = std::chrono::steady_clock::now();
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+    impl_->jobs.push_back(job);
+    impl_->PruneJobsLocked();
+  }
+
+  job->worker = std::thread([this, job, req = std::move(request),
+                             encode_wav = std::move(encode_wav)]() mutable {
+    {
+      std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+      job->status = "running";
+      job->stage = "starting";
+      job->detail = "initializing synthesis";
+    }
+    req.on_progress = [this, job](const ext::TtsProgress& p) {
+      std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+      job->stage = p.stage;
+      job->detail = p.detail;
+      job->progress = p.progress;
+      job->stage_progress = p.stage_progress;
+    };
+    const auto is_cancelled = [job] {
+      return job->cancel_requested.load(std::memory_order_acquire);
+    };
+    ext::SynthesisResult result;
+    std::string err;
+    const bool ok = Synthesize(req, is_cancelled, &result, &err);
+    if (!ok) {
+      std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+      job->finished = true;
+      job->finished_at = std::chrono::steady_clock::now();
+      if (is_cancelled()) {
+        job->status = "cancelled";
+        job->stage = "cancelled";
+        job->detail = "cancelled by user";
+        job->error = "cancelled";
+      } else {
+        job->status = "failed";
+        job->stage = "failed";
+        job->detail = err.empty() ? "generation failed" : err;
+        job->error = err.empty() ? "generation failed" : err;
+      }
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+      job->stage = "encoding";
+      job->detail = "encoding WAV audio";
+      job->progress = 0.99;
+      job->stage_progress = 0.5;
+    }
+    std::string wav = encode_wav ? encode_wav(result) : std::string{};
+    std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+    job->finished = true;
+    job->finished_at = std::chrono::steady_clock::now();
+    if (wav.empty()) {
+      job->status = "failed";
+      job->stage = "failed";
+      job->detail = "produced invalid audio";
+      job->error = "produced invalid audio";
+      return;
+    }
+    job->wav_bytes = std::move(wav);
+    job->session_id = std::move(result.session_id);
+    job->metadata_json = std::move(result.metadata_json);
+    job->sample_rate = result.sample_rate;
+    job->codec_steps =
+        result.codes.size() / std::max<std::uint32_t>(1, result.code_groups);
+    job->status = "completed";
+    job->stage = "done";
+    job->detail = "complete";
+    job->progress = 1.0;
+    job->stage_progress = 1.0;
+    impl_->PruneJobsLocked();
+  });
+
+  return job->id;
+}
+
+std::optional<TtsJobSnapshot> TtsService::GetAsyncJob(
+    std::string_view job_id) const {
+  std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+  for (const auto& j : impl_->jobs) {
+    if (j->id == job_id)
+      return impl_->MakeSnapshot(*j);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<TtsJobSnapshot, std::string>>
+TtsService::GetAsyncJobAudio(std::string_view job_id) const {
+  std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+  for (const auto& j : impl_->jobs) {
+    if (j->id == job_id) {
+      if (j->status != "completed" || j->wav_bytes.empty())
+        return std::nullopt;
+      return std::make_pair(impl_->MakeSnapshot(*j), j->wav_bytes);
+    }
+  }
+  return std::nullopt;
+}
+
+bool TtsService::CancelAsyncJob(std::string_view job_id, bool remove) {
+  std::shared_ptr<AsyncJobRecord> target;
+  {
+    std::lock_guard<std::mutex> lock(impl_->jobs_mu);
+    for (auto it = impl_->jobs.begin(); it != impl_->jobs.end(); ++it) {
+      if ((*it)->id == job_id) {
+        target = *it;
+        target->cancel_requested.store(true, std::memory_order_release);
+        if (remove && target->finished) {
+          if (target->worker.joinable())
+            target->worker.join();
+          impl_->jobs.erase(it);
+        }
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace gufo::server

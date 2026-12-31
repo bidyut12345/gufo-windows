@@ -46,9 +46,12 @@ public:
   bool EnsureCapacity(std::size_t count, std::string* error = nullptr);
   bool Upload(const T* host_data, std::size_t count,
               std::string* error = nullptr);
+  bool UploadAsync(const T* host_data, std::size_t count, hipStream_t stream,
+                   std::string* error = nullptr);
   bool Download(T* host_data, std::size_t count,
                 std::string* error = nullptr) const;
   bool Zero(std::string* error = nullptr);
+  bool ZeroAsync(hipStream_t stream, std::string* error = nullptr);
 
   T* data() noexcept { return ptr_; }
   const T* data() const noexcept { return ptr_; }

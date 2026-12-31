@@ -12,6 +12,10 @@ void LaunchEmbedLookupBf16(const std::uint16_t* d_table,
                            const std::int32_t* d_ids, std::uint16_t* d_out,
                            int seq, int hidden, hipStream_t stream);
 
+void LaunchEmbedLookupSingleBf16(const std::uint16_t* d_table,
+                                 std::int32_t token_id, std::uint16_t* d_out,
+                                 int hidden, hipStream_t stream);
+
 /// Qwen3_5RMSNorm: out = (x_f32 * rsqrt(mean(x^2) + eps)) * (1.0 + w_f32).
 void LaunchRmsNormBf16(const std::uint16_t* d_x, const std::uint16_t* d_weight,
                        std::uint16_t* d_out, int rows, int hidden, float eps,
@@ -50,14 +54,28 @@ void LaunchCopyKvCacheBf16(const std::uint16_t* d_k, const std::uint16_t* d_v,
                            int seq, int past_len, int kv_stride,
                            hipStream_t stream);
 
+/// Native coalesced BF16 GEMV for seq == 1:
+/// d_c[row] = dot(d_a[0..in_d), d_w[row, 0..in_d)) with FP32 accumulation.
+/// Requires in_d % 8 == 0 and 16-byte aligned d_a/d_w.
+void LaunchGemvBf16(const std::uint16_t* d_a, const std::uint16_t* d_w,
+                    std::uint16_t* d_c, int in_d, int out_d,
+                    hipStream_t stream);
+
+/// Same as LaunchGemvBf16, outputting FP32 rows.
+void LaunchGemvBf16ToF32(const std::uint16_t* d_a, const std::uint16_t* d_w,
+                         float* d_c, int in_d, int out_d, hipStream_t stream);
+
 /// GQA scaled dot-product attention with sigmoid(gate) modulation on output.
 /// K and V have total length kv_len (starting at index 0); Q has q_len rows
 /// at query positions q_offset + i (used for causal masking when is_causal).
+/// Optional d_split_scratch (at least n_q_heads * 32 * (head_dim + 2) floats)
+/// enables Split-KV FlashDecoding when q_len == 1 and kv_len > 128.
 void LaunchFullAttentionGatedBf16(
     const std::uint16_t* d_q, const std::uint16_t* d_k,
     const std::uint16_t* d_v, const std::uint16_t* d_gate, std::uint16_t* d_out,
     int q_len, int kv_len, int q_offset, int n_q_heads, int n_kv_heads,
-    int head_dim, bool is_causal, hipStream_t stream);
+    int head_dim, bool is_causal, hipStream_t stream,
+    float* d_split_scratch = nullptr);
 
 /// Depthwise causal conv1d (kernel=4, no bias) + SiLU on [seq, conv_dim].
 /// Optional conv_state [3, conv_dim] BF16 is read/updated when non-null.

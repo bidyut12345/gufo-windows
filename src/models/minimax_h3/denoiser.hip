@@ -3278,22 +3278,27 @@ struct DenoiserSession::Impl {
         schedule.video[static_cast<std::size_t>(step)];
     DitAttentionHints step_attention_hints = active_attention_hints;
     const int total_evals = schedule.evaluations();
-    const int early_dense_steps =
-        total_evals >= 16 ? 4 : (total_evals >= 12 ? 2 : 1);
-    const int late_dense_steps =
-        total_evals >= 16 ? std::max(4, total_evals / 5)
-                          : (total_evals >= 12 ? 2 : 1);
+    const int early_dense_steps = total_evals >= 12 ? 2 : 1;
+    const int late_dense_steps = total_evals >= 12 ? 2 : 1;
     if (use_uncond && step >= 2) {
       step_attention_hints.force_dense = false;
     } else if (!use_uncond && !step_attention_hints.force_dense &&
                (step < early_dense_steps ||
-                (total_evals >= 16 && step_video_sigma < 0.40F) ||
+                (total_evals >= 16 && step_video_sigma < 0.25F) ||
                 step + late_dense_steps >= total_evals)) {
       // Force exact dense attention during early anatomy/face anchoring and
-      // late detail synthesis so coarse 32-token pooling never blurs small
-      // faces.
+      // final detail polish steps. Middle sparse steps still keep the first
+      // two and last two transformer blocks dense below.
       step_attention_hints.force_dense = true;
     }
+    const auto hints_for_block = [&](std::size_t block_idx) {
+      DitAttentionHints h = step_attention_hints;
+      if (!use_uncond && !h.force_dense &&
+          (block_idx < 2U || block_idx + 2U >= blocks.size())) {
+        h.force_dense = true;
+      }
+      return h;
+    };
     TeaCacheState& tc = use_uncond ? uncond_teacache : cond_teacache;
     const bool use_teacache =
         !use_uncond && !disable_teacache && !read_velocity &&
@@ -3309,7 +3314,7 @@ struct DenoiserSession::Impl {
               hidden_input, block_row_map.As<std::uint32_t>(), hidden_input,
               static_cast<void*>(stream), false, true, cancellation,
               &block0_telemetry, error, active_layout.rows(), nullptr, nullptr,
-              step_attention_hints, active_rope_cos_f32, active_rope_sin_f32)) {
+              hints_for_block(0U), active_rope_cos_f32, active_rope_sin_f32)) {
         return false;
       }
       block_dispatches += block0_telemetry.dispatches;
@@ -3406,7 +3411,7 @@ struct DenoiserSession::Impl {
                   hidden_input, block_row_map.As<std::uint32_t>(), hidden_input,
                   static_cast<void*>(stream), true, block + 1U < blocks.size(),
                   cancellation, &block_telemetry, error, active_layout.rows(),
-                  nullptr, nullptr, step_attention_hints, active_rope_cos_f32,
+                  nullptr, nullptr, hints_for_block(block), active_rope_cos_f32,
                   active_rope_sin_f32)) {
             return false;
           }
@@ -3437,7 +3442,7 @@ struct DenoiserSession::Impl {
                 static_cast<void*>(stream), block != 0,
                 block + 1U < blocks.size(), cancellation, &block_telemetry,
                 error, active_layout.rows(), nullptr, nullptr,
-                step_attention_hints, active_rope_cos_f32,
+                hints_for_block(block), active_rope_cos_f32,
                 active_rope_sin_f32)) {
           return false;
         }

@@ -23,6 +23,10 @@ struct DitCondition {
   std::string vocal_language;
 };
 
+using DitProgressCallback =
+    std::function<void(int win_done, int total_wins, int step_done,
+                       int total_steps)>;
+
 /// Flash DiT (dual causal Qwen3.5 1B text encoders + 24-layer bidirectional
 /// flow tower + refiner).
 class FlashDit {
@@ -63,7 +67,8 @@ public:
                        std::string* error = nullptr,
                        const std::function<bool()>& is_cancelled = {},
                        const float* prefix_latents = nullptr,
-                       int prefix_frames = 0, bool redo_boundary = false);
+                       int prefix_frames = 0, bool redo_boundary = false,
+                       const DitProgressCallback& on_progress = {});
 
   bool IsLoaded() const noexcept { return loaded_; }
 

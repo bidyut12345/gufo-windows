@@ -7,8 +7,8 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <fstream>
 #include <gufo/ext/json.hpp>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <limits>
 #include <optional>
 #include <set>
@@ -312,13 +312,16 @@ bool FlashTokenizer::Load(const std::string& tokenizer_json_path,
   id_to_token_.clear();
   byte_decoder_.clear();
 
-  std::ifstream in(tokenizer_json_path, std::ios::binary);
-  if (!in) {
-    SetError(error, "cannot open tokenizer.json: " + tokenizer_json_path);
+  std::string map_err;
+  auto mapped =
+      gufo::platform::ReadOnlyMappedFile::Open(tokenizer_json_path, &map_err);
+  if (!mapped.valid()) {
+    SetError(error, "cannot open tokenizer.json: " + tokenizer_json_path +
+                        (map_err.empty() ? "" : " (" + map_err + ")"));
     return false;
   }
-  std::string raw((std::istreambuf_iterator<char>(in)),
-                  std::istreambuf_iterator<char>());
+  const std::string_view raw(reinterpret_cast<const char*>(mapped.data()),
+                             mapped.size());
   json::Value root;
   try {
     root = json::parse(raw);
@@ -326,6 +329,7 @@ bool FlashTokenizer::Load(const std::string& tokenizer_json_path,
     SetError(error, "failed parsing tokenizer.json: " + std::string(e.what()));
     return false;
   }
+  mapped.Close();
   const json::Value* model = root.find("model");
   if (!model || !model->is_object()) {
     SetError(error, "tokenizer.json missing model object");
@@ -338,22 +342,24 @@ bool FlashTokenizer::Load(const std::string& tokenizer_json_path,
     return false;
   }
 
+  vocab_.reserve(vocab->members().size());
   std::int32_t max_id = -1;
   for (const auto& [tok, id_val] : vocab->members()) {
     const auto id = static_cast<std::int32_t>(id_val.as_double(-1));
     if (id < 0)
       continue;
-    vocab_[tok] = id;
+    vocab_.emplace(tok, id);
     if (id > max_id)
       max_id = id;
   }
 
+  merge_ranks_.reserve(merges->items().size());
   std::uint32_t rank = 0;
   for (const auto& item : merges->items()) {
     if (item.is_string()) {
-      const std::string& line = item.str();
+      const std::string_view line = item.str();
       const auto sp = line.find(' ');
-      if (sp != std::string::npos && sp > 0 && sp + 1 < line.size()) {
+      if (sp != std::string_view::npos && sp > 0 && sp + 1 < line.size()) {
         merge_ranks_.emplace(PairKey(line.substr(0, sp), line.substr(sp + 1)),
                              rank++);
       }
@@ -366,6 +372,10 @@ bool FlashTokenizer::Load(const std::string& tokenizer_json_path,
 
   if (const json::Value* added = root.find("added_tokens");
       added && added->is_array()) {
+    const std::size_t n_added = added->items().size();
+    added_tokens_.reserve(n_added);
+    added_lookup_.reserve(n_added);
+    added_id_to_str_.reserve(n_added);
     for (const auto& entry : added->items()) {
       if (!entry.is_object())
         continue;
@@ -378,7 +388,7 @@ bool FlashTokenizer::Load(const std::string& tokenizer_json_path,
       added_lookup_.emplace(content, id);
       lengths_by_first_[static_cast<unsigned char>(content[0])].push_back(
           content.size());
-      added_id_to_str_[id] = content;
+      added_id_to_str_.emplace(id, content);
       if (id > max_id)
         max_id = id;
     }
